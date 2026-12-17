@@ -72,6 +72,8 @@ struct Entry {
     group_sticky: Option<f64>,
     date: i64,
     retention_protected: bool,
+    starred: bool,
+    quick_paste_text: Option<String>,
 }
 
 impl History {
@@ -136,8 +138,9 @@ impl History {
                 .to_lowercase();
             destination.execute(
                 "INSERT INTO Main(mText, searchText, CRC, clipOrder, thumbnail, lParentID,
-                                  stickyClipOrder, stickyClipGroupOrder, lDate, retentionProtected)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                  stickyClipOrder, stickyClipGroupOrder, lDate, retentionProtected,
+                                  starred, quickPasteText)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     clip.name,
                     search_text,
@@ -149,6 +152,8 @@ impl History {
                     clip.group_sticky,
                     clip.date,
                     clip.retention_protected,
+                    clip.starred,
+                    clip.quick_paste_text,
                 ],
             )?;
             save_formats(&destination, destination.last_insert_rowid(), &formats)?;
@@ -194,11 +199,16 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
     } else {
         "0"
     };
+    let quick_paste = if columns.contains("quickpastetext") {
+        "NULLIF(QuickPasteText, '')"
+    } else {
+        "NULL"
+    };
     source
         .prepare(&format!(
             "SELECT lID, COALESCE(lParentID, -1), COALESCE(mText, ''), COALESCE(bIsGroup, 0),
                     {order}, {root_sticky}, {group_sticky}, {date},
-                    ({shortcut} != 0 OR {dont_delete} != 0)
+                    ({shortcut} != 0 OR {dont_delete} < 0), {dont_delete} > 0, {quick_paste}
              FROM Main ORDER BY lID"
         ))?
         .query_map([], |row| {
@@ -212,6 +222,8 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
                 group_sticky: sticky(row.get(6)?),
                 date: row.get(7)?,
                 retention_protected: row.get(8)?,
+                starred: row.get(9)?,
+                quick_paste_text: row.get(10)?,
             })
         })?
         .collect()
@@ -346,6 +358,10 @@ mod tests {
                 (7, 'Plain clip in child', 0, 1, 9, NULL, 0),
                 (20, 'Parent', 1, -1, 100, NULL, NULL);",
         )?;
+        source.execute(
+            "UPDATE Main SET lDontAutoDelete = 1, QuickPasteText = 'rich-trigger' WHERE lID = 3",
+            [],
+        )?;
         let unicode: Vec<u8> = "한글🚀\r\nLine 2"
             .encode_utf16()
             .chain([0, 0])
@@ -420,6 +436,10 @@ mod tests {
             ["Rich clip", "Missing parent", "plain"]
         );
         let rich = root_clips[0];
+        assert_eq!(
+            history.clip_search_metadata(rich.id)?,
+            Some((true, Some("rich-trigger".into())))
+        );
         assert!(rich.is_sticky);
         assert!(!root_clips[1].is_sticky);
         assert!(!root_clips[2].is_sticky);

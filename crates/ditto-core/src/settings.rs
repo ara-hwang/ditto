@@ -8,6 +8,7 @@ use crate::Formats;
 use serde::{Deserialize, Serialize};
 
 use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
+use crate::search::SearchOptions;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HotkeyModifiers {
@@ -120,6 +121,7 @@ pub struct Settings {
     pub theme: Option<String>,
     pub max_clip_size_bytes: u32,
     pub automatic_backups: bool,
+    pub search: SearchOptions,
 }
 
 impl Default for Settings {
@@ -136,6 +138,7 @@ impl Default for Settings {
             theme: None,
             max_clip_size_bytes: 0,
             automatic_backups: true,
+            search: SearchOptions::default(),
         }
     }
 }
@@ -248,6 +251,11 @@ mod tests {
             theme: Some("Nord".into()),
             max_clip_size_bytes: 128,
             automatic_backups: false,
+            search: SearchOptions {
+                full_text: true,
+                mode: crate::search::SearchMode::Regex,
+                ..SearchOptions::default()
+            },
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

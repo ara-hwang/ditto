@@ -80,10 +80,24 @@ fn tray_labels(language: &Language) -> TrayLabels {
         options: language.tray_options(),
         import_legacy: language.tray_import_legacy(),
         quit: language.tray_quit(),
+        connect: language.clipboard_connection(false),
+        disconnect: language.clipboard_connection(true),
+        disconnected: language.clipboard_disconnected(),
+        save_current: language.save_current_clipboard(),
     }
 }
 
 impl OptionsState {
+    fn toggle_capture(&self) -> Result<()> {
+        let mut settings = self.settings.borrow_mut();
+        let mut next = settings.clone();
+        next.capture.connected = !next.capture.connected;
+        next.save(&self.path)?;
+        self.listener.update_capture_settings(&next.capture);
+        *settings = next;
+        Ok(())
+    }
+
     fn update_hotkeys(&self, settings: &Settings, lang: &Language) -> Result<()> {
         let mut keys = configured_hotkeys(settings);
         let history = self.history.borrow();
@@ -118,6 +132,7 @@ impl OptionsState {
     fn apply(&self, mut settings: Settings) -> Result<()> {
         let previous = self.settings.borrow().clone();
         settings.search = previous.search;
+        settings.capture.connected = previous.capture.connected;
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let language = self.languages.load(settings.language.as_deref())?;
@@ -145,6 +160,7 @@ impl OptionsState {
             return self.restore_hotkey(previous, error);
         }
         let enable_backups = settings.automatic_backups && !previous.automatic_backups;
+        self.listener.update_capture_settings(&settings.capture);
         self.settings.replace(settings);
         self.palette.set(palette);
         self.listener.update_tray_labels(tray_labels(&language));
@@ -174,6 +190,14 @@ impl OptionsState {
 
 fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutAction)> {
     let mut keys = vec![(settings.hotkey, ShortcutAction::Show)];
+    keys.extend(
+        [
+            (settings.capture.save_current, ShortcutAction::SaveCurrent),
+            (settings.capture.copy_and_save, ShortcutAction::CopyAndSave),
+        ]
+        .into_iter()
+        .filter_map(|(key, action)| key.map(|key| (key, action))),
+    );
     keys.extend(
         settings
             .position_hotkeys
@@ -229,12 +253,16 @@ fn dispatch_shortcut(
     group: i64,
     action: ShortcutAction,
 ) -> Result<()> {
+    let lang = state.language.borrow();
+    if action == ShortcutAction::SaveCurrent {
+        return state.listener.save_current(&lang);
+    }
     if target.is_invalid() {
         return Ok(());
     }
-    let lang = state.language.borrow();
     let (clip, buffer, move_to_top) = match action {
-        ShortcutAction::Show => return Ok(()),
+        ShortcutAction::Show | ShortcutAction::SaveCurrent => return Ok(()),
+        ShortcutAction::CopyAndSave => return state.listener.copy_and_save(target, &lang),
         ShortcutAction::Copy(slot) | ShortcutAction::Cut(slot) => {
             return state.listener.capture_buffer(
                 target,
@@ -302,6 +330,7 @@ fn start(cx: &mut App) -> Result<()> {
         sender.clone(),
         settings.hotkey,
         tray_labels(&language),
+        &settings.capture,
         &language,
     )?);
     let automatic_backups = settings.automatic_backups;
@@ -381,10 +410,11 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                     result
                 } else {
-                    state.history.borrow_mut().capture_formats(
+                    state.history.borrow_mut().capture_with_policy(
                         formats,
                         &description,
                         thumbnail.as_deref(),
+                        state.settings.borrow().capture.duplicates,
                     )
                 };
                 if let Err(error) = result {
@@ -527,6 +557,30 @@ fn start(cx: &mut App) -> Result<()> {
                         }
                         Err(error) => win32::report_message(owner, &format!("{error:#}"), true),
                     }
+                }
+                Event::ToggleCapture => {
+                    if let Err(error) = state.toggle_capture() {
+                        let message = state.language.borrow().capture_toggle_error(&error);
+                        win32::report_message(None, &message, true);
+                    } else if let Some((handle, view)) = &active {
+                        let _ = handle.update(cx, |_, _, cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                }
+                Event::SaveCurrent => {
+                    let lang = state.language.borrow();
+                    if let Err(error) = state.listener.save_current(&lang) {
+                        win32::report_message(None, &lang.shortcut_action_error(&error), true);
+                    }
+                }
+                Event::CopySaveFailed => {
+                    let lang = state.language.borrow();
+                    win32::report_message(
+                        None,
+                        &lang.shortcut_action_error(&lang.shortcut_clipboard_busy()),
+                        true,
+                    );
                 }
                 Event::Clipboard(_) | Event::BufferCapture(_, _) | Event::HistoryChanged => {
                     if matches!(event, Event::HistoryChanged)
@@ -813,6 +867,8 @@ enum MenuAction {
     EditClip,
     Properties(i64),
     Description(i64),
+    ToggleCapture,
+    SaveCurrent,
 }
 
 struct HistoryRow {
@@ -1862,6 +1918,12 @@ impl QuickPaste {
             MenuAction::EditClip => self.edit_clip(false, window, cx),
             MenuAction::Properties(id) => self.show_properties(id, cx),
             MenuAction::Description(id) => self.show_description(id, window, cx),
+            MenuAction::ToggleCapture => {
+                let _ = self.events.try_send(Event::ToggleCapture);
+            }
+            MenuAction::SaveCurrent => {
+                let _ = self.events.try_send(Event::SaveCurrent);
+            }
         }
     }
 
@@ -2046,6 +2108,16 @@ impl QuickPaste {
         } else {
             vec![(lang.new_clip(), MenuAction::NewClip)]
         };
+        let mut actions = actions;
+        if !special {
+            actions.extend([
+                (
+                    lang.clipboard_connection(self.settings.borrow().capture.connected),
+                    MenuAction::ToggleCapture,
+                ),
+                (lang.save_current_clipboard(), MenuAction::SaveCurrent),
+            ]);
+        }
         let width = px(if special { 237. } else { 205. });
         let height = px(24. * actions.len() as f32 + 2.).min(viewport.height - px(6.));
         Some(
@@ -2462,7 +2534,16 @@ impl Render for QuickPaste {
             && !matches!(self.panel, Panel::Groups { .. } | Panel::Name { .. });
         let caption_width = px(theme.caption_size.clamp(10, 80) as f32);
         let caption_font = theme.caption_font_size.clamp(8, 64) as f32;
-        let caption_top = rgb(theme.caption_right);
+        let connected = self.settings.borrow().capture.connected;
+        let (caption_left, caption_right) = if connected {
+            (theme.caption_left, theme.caption_right)
+        } else {
+            (
+                theme.caption_left_disconnected,
+                theme.caption_right_disconnected,
+            )
+        };
+        let caption_top = rgb(caption_right);
         let close_color =
             if 0.299 * caption_top.r + 0.587 * caption_top.g + 0.114 * caption_top.b > 0.5 {
                 rgb(0x333333)
@@ -2756,7 +2837,11 @@ impl Render for QuickPaste {
             .text_color(rgb(theme.odd_text))
             .bg(rgb(theme.main_bg))
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(if connected {
+                theme.border
+            } else {
+                theme.border_disconnected
+            }))
             .child(body)
             .child(
                 div()
@@ -2767,8 +2852,8 @@ impl Render for QuickPaste {
                     .items_center()
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(rgb(theme.caption_right), 0.),
-                        linear_color_stop(rgb(theme.caption_left), 1.),
+                        linear_color_stop(rgb(caption_right), 0.),
+                        linear_color_stop(rgb(caption_left), 1.),
                     ))
                     .child(
                         div()

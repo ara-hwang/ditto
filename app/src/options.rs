@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
+use ditto_core::capture::{DuplicatePolicy, MAX_CAPTURE_DELAY_MS, REGEX_EXCLUSION_COUNT};
 use ditto_core::{BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, Settings};
 use gpui_kit::component::{
-    Sizable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -24,6 +25,7 @@ use crate::win32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
+    Capture,
     Shortcuts,
     CopyBuffers,
     Database,
@@ -34,6 +36,8 @@ enum ShortcutField {
     Activate,
     Position(usize),
     Buffer(usize, usize),
+    SaveCurrent,
+    CopyAndSave,
 }
 
 impl ShortcutField {
@@ -42,6 +46,8 @@ impl ShortcutField {
             Self::Activate => 0,
             Self::Position(index) => 1 + index,
             Self::Buffer(slot, operation) => 1 + POSITION_COUNT + slot * 3 + operation,
+            Self::SaveCurrent => 1 + POSITION_COUNT + 3 * BUFFER_COUNT,
+            Self::CopyAndSave => 2 + POSITION_COUNT + 3 * BUFFER_COUNT,
         }
     }
 
@@ -49,6 +55,8 @@ impl ShortcutField {
         match self {
             Self::Activate => None,
             Self::Position(index) => Some(&mut settings.position_hotkeys[index]),
+            Self::SaveCurrent => Some(&mut settings.capture.save_current),
+            Self::CopyAndSave => Some(&mut settings.capture.copy_and_save),
             Self::Buffer(slot, operation) => {
                 let buffer = &mut settings.copy_buffers[slot];
                 Some(match operation {
@@ -59,6 +67,14 @@ impl ShortcutField {
             }
         }
     }
+}
+
+struct CaptureInputs {
+    include: Entity<InputState>,
+    exclude: Entity<InputState>,
+    delay: Entity<InputState>,
+    copy_delay: Entity<InputState>,
+    rules: [(Entity<InputState>, Entity<InputState>); REGEX_EXCLUSION_COUNT],
 }
 
 #[derive(Clone)]
@@ -119,13 +135,15 @@ pub struct OptionsWindow {
     theme_catalog: Themes,
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
-    shortcut_focus: [FocusHandle; 1 + POSITION_COUNT + 3 * BUFFER_COUNT],
+    capture: CaptureInputs,
+    shortcut_focus: [FocusHandle; 3 + POSITION_COUNT + 3 * BUFFER_COUNT],
     recording: Option<ShortcutField>,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
     _subscriptions: [Subscription; 7],
+    _capture_subscriptions: Vec<Subscription>,
 }
 
 impl OptionsWindow {
@@ -151,6 +169,36 @@ impl OptionsWindow {
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
         let size_edits = cx.subscribe_in(&clip_size, window, Self::input_changed);
+        let mut text_input =
+            |value: &String| cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
+        let include = text_input(&settings.capture.include);
+        let exclude = text_input(&settings.capture.exclude);
+        let rules = std::array::from_fn(|index| {
+            let rule = &settings.capture.regex_exclusions[index];
+            (text_input(&rule.pattern), text_input(&rule.executables))
+        });
+        let capture = CaptureInputs {
+            include,
+            exclude,
+            delay: numeric_state(settings.capture.delay_ms, window, cx),
+            copy_delay: numeric_state(settings.capture.copy_and_save_delay_ms, window, cx),
+            rules,
+        };
+        let capture_subscriptions = [
+            &capture.include,
+            &capture.exclude,
+            &capture.delay,
+            &capture.copy_delay,
+        ]
+        .into_iter()
+        .chain(
+            capture
+                .rules
+                .iter()
+                .flat_map(|(pattern, executables)| [pattern, executables]),
+        )
+        .map(|input| cx.subscribe_in(input, window, Self::input_changed))
+        .collect();
 
         let language_choices: Vec<_> = language_catalog
             .names()
@@ -241,6 +289,7 @@ impl OptionsWindow {
             theme_catalog,
             theme_directory,
             clip_size,
+            capture,
             shortcut_focus,
             recording: None,
             status: None,
@@ -256,6 +305,7 @@ impl OptionsWindow {
                 size_edits,
                 keys,
             ],
+            _capture_subscriptions: capture_subscriptions,
         }
     }
 
@@ -349,6 +399,7 @@ impl OptionsWindow {
                 "enter" | "space" => {
                     let fields = match self.tab {
                         Tab::Shortcuts => std::iter::once(ShortcutField::Activate)
+                            .chain([ShortcutField::SaveCurrent, ShortcutField::CopyAndSave])
                             .chain((0..POSITION_COUNT).map(ShortcutField::Position))
                             .collect::<Vec<_>>(),
                         Tab::CopyBuffers => (0..BUFFER_COUNT)
@@ -397,6 +448,35 @@ impl OptionsWindow {
             &lang.max_clip_size_label(),
             &lang,
         )?;
+        settings.capture.include = self.capture.include.read(cx).value().to_string();
+        settings.capture.exclude = self.capture.exclude.read(cx).value().to_string();
+        let delay = |input: &Entity<InputState>, label: String| -> Result<u32> {
+            let value = whole_number(&input.read(cx).value(), &label, &lang)?;
+            ensure!(
+                value <= MAX_CAPTURE_DELAY_MS,
+                "{}",
+                lang.capture_delay_error(&label, MAX_CAPTURE_DELAY_MS)
+            );
+            Ok(value)
+        };
+        settings.capture.delay_ms = delay(&self.capture.delay, lang.capture_delay())?;
+        settings.capture.copy_and_save_delay_ms =
+            delay(&self.capture.copy_delay, lang.copy_and_save_delay())?;
+        for (index, (rule, (pattern, executables))) in settings
+            .capture
+            .regex_exclusions
+            .iter_mut()
+            .zip(&self.capture.rules)
+            .enumerate()
+        {
+            rule.pattern = pattern.read(cx).value().to_string();
+            rule.executables = executables.read(cx).value().to_string();
+            ensure!(
+                rule.pattern.is_empty() || rule.compile().is_ok(),
+                "{}",
+                lang.capture_regex_error(index + 1)
+            );
+        }
         ensure!(
             settings.hotkey.is_valid(),
             "{}",
@@ -607,6 +687,105 @@ impl OptionsWindow {
             )
     }
 
+    fn render_capture(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let duplicates = self.draft.capture.duplicates;
+        let row = |label: String, input: Input| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(165.)).flex_shrink_0().child(label))
+                .child(input)
+        };
+        let contents = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(row(
+                lang.capture_include(),
+                Input::new(&self.capture.include).small().w_full(),
+            ))
+            .child(row(
+                lang.capture_exclude(),
+                Input::new(&self.capture.exclude).small().w_full(),
+            ))
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.capture_executable_hint()),
+            )
+            .child(row(
+                lang.capture_delay(),
+                numeric_input(&self.capture.delay, true),
+            ))
+            .child(row(
+                lang.copy_and_save_delay(),
+                numeric_input(&self.capture.copy_delay, true),
+            ))
+            .child(
+                Checkbox::new("allow-duplicates")
+                    .small()
+                    .label(lang.allow_duplicates())
+                    .checked(duplicates != DuplicatePolicy::MoveToTop)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.capture.duplicates = if *checked {
+                            DuplicatePolicy::AllowExceptConsecutive
+                        } else {
+                            DuplicatePolicy::MoveToTop
+                        };
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("allow-consecutive-duplicates")
+                    .small()
+                    .label(lang.allow_consecutive_duplicates())
+                    .disabled(duplicates == DuplicatePolicy::MoveToTop)
+                    .checked(duplicates == DuplicatePolicy::AllowAll)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.capture.duplicates = if *checked {
+                            DuplicatePolicy::AllowAll
+                        } else {
+                            DuplicatePolicy::AllowExceptConsecutive
+                        };
+                        view.edited(cx);
+                    })),
+            )
+            .child(div().pt_2().child(lang.capture_regex_exclusions()))
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.capture_regex_hint()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().w(px(22.)))
+                    .child(div().w(px(185.)).child(lang.capture_regex_pattern()))
+                    .child(lang.capture_regex_executables()),
+            )
+            .children(self.capture.rules.iter().enumerate().map(
+                |(index, (pattern, executables))| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(22.)).child((index + 1).to_string()))
+                        .child(Input::new(pattern).small().w(px(185.)))
+                        .child(Input::new(executables).small().w(px(185.)))
+                },
+            ));
+        div().h_full().child(
+            div()
+                .id("capture-options")
+                .h_full()
+                .overflow_y_scroll()
+                .child(contents),
+        )
+    }
+
     fn render_shortcuts(&self, window: &Window, cx: &Context<Self>) -> Div {
         let lang = self.language.borrow();
         div()
@@ -636,6 +815,28 @@ impl OptionsWindow {
                             }),
                         ),
                     ),
+            )
+            .children(
+                [
+                    (
+                        ShortcutField::SaveCurrent,
+                        self.draft.capture.save_current,
+                        lang.save_current_clipboard(),
+                    ),
+                    (
+                        ShortcutField::CopyAndSave,
+                        self.draft.capture.copy_and_save,
+                        lang.copy_and_save_clipboard(),
+                    ),
+                ]
+                .map(|(field, key, label)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(180.)).child(label))
+                        .child(self.render_shortcut(field, key, window, cx))
+                }),
             )
             .child(div().pt_2().child(lang.paste_position()))
             .children((0..POSITION_COUNT / 2).map(|row| {
@@ -853,6 +1054,7 @@ impl Render for OptionsWindow {
                     .items_end()
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
+                    .child(self.render_tab(Tab::Capture, "capture", lang.capture_tab(), cx))
                     .child(self.render_tab(Tab::Shortcuts, "shortcuts", lang.tab_shortcuts(), cx))
                     .child(self.render_tab(
                         Tab::CopyBuffers,
@@ -865,12 +1067,14 @@ impl Render for OptionsWindow {
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .border_1()
                     .border_color(rgb(0xa0a0a0))
                     .bg(rgb(0xffffff))
                     .p(px(12.))
                     .child(match self.tab {
                         Tab::General => self.render_general(cx),
+                        Tab::Capture => self.render_capture(cx),
                         Tab::Shortcuts => self.render_shortcuts(window, cx),
                         Tab::CopyBuffers => self.render_copy_buffers(window, cx),
                         Tab::Database => self.render_database(cx),

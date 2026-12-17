@@ -313,6 +313,128 @@ impl Language {
         self.fallback("Import Legacy Database...", "기존 데이터베이스 가져오기...")
     }
 
+    pub fn clipboard_connection(&self, connected: bool) -> String {
+        let (key, english, korean) = if connected {
+            (
+                "Disconnect_Clipboard",
+                "Disconnect from Clipboard",
+                "클립보드 연결 해제",
+            )
+        } else {
+            ("Connect_Clipboard", "Connect to Clipboard", "클립보드 연결")
+        };
+        self.ui_string(key, &self.fallback(english, korean))
+    }
+
+    pub fn clipboard_disconnected(&self) -> String {
+        self.ui_string(
+            "disconnected",
+            &self.fallback("[Disconnected]", "[연결 해제됨]"),
+        )
+    }
+
+    pub fn save_current_clipboard(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            2062,
+            "Save Current Clipboard",
+            "현재 클립보드 저장",
+        )
+    }
+
+    pub fn copy_and_save_clipboard(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            2068,
+            "Copy and Save",
+            "복사 및 현재 클립보드 저장",
+        )
+    }
+
+    pub fn capture_toggle_error(&self, error: &impl std::fmt::Display) -> String {
+        format!(
+            "{}: {error}",
+            self.fallback(
+                "Could not change the clipboard connection",
+                "클립보드 연결을 변경하지 못했습니다"
+            )
+        )
+    }
+
+    pub fn capture_tab(&self) -> String {
+        self.fallback("Capture", "캡처")
+    }
+
+    pub fn capture_include(&self) -> String {
+        self.fallback("Include executables", "포함할 실행 파일")
+    }
+
+    pub fn capture_exclude(&self) -> String {
+        self.fallback("Exclude executables", "제외할 실행 파일")
+    }
+
+    pub fn capture_executable_hint(&self) -> String {
+        self.fallback(
+            "Separate executable names with semicolons. Use * or ? as wildcards.",
+            "실행 파일 이름은 세미콜론으로 구분합니다. * 또는 ?를 와일드카드로 사용할 수 있습니다.",
+        )
+    }
+
+    pub fn capture_delay(&self) -> String {
+        self.fallback("Capture delay (ms)", "캡처 지연 시간(ms)")
+    }
+
+    pub fn copy_and_save_delay(&self) -> String {
+        self.fallback("Copy and Save delay (ms)", "복사 및 저장 지연 시간(ms)")
+    }
+
+    pub fn capture_delay_error(&self, label: &str, maximum: u32) -> String {
+        format!(
+            "{label}: {}",
+            self.fallback(
+                &format!("Enter a number from 0 to {maximum}."),
+                &format!("0부터 {maximum}까지의 숫자를 입력하세요.")
+            )
+        )
+    }
+
+    pub fn allow_duplicates(&self) -> String {
+        self.fallback("Allow duplicates", "중복 허용")
+    }
+
+    pub fn allow_consecutive_duplicates(&self) -> String {
+        self.fallback("Allow back-to-back duplicates", "연속 중복 허용")
+    }
+
+    pub fn capture_regex_exclusions(&self) -> String {
+        self.fallback(
+            "Exclude clips by regular expression",
+            "정규식으로 클립 제외",
+        )
+    }
+
+    pub fn capture_regex_pattern(&self) -> String {
+        self.fallback("Regular expression", "정규식")
+    }
+
+    pub fn capture_regex_executables(&self) -> String {
+        self.fallback("Executables (optional)", "실행 파일(선택 사항)")
+    }
+
+    pub fn capture_regex_hint(&self) -> String {
+        self.fallback("Rules match the entire copied text. Leave executables blank to match any application.", "규칙은 복사한 전체 텍스트와 일치해야 합니다. 실행 파일을 비워 두면 모든 앱에 적용됩니다.")
+    }
+
+    pub fn capture_regex_error(&self, row: usize) -> String {
+        format!(
+            "{} {row}",
+            self.fallback(
+                "Invalid regular expression on row",
+                "잘못된 정규식이 있는 행:"
+            )
+        )
+    }
+
     pub fn tray_quit(&self) -> String {
         self.section_id("Ditto_Tray_Icon_Menu", 32772)
             .or_else(|| self.section_id("Ditto_Right_Click_Menu", 32806))
@@ -1520,6 +1642,19 @@ mod tests {
             let lang = languages.load(Some(name))?;
             assert_eq!(lang.header.name, *name);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_capture_controls() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let languages = Languages::new(directory.path().into());
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(ko.clipboard_connection(true), "클립보드 연결 해제");
+        assert_eq!(ko.clipboard_connection(false), "클립보드 연결");
+        assert_eq!(ko.save_current_clipboard(), "현재 클립보드 저장");
+        assert_eq!(ko.copy_and_save_clipboard(), "복사 및 현재 클립보드 저장");
+        assert_eq!(ko.capture_regex_pattern(), "정규식");
         Ok(())
     }
 

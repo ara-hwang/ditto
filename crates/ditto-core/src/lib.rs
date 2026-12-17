@@ -8,6 +8,8 @@ pub use legacy::{ImportError, ImportSummary, default_legacy_database};
 
 mod maintenance;
 
+pub mod capture;
+
 pub const ROOT_GROUP_ID: i64 = -1;
 
 const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
@@ -103,7 +105,7 @@ fn read_group(row: &Row<'_>) -> Result<Group> {
     })
 }
 
-pub struct History(Connection);
+pub struct History(Connection, Option<i64>);
 
 impl History {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -221,7 +223,7 @@ impl History {
             transaction.pragma_update(None, "user_version", 3)?;
         }
         transaction.commit()?;
-        Ok(Self(connection))
+        Ok(Self(connection, None))
     }
 
     pub fn capture(&mut self, text: &str) -> Result<()> {
@@ -242,7 +244,22 @@ impl History {
         description: &str,
         thumbnail: Option<&[u8]>,
     ) -> Result<()> {
-        self.capture_to_slot(formats, description, thumbnail, None)
+        self.capture_with_policy(
+            formats,
+            description,
+            thumbnail,
+            capture::DuplicatePolicy::default(),
+        )
+    }
+
+    pub fn capture_with_policy(
+        &mut self,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+        policy: capture::DuplicatePolicy,
+    ) -> Result<()> {
+        self.capture_to_slot(formats, description, thumbnail, None, policy)
     }
 
     pub fn capture_to_buffer(
@@ -252,7 +269,13 @@ impl History {
         description: &str,
         thumbnail: Option<&[u8]>,
     ) -> Result<()> {
-        self.capture_to_slot(formats, description, thumbnail, Some(slot))
+        self.capture_to_slot(
+            formats,
+            description,
+            thumbnail,
+            Some(slot),
+            capture::DuplicatePolicy::default(),
+        )
     }
 
     fn capture_to_slot(
@@ -261,6 +284,7 @@ impl History {
         description: &str,
         thumbnail: Option<&[u8]>,
         slot: Option<usize>,
+        policy: capture::DuplicatePolicy,
     ) -> Result<()> {
         if formats.is_empty() {
             return Ok(());
@@ -268,7 +292,16 @@ impl History {
 
         let crc = format_crc(formats);
         let transaction = self.0.transaction()?;
-        let existing = find_duplicate(&transaction, crc, formats, None)?;
+        let existing = match policy {
+            capture::DuplicatePolicy::MoveToTop => {
+                find_duplicate(&transaction, crc, formats, None)?
+            }
+            capture::DuplicatePolicy::AllowExceptConsecutive => match self.1 {
+                Some(id) if load_formats(&transaction, id)? == *formats => Some(id),
+                _ => None,
+            },
+            capture::DuplicatePolicy::AllowAll => None,
+        };
         let id = if let Some(id) = existing {
             transaction.execute(
                 "UPDATE Main SET clipOrder = (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
@@ -294,7 +327,9 @@ impl History {
                 params![i64::try_from(slot).map_err(|_| Error::InvalidQuery)?, id],
             )?;
         }
-        transaction.commit()
+        transaction.commit()?;
+        self.1 = Some(id);
+        Ok(())
     }
 
     pub fn buffer_clip(&self, slot: usize) -> Result<Option<i64>> {
@@ -710,7 +745,8 @@ fn find_duplicate(
     });
     let mut statement = connection.prepare_cached(
         "SELECT lID FROM Main WHERE CRC = ?1 AND bIsGroup = 0
-         AND (?2 IS NULL OR lParentID = ?2) AND (?3 IS NULL OR mText = ?3)",
+         AND (?2 IS NULL OR lParentID = ?2) AND (?3 IS NULL OR mText = ?3)
+         ORDER BY clipOrder DESC, lID DESC",
     )?;
     let ids = statement.query_map(params![crc, parent, description], |row| row.get(0))?;
     for id in ids {
@@ -734,6 +770,31 @@ fn save_formats(connection: &Connection, id: i64, formats: &Formats) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_policy_controls_consecutive_and_nonconsecutive_duplicates() -> Result<()> {
+        use capture::DuplicatePolicy::*;
+
+        for (policy, expected_count) in [(MoveToTop, 2), (AllowExceptConsecutive, 3), (AllowAll, 4)]
+        {
+            let mut history = History::initialize(Connection::open_in_memory()?)?;
+            for value in ["first", "first", "second", "first"] {
+                let formats = Formats::from([(Format::UnicodeText, value.as_bytes().to_vec())]);
+                history.capture_with_policy(&formats, value, None, policy)?;
+            }
+            let count: u32 = history
+                .0
+                .query_row("SELECT COUNT(*) FROM Main", [], |row| row.get(0))?;
+            let newest: String = history.0.query_row(
+                "SELECT mText FROM Main ORDER BY clipOrder DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, expected_count, "{policy:?}");
+            assert_eq!(newest, "first");
+        }
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

@@ -164,6 +164,13 @@ impl CaptureQueue {
 
 type Snapshot = Vec<(u32, Vec<u8>)>;
 
+#[derive(Clone, Copy)]
+struct CopySave {
+    sequence: u32,
+    due: Option<Instant>,
+    group: Option<i64>,
+}
+
 enum BufferAction {
     Capture {
         slot: usize,
@@ -187,7 +194,7 @@ thread_local! {
     static CAPTURE_QUEUE: RefCell<CaptureQueue> = RefCell::new(CaptureQueue::default());
     static CAPTURE_OPTIONS: RefCell<CaptureSettings> = RefCell::new(CaptureSettings::default());
     static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
-    static COPY_SAVE: Cell<Option<(u32, Option<Instant>, Option<i64>)>> = const { Cell::new(None) };
+    static COPY_SAVE: Cell<Option<CopySave>> = const { Cell::new(None) };
     static MANUAL_SAVE: Cell<Option<(u32, u8, Option<i64>)>> = const { Cell::new(None) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
@@ -383,13 +390,21 @@ impl Listener {
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let delay = CAPTURE_OPTIONS.with_borrow(|options| options.copy_and_save_delay_ms);
         let _ = unsafe { KillTimer(Some(self.window), COPY_SAVE_TIMER) };
-        COPY_SAVE.set(Some((sequence, None, group)));
+        let pending = CopySave {
+            sequence,
+            due: None,
+            group,
+        };
+        COPY_SAVE.set(Some(pending));
         if let Err(error) = self.send_clipboard_keys(target, PasteAction::Copy, lang) {
             COPY_SAVE.set(None);
             return Err(error);
         }
         let due = Instant::now() + Duration::from_millis(delay.into());
-        COPY_SAVE.set(Some((sequence, Some(due), group)));
+        COPY_SAVE.set(Some(CopySave {
+            due: Some(due),
+            ..pending
+        }));
         unsafe { SetTimer(Some(self.window), COPY_SAVE_TIMER, delay, None) };
         cancel_automatic(self.window);
         Ok(())
@@ -1249,7 +1264,12 @@ fn finish_manual_save(window: HWND) {
 }
 
 fn finish_copy_and_save(window: HWND) {
-    let Some((sequence, Some(due), group)) = COPY_SAVE.get() else {
+    let Some(CopySave {
+        sequence,
+        due: Some(due),
+        group,
+    }) = COPY_SAVE.get()
+    else {
         return;
     };
     if Instant::now() < due {

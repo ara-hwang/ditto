@@ -1,0 +1,252 @@
+use std::fmt;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HotkeyModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Hotkey {
+    pub modifiers: HotkeyModifiers,
+    pub vk: u16,
+}
+
+impl Default for Hotkey {
+    fn default() -> Self {
+        Self {
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            vk: 0xC0,
+        }
+    }
+}
+
+impl Hotkey {
+    pub fn is_valid(self) -> bool {
+        let mods = self.modifiers;
+        (mods.ctrl || mods.alt || mods.shift || mods.win)
+            && matches!(
+                self.vk,
+                0x08..=0x09 | 0x0C..=0x0D | 0x13 | 0x1B | 0x20..=0x28
+                    | 0x2C..=0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x87
+                    | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2
+            )
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mods = self.modifiers;
+        for (enabled, name) in [
+            (mods.ctrl, "Ctrl+"),
+            (mods.alt, "Alt+"),
+            (mods.shift, "Shift+"),
+            (mods.win, "Win+"),
+        ] {
+            if enabled {
+                f.write_str(name)?;
+            }
+        }
+        f.write_str(match self.vk {
+            0x08 => "Backspace",
+            0x09 => "Tab",
+            0x0C => "Clear",
+            0x0D => "Enter",
+            0x13 => "Pause",
+            0x1B => "Esc",
+            0x20 => "Space",
+            0x21 => "Page Up",
+            0x22 => "Page Down",
+            0x23 => "End",
+            0x24 => "Home",
+            0x25 => "Left",
+            0x26 => "Up",
+            0x27 => "Right",
+            0x28 => "Down",
+            0x2C => "Print Screen",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x30..=0x39 | 0x41..=0x5A => return write!(f, "{}", self.vk as u8 as char),
+            0x60..=0x69 => return write!(f, "Numpad {}", self.vk - 0x60),
+            0x6A => "Numpad *",
+            0x6B => "Numpad +",
+            0x6C => "Numpad Separator",
+            0x6D => "Numpad -",
+            0x6E => "Numpad .",
+            0x6F => "Numpad /",
+            0x70..=0x87 => return write!(f, "F{}", self.vk - 0x70 + 1),
+            0xBA => ";",
+            0xBB => "=",
+            0xBC => ",",
+            0xBD => "-",
+            0xBE => ".",
+            0xBF => "/",
+            0xC0 => "`",
+            0xDB => "[",
+            0xDC => "\\",
+            0xDD => "]",
+            0xDE => "'",
+            0xE2 => "OEM 102",
+            _ => return write!(f, "VK {:#04X}", self.vk),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Settings {
+    pub hotkey: Hotkey,
+    pub start_with_windows: bool,
+    pub max_saved_copies_enabled: bool,
+    pub max_saved_copies: u32,
+    pub expire_after_enabled: bool,
+    pub expire_after_days: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hotkey: Hotkey::default(),
+            start_with_windows: false,
+            max_saved_copies_enabled: false,
+            max_saved_copies: 500,
+            expire_after_enabled: false,
+            expire_after_days: 5,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let settings: Self = serde_json::from_slice(&data)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.validate()?;
+        let path = path.as_ref();
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(&mut temp, self)?;
+        temp.write_all(b"\n")?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if !self.hotkey.is_valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The Quick Paste shortcut must include a modifier and a non-modifier key.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_settings_use_original_defaults() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let settings = Settings::load(directory.path().join("settings.json"))?;
+        assert_eq!(settings.hotkey.to_string(), "Ctrl+`");
+        assert!(settings.hotkey.is_valid());
+        assert!(!settings.start_with_windows);
+        assert!(!settings.max_saved_copies_enabled);
+        assert_eq!(settings.max_saved_copies, 500);
+        assert!(!settings.expire_after_enabled);
+        assert_eq!(settings.expire_after_days, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_and_replaces_settings() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        Settings::default().save(&path)?;
+        let settings = Settings {
+            hotkey: Hotkey {
+                modifiers: HotkeyModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                vk: b'V'.into(),
+            },
+            start_with_windows: true,
+            max_saved_copies_enabled: true,
+            max_saved_copies: 12,
+            expire_after_enabled: true,
+            expire_after_days: 2,
+        };
+        settings.save(&path)?;
+        assert_eq!(Settings::load(&path)?, settings);
+        assert_eq!(settings.hotkey.to_string(), "Ctrl+Shift+V");
+        Ok(())
+    }
+
+    #[test]
+    fn validates_modifier_and_key_and_formats_function_keys() {
+        let mut hotkey = Hotkey {
+            modifiers: HotkeyModifiers::default(),
+            vk: 0x70,
+        };
+        assert!(!hotkey.is_valid());
+        hotkey.modifiers.alt = true;
+        assert!(hotkey.is_valid());
+        assert_eq!(hotkey.to_string(), "Alt+F1");
+        for vk in [0, 0x10, 0x11, 0x12, 0x5B, 0xA0, 0xA5, u16::MAX] {
+            hotkey.vk = vk;
+            assert!(!hotkey.is_valid());
+        }
+    }
+
+    #[test]
+    fn reports_malformed_settings_and_preserves_file_on_failed_save() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        fs::write(&path, "{")?;
+        assert_eq!(
+            Settings::load(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Settings::default().save(&path)?;
+        let invalid = Settings {
+            hotkey: Hotkey {
+                vk: 0,
+                ..Hotkey::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            invalid.save(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(Settings::load(&path)?, Settings::default());
+        Ok(())
+    }
+}

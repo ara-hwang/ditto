@@ -1,17 +1,20 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt as _;
 use std::slice;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
-use ditto_core::{Format, Formats};
+use ditto_core::{Format, Formats, Hotkey};
 use windows::Win32::Foundation::{
-    GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    WPARAM,
 };
 use windows::Win32::System::{
     DataExchange::*,
     LibraryLoader::GetModuleHandleW,
     Memory::*,
+    Registry::*,
     Threading::{AttachThreadInput, GetCurrentThreadId},
 };
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*};
@@ -21,17 +24,21 @@ const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8; // CF_DIB
 const FILE_DROP: u32 = 15; // CF_HDROP
-const HOTKEY: i32 = 1;
+const HOTKEY_IDS: [i32; 2] = [1, 2];
 const TRAY_ID: u32 = 1;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const CAPTURE_TIMER: usize = 1;
 const CAPTURE_ATTEMPTS: u8 = 10;
 const SHOW: u32 = 1;
 const QUIT: u32 = 2;
+const OPTIONS: u32 = 3;
 
 pub enum Event {
     Clipboard(Formats),
     Show(HWND),
+    Hotkey(HWND, Hotkey),
+    OpenOptions,
+    HistoryChanged,
     Quit,
 }
 
@@ -42,6 +49,7 @@ thread_local! {
     static LAST_CAPTURE: Cell<Option<u32>> = const { Cell::new(None) };
     static RETRIES: Cell<u8> = const { Cell::new(0) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
+    static REGISTERED_HOTKEY: Cell<Option<(i32, Hotkey)>> = const { Cell::new(None) };
 }
 
 pub struct Listener {
@@ -50,7 +58,7 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn new(sender: Sender<Event>) -> Result<Self> {
+    pub fn new(sender: Sender<Event>, hotkey: Hotkey) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -87,19 +95,38 @@ impl Listener {
             FORMATS.set(Some(ClipboardFormats::register()?));
             LAST_CAPTURE.set(None);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-            RegisterHotKey(
-                Some(window),
-                HOTKEY,
-                MOD_CONTROL | MOD_NOREPEAT,
-                VK_OEM_3.0.into(),
-            )
-            .context(
-                "Could not register Ctrl+`; close another Ditto instance or free the shortcut",
-            )?;
+            register_hotkey(window, HOTKEY_IDS[0], hotkey)?;
+            REGISTERED_HOTKEY.set(Some((HOTKEY_IDS[0], hotkey)));
             AddClipboardFormatListener(window).context("Could not monitor the clipboard")?;
-            add_tray(window).context("Could not add the Ditto system tray icon")?;
+            add_tray(window, hotkey).context("Could not add the Ditto system tray icon")?;
             Ok(listener)
         }
+    }
+
+    pub fn update_hotkey(&self, hotkey: Hotkey) -> Result<()> {
+        let (previous_id, previous) = REGISTERED_HOTKEY
+            .get()
+            .context("No shortcut is registered")?;
+        if hotkey == previous {
+            return Ok(());
+        }
+        let id = if previous_id == HOTKEY_IDS[0] {
+            HOTKEY_IDS[1]
+        } else {
+            HOTKEY_IDS[0]
+        };
+        register_hotkey(self.window, id, hotkey)?;
+        unsafe {
+            if let Err(error) = UnregisterHotKey(Some(self.window), previous_id) {
+                let _ = UnregisterHotKey(Some(self.window), id);
+                return Err(error).context("Could not release the previous shortcut");
+            }
+        }
+        REGISTERED_HOTKEY.set(Some((id, hotkey)));
+        let mut data = tray_data(self.window);
+        set_tray_tip(&mut data, hotkey);
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        Ok(())
     }
 
     pub fn paste(&self, target: HWND, clip: &Formats) -> Result<()> {
@@ -141,10 +168,88 @@ impl Drop for Listener {
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.window));
             let _ = KillTimer(Some(self.window), CAPTURE_TIMER);
             let _ = RemoveClipboardFormatListener(self.window);
-            let _ = UnregisterHotKey(Some(self.window), HOTKEY);
+            if let Some((id, _)) = REGISTERED_HOTKEY.take() {
+                let _ = UnregisterHotKey(Some(self.window), id);
+            }
             let _ = DestroyWindow(self.window);
             let _ = UnregisterClassW(CLASS, Some(self.instance));
         }
+    }
+}
+
+fn register_hotkey(window: HWND, id: i32, hotkey: Hotkey) -> Result<()> {
+    ensure!(
+        hotkey.is_valid(),
+        "Choose a modifier and a non-modifier key"
+    );
+    let mods = hotkey.modifiers;
+    let mut flags = MOD_NOREPEAT;
+    for (enabled, flag) in [
+        (mods.ctrl, MOD_CONTROL),
+        (mods.alt, MOD_ALT),
+        (mods.shift, MOD_SHIFT),
+        (mods.win, MOD_WIN),
+    ] {
+        if enabled {
+            flags |= flag;
+        }
+    }
+    unsafe { RegisterHotKey(Some(window), id, flags, hotkey.vk.into()) }.with_context(|| {
+        format!("Could not register {hotkey}; Windows or another app may be using it")
+    })
+}
+
+pub fn set_start_with_windows(enabled: bool) -> Result<()> {
+    let run = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = w!("DittoRust");
+    let mut key = HKEY::default();
+    let command = if enabled {
+        let exe = std::env::current_exe().context("Could not locate Ditto's executable")?;
+        Some(
+            ['"' as u16]
+                .into_iter()
+                .chain(exe.as_os_str().encode_wide())
+                .chain(['"' as u16, 0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    unsafe {
+        let status = if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                run,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, run, None, KEY_SET_VALUE, &mut key)
+        };
+        if !enabled && status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        status
+            .ok()
+            .context("Could not open Windows startup settings")?;
+        let status = if let Some(command) = &command {
+            RegSetValueExW(key, name, None, REG_SZ, Some(command))
+        } else {
+            RegDeleteValueW(key, name)
+        };
+        let _ = RegCloseKey(key);
+        if !enabled && status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        status
+            .ok()
+            .context("Could not update Windows startup settings")
     }
 }
 
@@ -223,7 +328,13 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             capture(window);
         }
         WM_TIMER if wp.0 == CAPTURE_TIMER => capture(window),
-        WM_HOTKEY if wp.0 == HOTKEY as usize => send(Event::Show(foreground_target())),
+        WM_HOTKEY => {
+            if let Some((id, hotkey)) = REGISTERED_HOTKEY.get()
+                && wp.0 == id as usize
+            {
+                send(Event::Hotkey(foreground_target(), hotkey));
+            }
+        }
         TRAY_CALLBACK if wp.0 == TRAY_ID as usize => match lp.0 as u32 {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => TRAY_TARGET.set(foreground_target()),
             WM_LBUTTONUP => send(Event::Show(TRAY_TARGET.get())),
@@ -231,7 +342,9 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             _ => {}
         },
         message if message == TASKBAR_CREATED.get() && message != 0 => {
-            let _ = add_tray(window);
+            if let Some((_, hotkey)) = REGISTERED_HOTKEY.get() {
+                let _ = add_tray(window, hotkey);
+            }
         }
         _ => return unsafe { DefWindowProcW(window, message, wp, lp) },
     }
@@ -460,9 +573,20 @@ fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn add_tray(window: HWND) -> Result<()> {
+fn set_tray_tip(data: &mut NOTIFYICONDATAW, hotkey: Hotkey) {
+    data.uFlags |= NIF_TIP;
+    for (slot, unit) in data
+        .szTip
+        .iter_mut()
+        .zip(format!("Ditto — {hotkey}").encode_utf16())
+    {
+        *slot = unit;
+    }
+}
+
+fn add_tray(window: HWND, hotkey: Hotkey) -> Result<()> {
     let mut data = tray_data(window);
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uFlags = NIF_MESSAGE | NIF_ICON;
     data.uCallbackMessage = TRAY_CALLBACK;
     data.hIcon = unsafe {
         let app_icon = GetModuleHandleW(None).ok().and_then(|module| {
@@ -477,9 +601,7 @@ fn add_tray(window: HWND) -> Result<()> {
             None => LoadIconW(None, IDI_APPLICATION)?,
         }
     };
-    for (slot, unit) in data.szTip.iter_mut().zip("Ditto — Ctrl+`".encode_utf16()) {
-        *slot = unit;
-    }
+    set_tray_tip(&mut data, hotkey);
     if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
         bail!("Shell_NotifyIconW(NIM_ADD) failed");
     }
@@ -493,6 +615,7 @@ fn tray_menu(window: HWND, target: HWND) {
         };
         let mut cursor = POINT::default();
         if AppendMenuW(menu, MF_STRING, SHOW as usize, w!("Show Quick Paste")).is_ok()
+            && AppendMenuW(menu, MF_STRING, OPTIONS as usize, w!("Options...")).is_ok()
             && AppendMenuW(menu, MF_STRING, QUIT as usize, w!("Quit Ditto")).is_ok()
             && GetCursorPos(&mut cursor).is_ok()
         {
@@ -509,6 +632,7 @@ fn tray_menu(window: HWND, target: HWND) {
             let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
             match command.0 as u32 {
                 SHOW => send(Event::Show(target)),
+                OPTIONS => send(Event::OpenOptions),
                 QUIT => send(Event::Quit),
                 _ => {}
             }

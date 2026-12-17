@@ -11,6 +11,8 @@ const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
     SELECT Main.lID FROM Main JOIN subtree ON Main.lParentID = subtree.id
     WHERE Main.bIsGroup = 1
 )";
+const PRUNABLE_CLIP: &str =
+    "bIsGroup = 0 AND lParentID <= 0 AND stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
@@ -45,6 +47,10 @@ impl Format {
 }
 
 pub type Formats = BTreeMap<Format, Vec<u8>>;
+
+mod settings;
+
+pub use settings::{Hotkey, HotkeyModifiers, Settings};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
@@ -129,7 +135,16 @@ impl History {
                 )?;
             }
         }
-        if phase_one || version == 1 {
+        let has_main_column = |name: &str| {
+            transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Main') WHERE name = ?1 COLLATE NOCASE)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        let needs_group_columns = !has_main_column("bIsGroup")?;
+        let needs_date = !has_main_column("lDate")?;
+        if needs_group_columns {
             transaction.execute_batch(
                 "ALTER TABLE Main ADD COLUMN bIsGroup INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE Main ADD COLUMN lParentID INTEGER NOT NULL DEFAULT -1;
@@ -137,13 +152,21 @@ impl History {
                  ALTER TABLE Main ADD COLUMN stickyClipGroupOrder INTEGER;",
             )?;
         }
-        if version < 2 {
+        if version < 2 || needs_group_columns {
             transaction.execute_batch(
                 "CREATE INDEX main_root_sticky
                      ON Main(lParentID, bIsGroup, stickyClipOrder DESC, clipOrder DESC);
                  CREATE INDEX main_group_sticky
                      ON Main(lParentID, bIsGroup, stickyClipGroupOrder DESC, clipOrder DESC);",
             )?;
+        }
+        if needs_date {
+            transaction.execute(
+                "ALTER TABLE Main ADD COLUMN lDate INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if version < 2 {
             transaction.pragma_update(None, "user_version", 2)?;
         }
         transaction.commit()?;
@@ -190,7 +213,8 @@ impl History {
         };
         if let Some(id) = existing {
             transaction.execute(
-                "UPDATE Main SET clipOrder = (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main)
+                "UPDATE Main SET clipOrder = (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
+                                 lDate = unixepoch()
                  WHERE lID = ?1",
                 [id],
             )?;
@@ -201,8 +225,8 @@ impl History {
                 preview.push('…');
             }
             transaction.execute(
-                "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main))",
+                "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder, lDate)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
                 params![preview, description.to_lowercase(), crc, thumbnail],
             )?;
             let id = transaction.last_insert_rowid();
@@ -214,6 +238,48 @@ impl History {
             }
         }
         transaction.commit()
+    }
+
+    pub fn prune(
+        &mut self,
+        max_copies: Option<u32>,
+        expire_after_days: Option<u32>,
+    ) -> Result<usize> {
+        if max_copies.is_none() && expire_after_days.is_none() {
+            return Ok(0);
+        }
+        let now = self
+            .0
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        self.prune_at(max_copies, expire_after_days, now)
+    }
+
+    pub fn prune_at(
+        &mut self,
+        max_copies: Option<u32>,
+        expire_after_days: Option<u32>,
+        now_secs: i64,
+    ) -> Result<usize> {
+        let transaction = self.0.transaction()?;
+        let mut removed = 0;
+        if let Some(days) = expire_after_days {
+            removed += transaction.execute(
+                &format!("DELETE FROM Main WHERE {PRUNABLE_CLIP} AND lDate > 0 AND lDate < ?1"),
+                [now_secs.saturating_sub(i64::from(days) * 86_400)],
+            )?;
+        }
+        if let Some(max_copies) = max_copies {
+            removed += transaction.execute(
+                &format!(
+                    "DELETE FROM Main WHERE lID IN (
+                         SELECT lID FROM Main WHERE bIsGroup = 0 ORDER BY clipOrder DESC LIMIT -1 OFFSET ?1
+                     ) AND {PRUNABLE_CLIP}"
+                ),
+                [max_copies],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(removed)
     }
 
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Clip>> {
@@ -363,18 +429,6 @@ impl History {
             )
             .optional()?
             .unwrap_or(false))
-    }
-
-    pub fn prune(&mut self, max_clips: Option<u32>) -> Result<usize> {
-        let Some(max_clips) = max_clips else {
-            return Ok(0);
-        };
-        self.0.execute(
-            "DELETE FROM Main WHERE lID IN (
-                 SELECT lID FROM Main WHERE bIsGroup = 0 ORDER BY clipOrder DESC LIMIT -1 OFFSET ?1
-             ) AND lParentID <= 0 AND stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL",
-            [max_clips],
-        )
     }
 
     pub fn text(&self, id: i64) -> Result<Option<String>> {
@@ -589,10 +643,10 @@ mod tests {
         let grouped = find(&history, "group-clip")?;
         assert!(history.make_top_sticky(root_sticky, ROOT_GROUP_ID)?);
         assert!(history.move_to_group(grouped, group)?);
-        assert_eq!(history.prune(None)?, 0);
-        assert_eq!(history.prune(Some(1))?, 1);
+        assert_eq!(history.prune(None, None)?, 0);
+        assert_eq!(history.prune(Some(1), None)?, 1);
         assert!(history.formats(old)?.is_empty());
-        assert_eq!(history.prune(Some(0))?, 1);
+        assert_eq!(history.prune(Some(0), None)?, 1);
         assert_eq!(
             history
                 .search("", 10)?
@@ -602,9 +656,19 @@ mod tests {
             [root_sticky, group]
         );
         assert_eq!(history.search_in_group(group, "", 10)?[0].id, grouped);
+        history.0.execute("UPDATE Main SET lDate = 1", [])?;
+        history.capture("unprotected")?;
+        let unprotected = find(&history, "unprotected")?;
+        history
+            .0
+            .execute("UPDATE Main SET lDate = 1 WHERE lID = ?1", [unprotected])?;
+        assert_eq!(history.prune_at(None, Some(1), 86_402)?, 1);
+        assert!(history.formats(unprotected)?.is_empty());
+        assert_eq!(history.search_in_group(group, "", 10)?[0].id, grouped);
+        assert_eq!(find(&history, "root-sticky")?, root_sticky);
         assert!(history.make_top_sticky(grouped, group)?);
         assert!(history.delete_group(group)?);
-        assert_eq!(history.prune(Some(0))?, 0);
+        assert_eq!(history.prune(Some(0), None)?, 0);
         Ok(())
     }
 
@@ -691,6 +755,24 @@ mod tests {
     }
 
     #[test]
+    fn prunes_least_recent_clips_and_their_payloads() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        assert_eq!(history.prune_at(Some(1), Some(1), 200_000)?, 0);
+        history.capture("first")?;
+        history.capture("second")?;
+        let second_id = history.search("", 2)?[0].id;
+        history.capture("first")?;
+
+        assert_eq!(history.prune_at(None, None, 200_000)?, 0);
+        assert_eq!(history.prune_at(Some(1), None, 200_000)?, 1);
+        assert_eq!(history.search("", 2)?[0].preview, "first");
+        assert_eq!(history.text(second_id)?, None);
+        assert_eq!(history.prune_at(Some(0), None, 200_000)?, 1);
+        assert!(history.search("", 2)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn persists_all_formats_and_uses_the_full_payload_to_deduplicate() -> Result<()> {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.sqlite3");
@@ -719,6 +801,173 @@ mod tests {
         assert_eq!(results[0].thumbnail.as_deref(), Some(b"thumb".as_slice()));
         assert_eq!(history.formats(id)?, formats);
         assert_eq!(history.formats(results[2].id)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_phase_one_and_expires_only_dated_clips_older_than_the_cutoff() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let connection = Connection::open(&path)?;
+        connection.execute_batch(
+            "CREATE TABLE Main (
+                lID INTEGER PRIMARY KEY, mText TEXT NOT NULL, searchText TEXT NOT NULL,
+                CRC INTEGER NOT NULL, clipOrder INTEGER NOT NULL
+             );
+             CREATE TABLE Data (
+                lParentID INTEGER PRIMARY KEY REFERENCES Main(lID) ON DELETE CASCADE,
+                strClipBoardFormat TEXT NOT NULL, ooData BLOB NOT NULL
+             );
+             INSERT INTO Main VALUES (1, 'legacy', 'legacy', 0, 1);
+             INSERT INTO Data VALUES (1, 'CF_UNICODETEXT', x'6c6567616379');",
+        )?;
+        drop(connection);
+        let mut history = History::open(&path)?;
+        history.capture("boundary")?;
+        assert!(history.0.query_row(
+            "SELECT lDate > 0 FROM Main WHERE mText = 'boundary'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
+        history.capture("expired")?;
+        history.capture("bumped")?;
+        let now: i64 = history
+            .0
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        history.0.execute(
+            "UPDATE Main SET lDate = ?1 WHERE mText = 'boundary'",
+            [now - 86_400],
+        )?;
+        history.0.execute(
+            "UPDATE Main SET lDate = ?1 WHERE mText IN ('expired', 'bumped')",
+            [now - 86_401],
+        )?;
+        history.capture("bumped")?;
+
+        assert_eq!(history.prune_at(None, Some(1), now)?, 1);
+        let previews: Vec<_> = history
+            .search("", 10)?
+            .into_iter()
+            .map(|clip| clip.preview)
+            .collect();
+        assert_eq!(previews, ["bumped", "boundary", "legacy"]);
+        assert_eq!(history.text(1)?.as_deref(), Some("legacy"));
+        assert_eq!(history.prune_at(Some(2), Some(1), now)?, 1);
+        assert_eq!(history.text(1)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_rolls_back_expiration_if_enforcing_the_limit_fails() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        history.capture("expired")?;
+        history.capture("protected")?;
+        history.0.execute_batch(
+            "UPDATE Main SET lDate = 1 WHERE mText = 'expired';
+             CREATE TRIGGER protect_clip BEFORE DELETE ON Main WHEN OLD.mText = 'protected'
+             BEGIN SELECT RAISE(ABORT, 'protected'); END;",
+        )?;
+        assert!(history.prune_at(Some(0), Some(1), 86_402).is_err());
+        assert_eq!(history.search("", 10)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_from_rich_history_preserves_formats_and_thumbnails() -> Result<()> {
+        verify_rich_history_migration(1)?;
+        verify_rich_history_migration(2)
+    }
+
+    fn verify_rich_history_migration(version: u32) -> Result<()> {
+        let old = Connection::open_in_memory()?;
+        old.execute_batch(
+            "CREATE TABLE Main (
+                 lID INTEGER PRIMARY KEY, mText TEXT NOT NULL, searchText TEXT NOT NULL,
+                 CRC INTEGER NOT NULL, clipOrder INTEGER NOT NULL, thumbnail BLOB
+             );
+             CREATE TABLE Data (
+                 lParentID INTEGER NOT NULL REFERENCES Main(lID) ON DELETE CASCADE,
+                 strClipBoardFormat TEXT NOT NULL, ooData BLOB NOT NULL,
+                 PRIMARY KEY (lParentID, strClipBoardFormat)
+             );
+             INSERT INTO Main VALUES (1, 'image', 'image', 0, 1, x'7468756d62');
+             INSERT INTO Data VALUES (1, 'PNG', x'0102'), (1, 'CF_DIB', x'0304');",
+        )?;
+        old.pragma_update(None, "user_version", version)?;
+        if version == 2 {
+            old.execute(
+                "ALTER TABLE Main ADD COLUMN lDate INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let mut history = History::initialize(old)?;
+        assert_eq!(history.prune_at(None, Some(1), 200_000)?, 0);
+        assert_eq!(
+            history.search("", 10)?[0].thumbnail.as_deref(),
+            Some(b"thumb".as_slice())
+        );
+        assert_eq!(
+            history.formats(1)?,
+            Formats::from([(Format::Png, vec![1, 2]), (Format::Dib, vec![3, 4])])
+        );
+
+        let new = Formats::from([(Format::Png, vec![5, 6])]);
+        history.capture_formats(&new, "new image", None)?;
+        assert_eq!(history.prune_at(Some(1), None, 200_000)?, 1);
+        assert!(history.formats(1)?.is_empty());
+        let results = history.search("", 10)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(history.formats(results[0].id)?, new);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_preserves_dates_from_the_options_preview() -> Result<()> {
+        let old = Connection::open_in_memory()?;
+        old.execute_batch(
+            "CREATE TABLE Main (
+                 lID INTEGER PRIMARY KEY, mText TEXT NOT NULL, searchText TEXT NOT NULL,
+                 CRC INTEGER NOT NULL, clipOrder INTEGER NOT NULL, lDate INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE Data (
+                 lParentID INTEGER PRIMARY KEY REFERENCES Main(lID) ON DELETE CASCADE,
+                 strClipBoardFormat TEXT NOT NULL, ooData BLOB NOT NULL
+             );
+             INSERT INTO Main VALUES (1, 'expired', 'expired', 0, 1, 1);
+             INSERT INTO Data VALUES (1, 'CF_UNICODETEXT', x'74657874');",
+        )?;
+        let mut history = History::initialize(old)?;
+        assert_eq!(history.prune_at(None, Some(1), 86_402)?, 1);
+        assert!(history.formats(1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn adds_retention_dates_to_version_two_group_history() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        let group = history.create_group("group", ROOT_GROUP_ID)?;
+        history.capture("grouped")?;
+        let clip = history.search("grouped", 10)?[0].id;
+        assert!(history.move_to_group(clip, group)?);
+        assert!(history.make_top_sticky(clip, group)?);
+        history
+            .0
+            .execute("ALTER TABLE Main DROP COLUMN lDate", [])?;
+
+        let mut history = History::initialize(history.0)?;
+        let version: u32 = history
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 2);
+        assert_eq!(history.prune_at(None, Some(1), 200_000)?, 0);
+        assert_eq!(history.search_in_group(group, "", 10)?[0].id, clip);
+        assert!(history.search_in_group(group, "", 10)?[0].is_sticky);
+        history.capture("new clip")?;
+        assert!(history.0.query_row(
+            "SELECT lDate > 0 FROM Main WHERE mText = 'new clip'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
         Ok(())
     }
 }

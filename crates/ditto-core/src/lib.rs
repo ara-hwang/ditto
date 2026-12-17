@@ -89,6 +89,7 @@ pub struct Clip {
     pub is_group: bool,
     pub parent_id: i64,
     pub is_sticky: bool,
+    pub retention_protected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -487,6 +488,52 @@ impl History {
             .0
             .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         self.prune_at(max_copies, expire_after_days, now)
+    }
+
+    pub fn delete_clips(&mut self, ids: &[i64]) -> Result<usize> {
+        self.change_clips(ids, "DELETE FROM Main WHERE lID = ?1 AND bIsGroup = 0")
+    }
+
+    pub fn delete_unused_clips(&mut self) -> Result<usize> {
+        self.0
+            .execute(&format!("DELETE FROM Main WHERE {PRUNABLE_CLIP}"), [])
+    }
+
+    pub fn set_retention_protection(&mut self, ids: &[i64], protected: bool) -> Result<usize> {
+        self.change_clips(
+            ids,
+            if protected {
+                "UPDATE Main SET retentionProtected = 1 WHERE lID = ?1 AND bIsGroup = 0"
+            } else {
+                "UPDATE Main SET retentionProtected = 0 WHERE lID = ?1 AND bIsGroup = 0"
+            },
+        )
+    }
+
+    pub fn remove_clip_shortcuts(&mut self, ids: &[i64]) -> Result<usize> {
+        self.change_clips(
+            ids,
+            "UPDATE Main SET pasteShortcut = NULL, pasteShortcutGlobal = 0
+             WHERE lID = ?1 AND bIsGroup = 0",
+        )
+    }
+
+    pub fn remove_quick_paste_text(&mut self, ids: &[i64]) -> Result<usize> {
+        self.change_clips(
+            ids,
+            "UPDATE Main SET quickPasteText = NULL WHERE lID = ?1 AND bIsGroup = 0",
+        )
+    }
+
+    fn change_clips(&mut self, ids: &[i64], sql: &str) -> Result<usize> {
+        let transaction = self.0.transaction()?;
+        let changed = {
+            let mut statement = transaction.prepare(sql)?;
+            ids.iter()
+                .try_fold(0, |count, id| statement.execute([id]).map(|n| count + n))?
+        };
+        transaction.commit()?;
+        Ok(changed)
     }
 
     pub fn prune_at(
@@ -1034,6 +1081,7 @@ mod tests {
                 is_group: false,
                 parent_id: ROOT_GROUP_ID,
                 is_sticky: false,
+                retention_protected: false,
             }]
         );
         assert_eq!(

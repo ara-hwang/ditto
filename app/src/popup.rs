@@ -15,7 +15,7 @@ use ditto_core::{
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{Sizable as _, checkbox::Checkbox};
+use gpui_kit::component::{Sizable as _, WindowExt as _, checkbox::Checkbox};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
@@ -99,22 +99,7 @@ impl OptionsState {
     }
 
     fn update_hotkeys(&self, settings: &Settings, lang: &Language) -> Result<()> {
-        let mut keys = configured_hotkeys(settings);
-        let history = self.history.borrow();
-        for (key, _) in &keys {
-            anyhow::ensure!(
-                history.clip_for_local_shortcut(*key)?.is_none(),
-                "{}",
-                lang.shortcut_in_use(*key)
-            );
-        }
-        keys.extend(
-            history
-                .clip_shortcuts(true)?
-                .into_iter()
-                .map(|(id, key)| (key, ShortcutAction::Clip(id))),
-        );
-        self.listener.update_hotkeys(&keys, lang)
+        update_hotkeys(&self.listener, &self.history.borrow(), settings, lang)
     }
 
     fn prune(&self) -> Result<usize> {
@@ -191,6 +176,29 @@ impl OptionsState {
             },
         )
     }
+}
+
+fn update_hotkeys(
+    listener: &Listener,
+    history: &History,
+    settings: &Settings,
+    lang: &Language,
+) -> Result<()> {
+    let mut keys = configured_hotkeys(settings);
+    for (key, _) in &keys {
+        anyhow::ensure!(
+            history.clip_for_local_shortcut(*key)?.is_none(),
+            "{}",
+            lang.shortcut_in_use(*key)
+        );
+    }
+    keys.extend(
+        history
+            .clip_shortcuts(true)?
+            .into_iter()
+            .map(|(id, key)| (key, ShortcutAction::Clip(id))),
+    );
+    listener.update_hotkeys(&keys, lang)
 }
 
 fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutAction)> {
@@ -505,7 +513,12 @@ fn start(cx: &mut App) -> Result<()> {
                         .spawn(async move { maintain_database(&path, action, destination, &lang) })
                         .await;
                     match result {
-                        Ok(message) => win32::report_message(Some(owner), &message, false),
+                        Ok(message) => {
+                            if matches!(action, DatabaseAction::DeleteUnusedClips) {
+                                let _ = sender.try_send(Event::HistoryChanged);
+                            }
+                            win32::report_message(Some(owner), &message, false);
+                        }
                         Err(error) => {
                             win32::report_message(Some(owner), &format!("{error:#}"), true)
                         }
@@ -610,15 +623,23 @@ fn start(cx: &mut App) -> Result<()> {
                 Event::Hotkey(target, _, action) if action != ShortcutAction::Show => {
                     let mut target = target;
                     let mut group = ROOT_GROUP_ID;
-                    if let Some((handle, view)) = &active {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            let _ = view.update(cx, |view, _| {
-                                group = view.group_id();
-                                if target.is_invalid() && window.is_window_active() {
-                                    target = view.target;
+                    if let Some((handle, view)) = &active
+                        && handle
+                            .update(cx, |_, window, cx| {
+                                if window.is_window_active() && window.has_active_dialog(cx) {
+                                    return true;
                                 }
-                            });
-                        });
+                                let _ = view.update(cx, |view, _| {
+                                    group = view.group_id();
+                                    if target.is_invalid() && window.is_window_active() {
+                                        target = view.target;
+                                    }
+                                });
+                                false
+                            })
+                            .unwrap_or(false)
+                    {
+                        continue;
                     }
                     if let Err(error) = dispatch_shortcut(&state, target, group, action) {
                         let message = state.language.borrow().shortcut_action_error(&error);
@@ -795,6 +816,12 @@ fn maintain_database(
             history.repair().context("Could not repair the database")?;
             Ok(language.database_repaired())
         }
+        DatabaseAction::DeleteUnusedClips => {
+            let deleted = history
+                .delete_unused_clips()
+                .map_err(|error| anyhow::anyhow!(language.err_delete_unused_clips(&error)))?;
+            Ok(language.unused_clips_deleted(deleted))
+        }
     }
 }
 
@@ -833,6 +860,7 @@ struct QuickPaste {
     _input_events: Subscription,
     _keys: Subscription,
     _activation: Subscription,
+    protected_icon: Arc<Image>,
 }
 
 enum Panel {
@@ -841,7 +869,7 @@ enum Panel {
     Context {
         id: Option<i64>,
         position: Point<Pixels>,
-        special: bool,
+        menu: ContextMenu,
     },
     Groups {
         moving: Option<i64>,
@@ -857,6 +885,13 @@ enum Panel {
         global: bool,
         recording: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextMenu {
+    Main,
+    SpecialPaste,
+    QuickProperties,
 }
 
 #[derive(Clone, Copy)]
@@ -879,13 +914,14 @@ enum SearchAction {
 enum MenuAction {
     Activate(i64),
     Paste(PasteMode),
-    SpecialPaste,
-    BackToContext,
+    Context(ContextMenu),
     Sticky(i64),
     Star(i64),
     Move(i64),
     Edit(GroupEdit),
     Delete(i64),
+    DeleteEntries,
+    ChangeEntries(EntryChange),
     NewClip,
     EditClip,
     Properties(i64),
@@ -896,6 +932,14 @@ enum MenuAction {
     Quit,
 }
 
+#[derive(Clone, Copy)]
+enum EntryChange {
+    Delete,
+    RetentionProtection(bool),
+    RemoveHotKey,
+    RemoveQuickPaste,
+}
+
 struct HistoryRow {
     id: i64,
     preview: String,
@@ -903,6 +947,7 @@ struct HistoryRow {
     is_group: bool,
     parent_id: i64,
     is_sticky: bool,
+    retention_protected: bool,
 }
 
 impl From<Clip> for HistoryRow {
@@ -916,6 +961,7 @@ impl From<Clip> for HistoryRow {
             is_group: clip.is_group,
             parent_id: clip.parent_id,
             is_sticky: clip.is_sticky,
+            retention_protected: clip.retention_protected,
         }
     }
 }
@@ -990,6 +1036,10 @@ impl QuickPaste {
             _input_events: subscription,
             _keys: keys,
             _activation: activation,
+            protected_icon: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../res/yellow_star_16_16.png").to_vec(),
+            )),
         };
         view.refresh(true, cx);
         window.focus(&view.input.read(cx).focus_handle(cx), cx);
@@ -1112,6 +1162,9 @@ impl QuickPaste {
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         if matches!(self.panel, Panel::Properties { .. }) {
             self.properties_key_down(key, window, cx);
             return;
@@ -1184,11 +1237,17 @@ impl QuickPaste {
             {
                 self.select_all(window, cx);
             }
-            (false, false, "escape")
-                if matches!(self.panel, Panel::Context { special: true, .. }) =>
+            (false, false, "delete")
+                if !editing
+                    && (self.list_focus.is_focused(window)
+                        || self.input.read(cx).value().is_empty()) =>
             {
-                if let Panel::Context { special, .. } = &mut self.panel {
-                    *special = false;
+                self.request_delete_entries(window, cx);
+            }
+            (false, false, "escape") if matches!(self.panel, Panel::Context { menu, .. } if menu != ContextMenu::Main) =>
+            {
+                if let Panel::Context { menu, .. } = &mut self.panel {
+                    *menu = ContextMenu::Main;
                 }
                 cx.notify();
             }
@@ -1275,6 +1334,14 @@ impl QuickPaste {
             .map(|row| row.id)
     }
 
+    fn selected_clip_ids(&self) -> Vec<i64> {
+        self.rows
+            .iter()
+            .filter(|row| !row.is_group && self.selection.contains(row.id))
+            .map(|row| row.id)
+            .collect()
+    }
+
     fn group_id(&self) -> i64 {
         self.current_group
             .as_ref()
@@ -1295,12 +1362,7 @@ impl QuickPaste {
             }
             return;
         }
-        let ids: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|row| !row.is_group && self.selection.contains(row.id))
-            .map(|row| row.id)
-            .collect();
+        let ids = self.selected_clip_ids();
         if ids.is_empty() {
             return;
         }
@@ -1955,21 +2017,90 @@ impl QuickPaste {
         }
     }
 
+    fn request_delete_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.close_panel(window, cx);
+        window.focus(&self.list_focus, cx);
+        if !self.settings.borrow().prompt_when_deleting_clips {
+            self.change_entries(&ids, EntryChange::Delete, cx);
+            return;
+        }
+
+        let lang = self.language.borrow().clone();
+        let view = cx.weak_entity();
+        let ids: Rc<[i64]> = ids.into();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let ids = ids.clone();
+            alert
+                .confirm()
+                .centered()
+                .width(px(268.))
+                .title(lang.delete_selected_clips_prompt())
+                .ok_text(lang.ok())
+                .cancel_text(lang.cancel())
+                .on_ok(move |_, _, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.change_entries(&ids, EntryChange::Delete, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn change_entries(&mut self, ids: &[i64], action: EntryChange, cx: &mut Context<Self>) {
+        let result = {
+            let mut history = self.history.borrow_mut();
+            match action {
+                EntryChange::Delete => history.delete_clips(ids),
+                EntryChange::RetentionProtection(protected) => {
+                    history.set_retention_protection(ids, protected)
+                }
+                EntryChange::RemoveHotKey => history.remove_clip_shortcuts(ids),
+                EntryChange::RemoveQuickPaste => history.remove_quick_paste_text(ids),
+            }
+        };
+        match result {
+            Ok(_) => {
+                self.refresh(false, cx);
+                if matches!(action, EntryChange::Delete | EntryChange::RemoveHotKey) {
+                    let result = update_hotkeys(
+                        &self.listener,
+                        &self.history.borrow(),
+                        &self.settings.borrow(),
+                        &self.language.borrow(),
+                    );
+                    if let Err(error) = result {
+                        let message = self.language.borrow().shortcut_action_error(&error);
+                        self.show_error(message, cx);
+                    }
+                }
+            }
+            Err(error) => {
+                let message = self.language.borrow().err_change_clip_entries(&error);
+                self.show_error(message, cx);
+            }
+        }
+    }
+
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(action, MenuAction::SpecialPaste | MenuAction::BackToContext) {
-            if let Panel::Context { special, .. } = &mut self.panel {
-                *special = matches!(action, MenuAction::SpecialPaste);
+        if let MenuAction::Context(next) = action {
+            if let Panel::Context { menu, .. } = &mut self.panel {
+                *menu = next;
                 cx.notify();
             }
             return;
         }
-        if !matches!(action, MenuAction::Delete(_)) {
+        if !matches!(action, MenuAction::Delete(_) | MenuAction::DeleteEntries) {
             self.close_panel(window, cx);
         }
         match action {
             MenuAction::Activate(id) => self.browse(id, window, cx),
             MenuAction::Paste(mode) => self.paste_selection(mode, window, cx),
-            MenuAction::SpecialPaste | MenuAction::BackToContext => unreachable!(),
+            MenuAction::Context(_) => unreachable!(),
             MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
             MenuAction::Star(id) => {
                 let result = self.history.borrow().toggle_starred(id);
@@ -1984,6 +2115,10 @@ impl QuickPaste {
             MenuAction::Move(id) => self.show_groups(Some(id), cx),
             MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
             MenuAction::Delete(id) => self.delete_group(id, window, cx),
+            MenuAction::DeleteEntries => self.request_delete_entries(window, cx),
+            MenuAction::ChangeEntries(action) => {
+                self.change_entries(&self.selected_clip_ids(), action, cx);
+            }
             MenuAction::NewClip => self.edit_clip(true, window, cx),
             MenuAction::EditClip => self.edit_clip(false, window, cx),
             MenuAction::Properties(id) => self.show_properties(id, cx),
@@ -2007,7 +2142,7 @@ impl QuickPaste {
         self.panel = Panel::Context {
             id,
             position,
-            special: false,
+            menu: ContextMenu::Main,
         };
         cx.notify();
     }
@@ -2113,17 +2248,18 @@ impl QuickPaste {
         &self,
         id: Option<i64>,
         position: Point<Pixels>,
-        special: bool,
+        menu: ContextMenu,
         viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let theme = self.palette.get();
         let lang = self.language.borrow();
         let row = id.and_then(|id| self.rows.iter().find(|row| row.id == id));
+        let special = menu == ContextMenu::SpecialPaste;
         let mut actions = if special {
             std::iter::once((
                 format!("‹ {}", lang.special_paste()),
-                MenuAction::BackToContext,
+                MenuAction::Context(ContextMenu::Main),
             ))
             .chain(
                 PasteMode::SPECIAL
@@ -2131,6 +2267,29 @@ impl QuickPaste {
                     .map(|&(_, mode)| (lang.special_paste_label(mode), MenuAction::Paste(mode))),
             )
             .collect()
+        } else if menu == ContextMenu::QuickProperties {
+            vec![
+                (
+                    format!("‹ {}", lang.quick_properties()),
+                    MenuAction::Context(ContextMenu::Main),
+                ),
+                (
+                    lang.never_auto_delete(),
+                    MenuAction::ChangeEntries(EntryChange::RetentionProtection(true)),
+                ),
+                (
+                    lang.auto_delete(),
+                    MenuAction::ChangeEntries(EntryChange::RetentionProtection(false)),
+                ),
+                (
+                    lang.remove_hot_key(),
+                    MenuAction::ChangeEntries(EntryChange::RemoveHotKey),
+                ),
+                (
+                    lang.remove_quick_paste(),
+                    MenuAction::ChangeEntries(EntryChange::RemoveQuickPaste),
+                ),
+            ]
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;
             vec![
@@ -2153,8 +2312,9 @@ impl QuickPaste {
                 (lang.view_full_description(), MenuAction::Description(id)),
                 (
                     format!("{}  ›", lang.special_paste()),
-                    MenuAction::SpecialPaste,
+                    MenuAction::Context(ContextMenu::SpecialPaste),
                 ),
+                (lang.delete_entry(), MenuAction::DeleteEntries),
                 (
                     if row.is_sticky {
                         lang.remove_sticky()
@@ -2179,12 +2339,16 @@ impl QuickPaste {
                 (lang.new_group_menu(), MenuAction::Edit(GroupEdit::Create)),
                 (lang.edit_clip(), MenuAction::EditClip),
                 (lang.clip_properties_menu(), MenuAction::Properties(id)),
+                (
+                    format!("{}  ›", lang.quick_properties()),
+                    MenuAction::Context(ContextMenu::QuickProperties),
+                ),
                 (lang.new_clip(), MenuAction::NewClip),
             ]
         } else {
             vec![(lang.new_clip(), MenuAction::NewClip)]
         };
-        if !special {
+        if menu == ContextMenu::Main {
             actions.extend([
                 (
                     lang.clipboard_connection(self.settings.borrow().capture.connected),
@@ -2195,7 +2359,11 @@ impl QuickPaste {
                 (lang.tray_quit().replace('&', ""), MenuAction::Quit),
             ]);
         }
-        let width = px(if special { 237. } else { 205. });
+        let width = px(if menu == ContextMenu::Main {
+            205.
+        } else {
+            237.
+        });
         let height = px(24. * actions.len() as f32 + 2.).min(viewport.height - px(6.));
         Some(
             div()
@@ -2218,10 +2386,10 @@ impl QuickPaste {
                 )
                 .child(
                     div()
-                        .id(if special {
-                            "special-paste-menu"
-                        } else {
-                            "context-menu"
+                        .id(match menu {
+                            ContextMenu::SpecialPaste => "special-paste-menu",
+                            ContextMenu::QuickProperties => "quick-properties-menu",
+                            ContextMenu::Main => "context-menu",
                         })
                         .absolute()
                         .left(position.x.min(viewport.width - width - px(26.)).max(px(0.)))
@@ -2265,6 +2433,7 @@ impl QuickPaste {
                                             MenuAction::Description(_) => Some("F3"),
                                             MenuAction::EditClip => Some("Ctrl+E"),
                                             MenuAction::NewClip => Some("Ctrl+N"),
+                                            MenuAction::DeleteEntries => Some("Del"),
                                             _ => None,
                                         },
                                         |button, shortcut| button.justify_between().child(shortcut),
@@ -2715,6 +2884,15 @@ impl Render for QuickPaste {
                                 .child(number.to_string()),
                         )
                     })
+                    .when(clip.retention_protected, |row| {
+                        row.child(
+                            img(self.protected_icon.clone())
+                                .ml(px(2.))
+                                .size(px(16.))
+                                .self_center()
+                                .flex_shrink_0(),
+                        )
+                    })
                     .when_some(clip.thumbnail.clone(), |row, thumbnail| {
                         row.child(
                             img(thumbnail)
@@ -2894,11 +3072,9 @@ impl Render for QuickPaste {
                 body.child(self.search_menu(cx))
             })
             .children(match &self.panel {
-                Panel::Context {
-                    id,
-                    position,
-                    special,
-                } => self.context_menu(*id, *position, *special, window.viewport_size(), cx),
+                Panel::Context { id, position, menu } => {
+                    self.context_menu(*id, *position, *menu, window.viewport_size(), cx)
+                }
                 _ => None,
             })
             .children(match &self.panel {

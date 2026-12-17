@@ -199,7 +199,8 @@ impl History {
         };
         let mut statement = self.0.prepare_cached(&format!(
             "SELECT Main.lID, Main.mText, Main.thumbnail, Main.bIsGroup, Main.lParentID,
-                    Main.{sticky} IS NOT NULL, Main.quickPasteText, {full_text}
+                    Main.{sticky} IS NOT NULL, Main.quickPasteText, {full_text},
+                    Main.retentionProtected
              FROM Main {join} WHERE {scope} {starred} AND (?2 IS NULL OR instr(Main.searchText, ?2) > 0)
              ORDER BY Main.{sticky} DESC NULLS LAST, Main.bIsGroup ASC, Main.clipOrder DESC
              LIMIT ?3"
@@ -224,6 +225,7 @@ impl History {
                 is_group: row.get(3)?,
                 parent_id: row.get(4)?,
                 is_sticky: row.get(5)?,
+                retention_protected: row.get(8)?,
             });
         }
         Ok(clips)

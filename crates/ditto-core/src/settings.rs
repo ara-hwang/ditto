@@ -143,6 +143,7 @@ pub struct Settings {
     pub max_saved_copies: u32,
     pub expire_after_enabled: bool,
     pub expire_after_days: u32,
+    pub prompt_when_deleting_clips: bool,
     pub multi_paste_separator: String,
     pub multi_paste_reverse: bool,
     pub language: Option<String>,
@@ -247,6 +248,7 @@ impl Default for Settings {
             max_saved_copies: 500,
             expire_after_enabled: false,
             expire_after_days: 5,
+            prompt_when_deleting_clips: true,
             multi_paste_separator: DEFAULT_SEPARATOR.into(),
             multi_paste_reverse: DEFAULT_REVERSE,
             language: None,
@@ -347,6 +349,7 @@ mod tests {
         assert_eq!(settings.max_saved_copies, 500);
         assert!(!settings.expire_after_enabled);
         assert_eq!(settings.expire_after_days, 5);
+        assert!(settings.prompt_when_deleting_clips);
         assert_eq!(settings.multi_paste_separator, "[LF]");
         assert!(settings.multi_paste_reverse);
         assert_eq!(settings.max_clip_size_bytes, 0);
@@ -391,6 +394,7 @@ mod tests {
             max_saved_copies: 12,
             expire_after_enabled: true,
             expire_after_days: 2,
+            prompt_when_deleting_clips: false,
             multi_paste_separator: " | [lf] ".into(),
             multi_paste_reverse: false,
             language: Some("Korean".into()),

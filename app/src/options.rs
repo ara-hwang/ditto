@@ -9,7 +9,7 @@ use ditto_core::{
     Settings,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -140,6 +140,7 @@ pub enum DatabaseAction {
     Backup,
     Compact,
     Repair,
+    DeleteUnusedClips,
 }
 
 type DatabaseActionHandler = dyn Fn(DatabaseAction, &Window);
@@ -415,6 +416,9 @@ impl OptionsWindow {
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         if let Some(field) = self.recording(window) {
             match (key.key.as_str(), key.modifiers.modified()) {
                 ("escape", false) => {
@@ -674,6 +678,16 @@ impl OptionsWindow {
                         self.draft.expire_after_enabled,
                     ))
                     .child(lang.days()),
+            )
+            .child(
+                Checkbox::new("prompt-on-delete")
+                    .small()
+                    .label(lang.prompt_when_deleting_clips())
+                    .checked(self.draft.prompt_when_deleting_clips)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.prompt_when_deleting_clips = *checked;
+                        view.edited(cx);
+                    })),
             )
             .child(
                 div()
@@ -1162,6 +1176,32 @@ impl OptionsWindow {
                 ),
             )
             .child(lang.repair_database_hint())
+            .child(div().child(
+                dialog_button("delete-unused-clips", lang.delete_unused_clips(), cx).on_click(
+                    cx.listener(|view, _, window, cx| view.confirm_delete_unused_clips(window, cx)),
+                ),
+            ))
+    }
+
+    fn confirm_delete_unused_clips(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.language.borrow().clone();
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .centered()
+                .title(lang.delete_unused_clips())
+                .description(lang.delete_unused_clips_prompt())
+                .ok_text(lang.ok())
+                .cancel_text(lang.cancel())
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |view, _| {
+                        (view.database_action)(DatabaseAction::DeleteUnusedClips, window);
+                    });
+                    true
+                })
+        });
     }
 }
 

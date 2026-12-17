@@ -227,20 +227,65 @@ impl History {
                 [id],
             )?;
         } else {
-            let mut chars = description.chars();
-            let mut preview: String = chars.by_ref().take(160).collect();
-            if chars.next().is_some() {
-                preview.push('…');
-            }
             transaction.execute(
                 "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder, lDate)
                  VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
-                params![preview, description.to_lowercase(), crc, thumbnail],
+                params![short_description(description), description.to_lowercase(), crc, thumbnail],
             )?;
             let id = transaction.last_insert_rowid();
             save_formats(&transaction, id, formats)?;
         }
         transaction.commit()
+    }
+
+    /// Save a text-editor draft without applying clipboard-capture deduplication.
+    pub fn save_clip_text(
+        &mut self,
+        id: Option<i64>,
+        group_id: i64,
+        text: &str,
+        update_description: bool,
+    ) -> Result<i64> {
+        if text.is_empty() {
+            return Err(Error::InvalidQuery);
+        }
+        let formats = Formats::from([(Format::UnicodeText, text.as_bytes().to_vec())]);
+        let crc = format_crc(&formats);
+        let description = short_description(text);
+        let search = text.to_lowercase();
+        let tx = self.0.transaction()?;
+        let id = if let Some(id) = id {
+            let updated = tx.execute(
+                "UPDATE Main SET mText = COALESCE(?2, mText), searchText = ?3,
+                                 CRC = ?4, thumbnail = NULL
+                 WHERE lID = ?1 AND bIsGroup = 0",
+                params![id, update_description.then_some(description), search, crc],
+            )?;
+            if updated == 0 {
+                return Err(Error::QueryReturnedNoRows);
+            }
+            tx.execute("DELETE FROM Data WHERE lParentID = ?1", [id])?;
+            id
+        } else {
+            if group_id != ROOT_GROUP_ID
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM Main WHERE lID = ?1 AND bIsGroup = 1)",
+                    [group_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Error::QueryReturnedNoRows);
+            }
+            tx.execute(
+                "INSERT INTO Main(mText, searchText, CRC, lParentID, clipOrder, lDate)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
+                params![description, search, crc, group_id],
+            )?;
+            tx.last_insert_rowid()
+        };
+        save_formats(&tx, id, &formats)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn prune(
@@ -482,6 +527,15 @@ impl History {
     }
 }
 
+fn short_description(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut preview: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
 fn sticky_column(group_id: i64) -> Result<&'static str> {
     match group_id {
         ROOT_GROUP_ID => Ok("stickyClipOrder"),
@@ -553,6 +607,67 @@ fn save_formats(connection: &Connection, id: i64, formats: &Formats) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_replaces_clip_formats_without_moving_the_clip_or_group() -> Result<()> {
+        let mut history = History::initialize(Connection::open_in_memory()?)?;
+        history.capture_formats(
+            &Formats::from([
+                (Format::UnicodeText, b"old".to_vec()),
+                (Format::Html, b"stale markup".to_vec()),
+            ]),
+            "old",
+            Some(b"stale thumbnail"),
+        )?;
+        let id = history.search("", 10)?[0].id;
+        let group = history.create_group("Work", ROOT_GROUP_ID)?;
+        history.move_to_group(id, group)?;
+        history.make_top_sticky(id, group)?;
+        assert_eq!(
+            history.save_clip_text(Some(id), ROOT_GROUP_ID, "新しい\ntext", false)?,
+            id
+        );
+        let rows = history.search_in_group(group, "新しい", 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].preview, "old");
+        assert_eq!(rows[0].thumbnail, None);
+        assert!(rows[0].is_sticky);
+        assert_eq!(history.formats(id)?.len(), 1);
+        assert_eq!(history.text(id)?.as_deref(), Some("新しい\ntext"));
+        history.save_clip_text(Some(id), group, "updated", true)?;
+        assert_eq!(
+            history.search_in_group(group, "", 10)?[0].preview,
+            "updated"
+        );
+        assert!(history.save_clip_text(Some(id), group, "", true).is_err());
+        assert_eq!(history.text(id)?.as_deref(), Some("updated"));
+        Ok(())
+    }
+
+    #[test]
+    fn new_text_clips_are_distinct_and_created_in_the_current_group() -> Result<()> {
+        let mut history = History::initialize(Connection::open_in_memory()?)?;
+        let group = history.create_group("Work", ROOT_GROUP_ID)?;
+        let first = history.save_clip_text(None, group, "duplicate", true)?;
+        let second = history.save_clip_text(None, group, "duplicate", true)?;
+        let rows = history.search_in_group(group, "DUPLICATE", 10)?;
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert_eq!(history.text(second)?.as_deref(), Some("duplicate"));
+        assert!(
+            history
+                .save_clip_text(None, group + 100, "missing group", true)
+                .is_err()
+        );
+        assert!(
+            history
+                .save_clip_text(Some(group), ROOT_GROUP_ID, "not a clip", true)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn pasted_clips_move_to_the_front_in_selection_order_without_moving_groups() -> Result<()> {

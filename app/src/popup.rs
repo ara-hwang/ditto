@@ -16,6 +16,8 @@ use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
+use crate::clip_editor::{ClipEditor, Draft};
+use crate::description_window::DescriptionWindow;
 use crate::options::{DatabaseAction, OptionsWindow};
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
@@ -312,6 +314,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let listener = state.listener.clone();
                     let settings = state.settings.clone();
                     let palette = state.palette.clone();
+                    let events = sender.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
@@ -325,7 +328,7 @@ fn start(cx: &mut App) -> Result<()> {
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title("Ditto Quick Paste");
                             cx.new(|cx| {
-                                QuickPaste::new(history, listener, settings, palette, target, window, cx)
+                                QuickPaste::new(history, listener, settings, palette, (target, events), window, cx)
                             })
                         })
                     });
@@ -469,6 +472,7 @@ struct QuickPaste {
     listener: Rc<Listener>,
     palette: Rc<Cell<Palette>>,
     target: HWND,
+    events: async_channel::Sender<Event>,
     input: Entity<InputState>,
     rows: Vec<HistoryRow>,
     selection: Selection,
@@ -478,6 +482,8 @@ struct QuickPaste {
     scroll: ScrollHandle,
     current_group: Option<Group>,
     panel: Panel,
+    description: Option<(AnyWindowHandle, WeakEntity<DescriptionWindow>)>,
+    opening_description: bool,
     error: Option<String>,
     _input_events: Subscription,
     _keys: Subscription,
@@ -487,7 +493,7 @@ struct QuickPaste {
 enum Panel {
     Closed,
     Context {
-        id: i64,
+        id: Option<i64>,
         position: Point<Pixels>,
         special: bool,
     },
@@ -517,6 +523,9 @@ enum MenuAction {
     Move(i64),
     Edit(GroupEdit),
     Delete(i64),
+    NewClip,
+    EditClip,
+    Description(i64),
 }
 
 struct HistoryRow {
@@ -549,7 +558,7 @@ impl QuickPaste {
         listener: Rc<Listener>,
         settings: Rc<RefCell<Settings>>,
         palette: Rc<Cell<Palette>>,
-        target: HWND,
+        (target, events): (HWND, async_channel::Sender<Event>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -566,12 +575,26 @@ impl QuickPaste {
                 let _ = view.update(cx, |view, cx| view.key_down(&event.keystroke, window, cx));
             }
         });
-        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && !win32::foreground_target().is_invalid() {
+                view.close_description(cx);
+            }
+            cx.notify();
+        });
+        cx.on_release(|view, cx| {
+            if let Some((handle, _)) = view.description.take() {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        })
+        .detach();
         let mut view = Self {
             history,
             listener,
             palette,
             target,
+            events,
             input,
             rows: Vec::new(),
             selection: Selection::default(),
@@ -581,6 +604,8 @@ impl QuickPaste {
             scroll: ScrollHandle::new(),
             current_group: None,
             panel: Panel::Closed,
+            description: None,
+            opening_description: false,
             error: None,
             _input_events: subscription,
             _keys: keys,
@@ -633,6 +658,24 @@ impl QuickPaste {
         let cursor = self.selection.cursor;
         match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
             (true, false, "g") if !editing => self.toggle_groups(cx),
+            (true, false, "n") if !editing => self.edit_clip(true, window, cx),
+            (true, _, "e") if !editing => self.edit_clip(false, window, cx),
+            (false, shift, "f3") if !editing => {
+                let search = !self.input.read(cx).value().is_empty();
+                if !(search && self.with_description(cx, |view, _, cx| view.find(shift, cx)))
+                    && !self.close_description(cx)
+                    && let Some(id) = self.selected_id()
+                {
+                    self.show_description(id, window, cx);
+                }
+            }
+            (false, false, "n" | "p") if self.with_description(cx, |_, _, _| {}) => {
+                if let Some(content) = self.next_description(key.key == "p", cx) {
+                    self.with_description(cx, |view, window, cx| view.replace(content, window, cx));
+                }
+            }
+            (false, false, "w")
+                if self.with_description(cx, |view, window, cx| view.toggle_wrap(window, cx)) => {}
             (true, false, "p") if !editing => {
                 if let Some(id) = self.selected_id() {
                     self.toggle_sticky(id, cx);
@@ -656,6 +699,7 @@ impl QuickPaste {
             (false, false, "escape") if !matches!(self.panel, Panel::Closed) => {
                 self.close_panel(window, cx)
             }
+            (false, false, "escape") if self.close_description(cx) => {}
             (false, false, "escape") => {
                 if let Some(group) = &self.current_group {
                     self.browse(group.parent_id, window, cx);
@@ -687,9 +731,7 @@ impl QuickPaste {
                 cx,
             ),
             (false, false, "menu") | (false, true, "f10") if !editing => {
-                if let Some(id) = self.selected_id() {
-                    self.open_context(id, point(px(24.), px(30.)), cx);
-                }
+                self.open_context(self.selected_id(), point(px(24.), px(30.)), cx);
             }
             _ => return,
         }
@@ -805,7 +847,220 @@ impl QuickPaste {
         cx.notify();
     }
 
+    fn edit_clip(&mut self, new: bool, window: &Window, cx: &mut Context<Self>) {
+        let drafts = if new {
+            Vec::new()
+        } else {
+            let result = {
+                let history = self.history.borrow();
+                self.rows
+                    .iter()
+                    .filter(|row| !row.is_group && self.selection.contains(row.id))
+                    .map(|row| {
+                        Ok(history.text(row.id)?.map(|text| Draft {
+                            id: Some(row.id),
+                            label: row.preview.chars().take(30).collect(),
+                            text,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            match result {
+                Ok(drafts) => {
+                    let drafts: Vec<_> = drafts.into_iter().flatten().collect();
+                    if drafts.is_empty() {
+                        self.show_error("The selected clips do not contain editable text.", cx);
+                        return;
+                    }
+                    drafts
+                }
+                Err(error) => {
+                    self.show_error(format!("Could not open the selected clips: {error}"), cx);
+                    return;
+                }
+            }
+        };
+        self.close_description(cx);
+        let parent = window.window_handle();
+        let task = ClipEditor::open(
+            self.history.clone(),
+            self.listener.clone(),
+            self.events.clone(),
+            self.group_id(),
+            self.palette.get(),
+            drafts,
+            cx,
+        );
+        cx.spawn(async move |view, cx| match task.await {
+            Ok((handle, _)) => {
+                let _ = parent.update(cx, |_, window, _| window.remove_window());
+                if let Ok(Some(hwnd)) = handle.update(cx, |_, window, _| native_window(window)) {
+                    win32::focus_window(hwnd);
+                }
+            }
+            Err(error) => {
+                let _ = view.update(cx, |view, cx| {
+                    view.show_error(format!("Could not open the clip editor: {error}"), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn description_content(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<preview::FullContent> {
+        let row = self.rows.iter().find(|row| row.id == id && !row.is_group)?;
+        let result = self
+            .history
+            .borrow()
+            .formats(id)
+            .map(|formats| preview::full_content(&formats, &row.preview));
+        match result {
+            Ok(content) => Some(content),
+            Err(error) => {
+                self.show_error(format!("Could not read clip description: {error}"), cx);
+                None
+            }
+        }
+    }
+
+    fn show_description(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
+        if self.opening_description {
+            return;
+        }
+        let Some(content) = self.description_content(id, cx) else {
+            return;
+        };
+        self.close_description(cx);
+        let parent = window.window_handle();
+        let view = cx.weak_entity();
+        let navigate = Box::new(move |previous, cx: &mut App| {
+            parent
+                .update(cx, |_, _, cx| {
+                    view.update(cx, |view, cx| view.next_description(previous, cx))
+                        .ok()
+                        .flatten()
+                })
+                .ok()
+                .flatten()
+        });
+        let row_y = px(36. * (self.selection.cursor + 1) as f32)
+            + self.scroll.offset().y
+            + if self.current_group.is_some() {
+                px(27.)
+            } else {
+                px(0.)
+            };
+        let anchor = window.bounds().origin
+            + point(px(0.), row_y.clamp(px(0.), window.viewport_size().height));
+        let query = self.input.read(cx).value().to_lowercase();
+        self.opening_description = true;
+        let task = DescriptionWindow::open(
+            content,
+            self.palette.get(),
+            query,
+            anchor,
+            navigate,
+            window,
+            cx,
+        );
+        cx.spawn(async move |view, cx| match task.await {
+            Ok((handle, description)) => {
+                if view
+                    .update(cx, |view, _| {
+                        view.opening_description = false;
+                        view.description = Some((handle, description.downgrade()));
+                    })
+                    .is_err()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            Err(error) => {
+                let _ = view.update(cx, |view, cx| {
+                    view.opening_description = false;
+                    view.show_error(
+                        format!("Could not open the description window: {error}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn next_description(
+        &mut self,
+        previous: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<preview::FullContent> {
+        let selected: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.is_group && self.selection.contains(row.id))
+            .map(|(index, _)| index)
+            .collect();
+        let cursor = self.selection.cursor;
+        let index = if selected.len() > 1 {
+            let offset = selected
+                .iter()
+                .position(|&index| index == cursor)
+                .unwrap_or(0);
+            let next = if previous {
+                offset + selected.len() - 1
+            } else {
+                offset + 1
+            };
+            let index = selected[next % selected.len()];
+            self.selection.cursor = index;
+            self.scroll.scroll_to_item(index);
+            cx.notify();
+            index
+        } else {
+            let index = if previous {
+                (0..cursor).rev().find(|&index| !self.rows[index].is_group)
+            } else {
+                (cursor + 1..self.rows.len()).find(|&index| !self.rows[index].is_group)
+            }?;
+            self.select(index, false, false, cx);
+            index
+        };
+        self.description_content(self.rows[index].id, cx)
+    }
+
+    fn with_description(
+        &mut self,
+        cx: &mut App,
+        f: impl FnOnce(&mut DescriptionWindow, &mut Window, &mut Context<DescriptionWindow>),
+    ) -> bool {
+        if let Some((handle, view)) = &self.description
+            && handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| f(view, window, cx))
+                })
+                .is_ok_and(|result| result.is_ok())
+        {
+            true
+        } else {
+            self.description = None;
+            false
+        }
+    }
+
+    fn close_description(&mut self, cx: &mut App) -> bool {
+        self.description.take().is_some_and(|(handle, _)| {
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_ok()
+        })
+    }
+
     fn browse(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_description(cx);
         let group = if id == ROOT_GROUP_ID {
             Ok(None)
         } else {
@@ -986,10 +1241,13 @@ impl QuickPaste {
             MenuAction::Move(id) => self.show_groups(Some(id), cx),
             MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
             MenuAction::Delete(id) => self.delete_group(id, window, cx),
+            MenuAction::NewClip => self.edit_clip(true, window, cx),
+            MenuAction::EditClip => self.edit_clip(false, window, cx),
+            MenuAction::Description(id) => self.show_description(id, window, cx),
         }
     }
 
-    fn open_context(&mut self, id: i64, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn open_context(&mut self, id: Option<i64>, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.panel = Panel::Context {
             id,
             position,
@@ -1000,14 +1258,14 @@ impl QuickPaste {
 
     fn context_menu(
         &self,
-        id: i64,
+        id: Option<i64>,
         position: Point<Pixels>,
         special: bool,
         viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let theme = self.palette.get();
-        let row = self.rows.iter().find(|row| row.id == id)?;
+        let row = id.and_then(|id| self.rows.iter().find(|row| row.id == id));
         let actions = if special {
             std::iter::once(("‹ Special Paste", MenuAction::BackToContext))
                 .chain(
@@ -1016,15 +1274,19 @@ impl QuickPaste {
                         .map(|&(label, mode)| (label, MenuAction::Paste(mode))),
                 )
                 .collect()
-        } else if row.is_group {
+        } else if let Some(row) = row.filter(|row| row.is_group) {
+            let id = row.id;
             vec![
                 ("Open Group", MenuAction::Activate(id)),
                 ("Rename Group...", MenuAction::Edit(GroupEdit::Rename(id))),
                 ("Delete Group", MenuAction::Delete(id)),
+                ("New Clip", MenuAction::NewClip),
             ]
-        } else {
+        } else if let Some(row) = row {
+            let id = row.id;
             vec![
                 ("Paste", MenuAction::Paste(PasteMode::Normal)),
+                ("View Full Description", MenuAction::Description(id)),
                 ("Special Paste  ›", MenuAction::SpecialPaste),
                 (
                     if row.is_sticky {
@@ -1036,9 +1298,13 @@ impl QuickPaste {
                 ),
                 ("Move to Group", MenuAction::Move(id)),
                 ("New Group...", MenuAction::Edit(GroupEdit::Create)),
+                ("Edit Clip", MenuAction::EditClip),
+                ("New Clip", MenuAction::NewClip),
             ]
+        } else {
+            vec![("New Clip", MenuAction::NewClip)]
         };
-        let width = px(if special { 237. } else { 179. });
+        let width = px(if special { 237. } else { 205. });
         let height = px(24. * actions.len() as f32 + 2.).min(viewport.height - px(6.));
         Some(
             div()
@@ -1102,6 +1368,15 @@ impl QuickPaste {
                                             ))
                                         ),
                                         |button| button.justify_between().child("Shift+Enter"),
+                                    )
+                                    .when_some(
+                                        match action {
+                                            MenuAction::Description(_) => Some("F3"),
+                                            MenuAction::EditClip => Some("Ctrl+E"),
+                                            MenuAction::NewClip => Some("Ctrl+N"),
+                                            _ => None,
+                                        },
+                                        |button, shortcut| button.justify_between().child(shortcut),
                                     )
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.menu_action(action, window, cx)
@@ -1280,7 +1555,7 @@ impl QuickPaste {
     }
 }
 
-fn button(
+pub(crate) fn button(
     theme: Palette,
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -1333,7 +1608,7 @@ fn quick_paste_number(index: usize) -> Option<usize> {
     (index < 10).then(|| (index + 1) % 10)
 }
 
-fn search_ranges(text: &str, lowercase_query: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn search_ranges(text: &str, lowercase_query: &str) -> Vec<std::ops::Range<usize>> {
     if lowercase_query.is_empty() {
         return Vec::new();
     }
@@ -1384,6 +1659,14 @@ impl Render for QuickPaste {
             .text_color(rgb(theme.odd_text))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    if !view.editing() {
+                        view.open_context(None, event.position, cx);
+                    }
+                }),
+            )
             .when(self.rows.is_empty(), |list| {
                 list.child(div().p_2().child(if !query.is_empty() {
                     "No search results."
@@ -1427,7 +1710,8 @@ impl Render for QuickPaste {
                                 if !view.selection.contains(id) {
                                     view.select(index, false, false, cx);
                                 }
-                                view.open_context(id, event.position, cx);
+                                view.open_context(Some(id), event.position, cx);
+                                cx.stop_propagation();
                             }
                         }),
                     )

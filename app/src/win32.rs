@@ -140,18 +140,21 @@ impl Listener {
         Ok(())
     }
 
+    pub fn copy_clip(&self, clip: &Formats) -> Result<()> {
+        let formats = FORMATS
+            .get()
+            .context("Clipboard formats are not registered.")?;
+        let clipboard = Clipboard::open(self.window).context("The clipboard is busy.")?;
+        Ok(clipboard.write(clip, formats)?)
+    }
+
     pub fn paste(&self, target: HWND, clip: &Formats) -> Result<()> {
         unsafe {
             ensure!(
                 !target.is_invalid() && IsWindow(Some(target)).as_bool(),
                 "The previous window is no longer available."
             );
-            let formats = FORMATS
-                .get()
-                .context("Clipboard formats are not registered.")?;
-            let clipboard = Clipboard::open(self.window).context("The clipboard is busy.")?;
-            clipboard.write(clip, formats)?;
-            drop(clipboard);
+            self.copy_clip(clip)?;
 
             ensure!(
                 focus_window(target),

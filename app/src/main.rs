@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod clip_editor;
+#[cfg(windows)]
+mod description_window;
+#[cfg(windows)]
 mod legacy_import;
 #[cfg(windows)]
 mod options;

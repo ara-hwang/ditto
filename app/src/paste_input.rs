@@ -67,7 +67,8 @@ impl InputRequest {
                 "-" => None,
                 sequence => Some(sequence.parse().ok()?),
             },
-            strokes: parse_sequence(sequence)?,
+            strokes: parse_sequence(sequence)
+                .filter(|strokes| is_standard_clipboard_chord(strokes))?,
         })
     }
 
@@ -138,11 +139,35 @@ fn window_pid(target: HWND) -> u32 {
     pid
 }
 
-fn target_is_elevated(pid: u32) -> bool {
+fn target_elevation(pid: u32) -> Option<bool> {
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .map(Handle)
         .and_then(|process| elevated(process.0))
-        .unwrap_or(false)
+        .ok()
+}
+
+fn is_standard_clipboard_chord(strokes: &[Stroke]) -> bool {
+    let [Stroke { modifiers, vk }] = *strokes else {
+        return false;
+    };
+    matches!(
+        (modifiers, VIRTUAL_KEY(vk)),
+        (CTRL, VK_C | VK_X | VK_V | VK_INSERT) | (SHIFT, VK_DELETE | VK_INSERT)
+    )
+}
+
+fn sequence_for_target(sequence: &str, action: PasteAction, elevation: Option<bool>) -> &str {
+    if elevation == Some(false)
+        || parse_sequence(sequence).is_some_and(|strokes| is_standard_clipboard_chord(&strokes))
+    {
+        sequence
+    } else {
+        match action {
+            PasteAction::Copy => "^c",
+            PasteAction::Cut => "^x",
+            PasteAction::Paste => "^v",
+        }
+    }
 }
 
 pub fn send(
@@ -154,7 +179,8 @@ pub fn send(
     let pid = window_pid(target);
     ensure!(pid != 0, "{}", lang.shortcut_target_unavailable());
     let name = window_executable(target).unwrap_or_default();
-    let sequence = settings.sequence(action, &name);
+    let target_elevation = target_elevation(pid);
+    let sequence = sequence_for_target(settings.sequence(action, &name), action, target_elevation);
     let strokes = parse_sequence(sequence)
         .ok_or_else(|| anyhow::anyhow!("{}", lang.shortcut_input_blocked()))?;
     let request = InputRequest {
@@ -166,7 +192,9 @@ pub fn send(
             .then(|| unsafe { GetClipboardSequenceNumber() }),
         strokes,
     };
-    if target_is_elevated(pid) && matches!(elevated(unsafe { GetCurrentProcess() }), Ok(false)) {
+    if target_elevation == Some(true)
+        && matches!(elevated(unsafe { GetCurrentProcess() }), Ok(false))
+    {
         ensure!(settings.elevated, "{}", lang.elevated_paste_disabled());
         return launch_helper(&request, sequence, lang);
     }
@@ -242,7 +270,7 @@ pub fn run_helper() -> Option<bool> {
     Some(request.is_some_and(|request| {
         request.target_exists()
             && matches!(elevated(unsafe { GetCurrentProcess() }), Ok(true))
-            && target_is_elevated(request.pid)
+            && target_elevation(request.pid) == Some(true)
             && focus_window(request.target)
             && request.send()
     }))
@@ -356,5 +384,43 @@ mod tests {
             assert!(InputRequest::from_helper_args(&args).is_none(), "{invalid}");
             args[slot] = previous;
         }
+    }
+
+    #[test]
+    fn helper_accepts_only_one_standard_clipboard_chord() {
+        let request =
+            |sequence| InputRequest::from_helper_args(&["1", "2", "100", "10", "-", sequence]);
+        for sequence in ["^c", "^x", "^v", "^{INSERT}", "+{DELETE}", "+{INSERT}"] {
+            assert!(request(sequence).is_some(), "{sequence}");
+        }
+        for sequence in [
+            "@r",
+            "%{F4}",
+            "^+v",
+            "^c^v",
+            "^{VKEY86 2}",
+            "{INSERT}",
+            "^a",
+        ] {
+            assert!(parse_sequence(sequence).is_some(), "{sequence}");
+            assert!(request(sequence).is_none(), "{sequence}");
+        }
+    }
+
+    #[test]
+    fn custom_sequences_are_used_only_when_the_target_is_not_elevated() {
+        for (action, fallback) in [
+            (PasteAction::Copy, "^c"),
+            (PasteAction::Cut, "^x"),
+            (PasteAction::Paste, "^v"),
+        ] {
+            assert_eq!(sequence_for_target("^c^v", action, Some(false)), "^c^v");
+            assert_eq!(sequence_for_target("^c^v", action, Some(true)), fallback);
+            assert_eq!(sequence_for_target("^c^v", action, None), fallback);
+        }
+        assert_eq!(
+            sequence_for_target("+{INSERT}", PasteAction::Paste, Some(true)),
+            "+{INSERT}"
+        );
     }
 }

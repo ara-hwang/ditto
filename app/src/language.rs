@@ -945,13 +945,9 @@ impl Language {
     }
 
     pub fn tab_quick_paste_keyboard(&self) -> String {
-        self.ui_english(
-            "Ditto_Options_Quick_Paste_Keyboard",
-            "Quick Paste Keyboard",
-            &self.ui_string(
-                "QuickPasteKeyboardTitle",
-                &self.fallback("Quick Paste Keyboard", "빠른 붙여넣기 키보드"),
-            ),
+        self.ui_string(
+            "QuickPasteKeyboardTitle",
+            &self.fallback("Quick Paste Keyboard", "빠른 붙여넣기 키보드"),
         )
     }
 
@@ -2738,7 +2734,7 @@ mod tests {
         let ko = languages.load(Some("Korean"))?;
 
         assert_eq!(en.tab_quick_paste_keyboard(), "Quick Paste Keyboard");
-        assert_eq!(ko.tab_quick_paste_keyboard(), "퀵 붙여넣기 키보드");
+        assert_eq!(ko.tab_quick_paste_keyboard(), "빠른 붙여넣기 키보드");
         assert_eq!(en.global_hotkeys(), "Global Hot Keys");
         assert_eq!(ko.global_hotkeys(), "전역 핫키");
         assert_eq!(en.global_hotkeys_registered(), "Registered");

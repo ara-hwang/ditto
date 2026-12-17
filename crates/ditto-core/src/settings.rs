@@ -8,11 +8,14 @@ use crate::Formats;
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{CaptureSettings, MAX_CAPTURE_DELAY_MS};
+use crate::keybindings::QuickPasteBindings;
 use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
 use crate::paste_keys::PasteKeySettings;
 use crate::search::SearchOptions;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 pub struct HotkeyModifiers {
     pub ctrl: bool,
     pub alt: bool,
@@ -63,71 +66,96 @@ impl Hotkey {
 
     pub fn is_valid(self) -> bool {
         let mods = self.modifiers;
-        (mods.ctrl || mods.alt || mods.shift || mods.win)
-            && matches!(
-                self.vk,
-                0x08..=0x09 | 0x0C..=0x0D | 0x13 | 0x1B | 0x20..=0x28
-                    | 0x2C..=0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x87
-                    | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2
-            )
+        (mods.ctrl || mods.alt || mods.shift || mods.win) && is_valid_global_vk(self.vk)
     }
+}
+
+pub(crate) fn is_valid_global_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08..=0x09
+            | 0x0C..=0x0D
+            | 0x13
+            | 0x1B
+            | 0x20..=0x28
+            | 0x2C..=0x2E
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | 0x60..=0x87
+            | 0xBA..=0xC0
+            | 0xDB..=0xDF
+            | 0xE2
+    )
+}
+
+pub(crate) fn is_valid_action_vk(vk: u16) -> bool {
+    is_valid_global_vk(vk) || vk == 0x5D
+}
+
+pub(crate) fn format_modifiers(mods: HotkeyModifiers, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for (enabled, name) in [
+        (mods.ctrl, "Ctrl+"),
+        (mods.alt, "Alt+"),
+        (mods.shift, "Shift+"),
+        (mods.win, "Win+"),
+    ] {
+        if enabled {
+            f.write_str(name)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn format_vk(vk: u16, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match vk {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0C => "Clear",
+        0x0D => "Enter",
+        0x13 => "Pause",
+        0x1B => "Esc",
+        0x20 => "Space",
+        0x21 => "Page Up",
+        0x22 => "Page Down",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2C => "Print Screen",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x30..=0x39 | 0x41..=0x5A => return write!(f, "{}", vk as u8 as char),
+        0x5D => "Apps",
+        0x60..=0x69 => return write!(f, "Numpad {}", vk - 0x60),
+        0x6A => "Numpad *",
+        0x6B => "Numpad +",
+        0x6C => "Numpad Separator",
+        0x6D => "Numpad -",
+        0x6E => "Numpad .",
+        0x6F => "Numpad /",
+        0x70..=0x87 => return write!(f, "F{}", vk - 0x70 + 1),
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        0xE2 => "OEM 102",
+        _ => return write!(f, "VK {vk:#04X}"),
+    })
 }
 
 impl fmt::Display for Hotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mods = self.modifiers;
-        for (enabled, name) in [
-            (mods.ctrl, "Ctrl+"),
-            (mods.alt, "Alt+"),
-            (mods.shift, "Shift+"),
-            (mods.win, "Win+"),
-        ] {
-            if enabled {
-                f.write_str(name)?;
-            }
-        }
-        f.write_str(match self.vk {
-            0x08 => "Backspace",
-            0x09 => "Tab",
-            0x0C => "Clear",
-            0x0D => "Enter",
-            0x13 => "Pause",
-            0x1B => "Esc",
-            0x20 => "Space",
-            0x21 => "Page Up",
-            0x22 => "Page Down",
-            0x23 => "End",
-            0x24 => "Home",
-            0x25 => "Left",
-            0x26 => "Up",
-            0x27 => "Right",
-            0x28 => "Down",
-            0x2C => "Print Screen",
-            0x2D => "Insert",
-            0x2E => "Delete",
-            0x30..=0x39 | 0x41..=0x5A => return write!(f, "{}", self.vk as u8 as char),
-            0x60..=0x69 => return write!(f, "Numpad {}", self.vk - 0x60),
-            0x6A => "Numpad *",
-            0x6B => "Numpad +",
-            0x6C => "Numpad Separator",
-            0x6D => "Numpad -",
-            0x6E => "Numpad .",
-            0x6F => "Numpad /",
-            0x70..=0x87 => return write!(f, "F{}", self.vk - 0x70 + 1),
-            0xBA => ";",
-            0xBB => "=",
-            0xBC => ",",
-            0xBD => "-",
-            0xBE => ".",
-            0xBF => "/",
-            0xC0 => "`",
-            0xDB => "[",
-            0xDC => "\\",
-            0xDD => "]",
-            0xDE => "'",
-            0xE2 => "OEM 102",
-            _ => return write!(f, "VK {:#04X}", self.vk),
-        })
+        format_modifiers(self.modifiers, f)?;
+        format_vk(self.vk, f)
     }
 }
 
@@ -135,6 +163,8 @@ impl fmt::Display for Hotkey {
 #[serde(default)]
 pub struct Settings {
     pub hotkey: Hotkey,
+    pub activate_hotkeys: [Option<Hotkey>; 2],
+    pub text_only_paste_hotkey: Option<Hotkey>,
     pub position_hotkeys: [Option<Hotkey>; POSITION_COUNT],
     pub move_position_clip_to_top: bool,
     pub position_hotkeys_use_current_group: bool,
@@ -164,6 +194,7 @@ pub struct Settings {
     pub quick_paste: QuickPasteSettings,
     pub paste_keys: PasteKeySettings,
     pub last_toggled_group: Option<i64>,
+    pub quick_paste_bindings: QuickPasteBindings,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -250,6 +281,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: Hotkey::default(),
+            activate_hotkeys: [None; 2],
+            text_only_paste_hotkey: None,
             position_hotkeys: [None; POSITION_COUNT],
             move_position_clip_to_top: false,
             position_hotkeys_use_current_group: false,
@@ -278,6 +311,7 @@ impl Default for Settings {
             quick_paste: QuickPasteSettings::default(),
             paste_keys: PasteKeySettings::default(),
             last_toggled_group: None,
+            quick_paste_bindings: QuickPasteBindings::default(),
         }
     }
 }
@@ -326,9 +360,11 @@ impl Settings {
             ));
         }
         if self
-            .position_hotkeys
+            .activate_hotkeys
             .iter()
             .copied()
+            .chain([self.text_only_paste_hotkey])
+            .chain(self.position_hotkeys.iter().copied())
             .chain(
                 self.copy_buffers
                     .iter()
@@ -340,8 +376,11 @@ impl Settings {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid position, copy buffer, or capture shortcut.",
+                "Invalid activation, plain-text paste, position, copy buffer, or capture shortcut.",
             ));
+        }
+        if let Err(message) = self.quick_paste_bindings.validate() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
         }
         if self.capture.delay_ms > MAX_CAPTURE_DELAY_MS
             || self.capture.copy_and_save_delay_ms > MAX_CAPTURE_DELAY_MS
@@ -410,6 +449,24 @@ mod tests {
                 },
                 vk: b'V'.into(),
             },
+            activate_hotkeys: [
+                Some(Hotkey {
+                    modifiers: HotkeyModifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    vk: b'D'.into(),
+                }),
+                None,
+            ],
+            text_only_paste_hotkey: Some(Hotkey {
+                modifiers: HotkeyModifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                vk: b'V'.into(),
+            }),
             start_with_windows: true,
             max_saved_copies_enabled: true,
             max_saved_copies: 12,
@@ -465,6 +522,7 @@ mod tests {
             },
             paste_keys: PasteKeySettings::default(),
             last_toggled_group: Some(42),
+            quick_paste_bindings: QuickPasteBindings::default(),
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

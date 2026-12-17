@@ -119,6 +119,7 @@ impl Default for TrayLabels {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutAction {
     Show,
+    TextOnlyPaste,
     Position(usize),
     Clip(i64),
     MoveToGroup(i64),
@@ -317,6 +318,14 @@ impl Listener {
         Ok(())
     }
 
+    pub fn registered_hotkeys(&self) -> Vec<(Hotkey, ShortcutAction)> {
+        REGISTERED_HOTKEYS.with_borrow(|keys| {
+            keys.iter()
+                .map(|&(_, hotkey, action)| (hotkey, action))
+                .collect()
+        })
+    }
+
     pub fn update_hotkeys(
         &self,
         shortcuts: &[(Hotkey, ShortcutAction)],
@@ -471,6 +480,42 @@ impl Listener {
                 Clipboard::open(self.window).with_context(|| lang.shortcut_clipboard_busy())?;
             let snapshot = clipboard.snapshot();
             let result = clipboard.write(clip, formats);
+            (snapshot, result)
+        };
+        BUFFER_ACTION.replace(Some(BufferAction::Restore {
+            snapshot,
+            attempts: CAPTURE_ATTEMPTS,
+        }));
+        if let Err(error) = result
+            .map_err(anyhow::Error::from)
+            .and_then(|()| self.send_clipboard_keys(target, PasteAction::Paste, lang))
+        {
+            finish_buffer_action(self.window, true);
+            return Err(error);
+        }
+        let delay = self.paste_keys.borrow().clipboard_restore_delay_ms;
+        if delay == 0 {
+            finish_buffer_action(self.window, true);
+        } else {
+            unsafe { SetTimer(Some(self.window), BUFFER_TIMER, delay, None) };
+        }
+        Ok(())
+    }
+
+    pub fn paste_current_clipboard_plain_text(&self, target: HWND, lang: &Language) -> Result<()> {
+        validate_paste_target(target, lang)?;
+        finish_buffer_action(self.window, false);
+        let (snapshot, result) = {
+            let formats = FORMATS
+                .get()
+                .with_context(|| lang.shortcut_clipboard_formats_unavailable())?;
+            let clipboard =
+                Clipboard::open(self.window).with_context(|| lang.shortcut_clipboard_busy())?;
+            let snapshot = clipboard.snapshot();
+            let Some(plain) = plain_text_from_snapshot(&snapshot) else {
+                return Ok(());
+            };
+            let result = clipboard.write(&plain, formats);
             (snapshot, result)
         };
         BUFFER_ACTION.replace(Some(BufferAction::Restore {
@@ -1595,6 +1640,50 @@ impl Drop for Clipboard {
     }
 }
 
+fn plain_text_from_snapshot(snapshot: &[(u32, Vec<u8>)]) -> Option<Formats> {
+    const ANSI_TEXT: u32 = 1; // CF_TEXT
+    let mut plain = Formats::new();
+    for (id, data) in snapshot {
+        match *id {
+            UNICODE_TEXT => {
+                let units: Vec<u16> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect();
+                if let Some(text) = decode_text(&units) {
+                    plain.insert(Format::UnicodeText, text.into_bytes());
+                }
+            }
+            ANSI_TEXT if !data.is_empty() => {
+                plain.insert(Format::Other("CF_TEXT".into()), data.clone());
+            }
+            _ => {}
+        }
+    }
+    if !plain.is_empty() {
+        return Some(plain);
+    }
+    let files = snapshot
+        .iter()
+        .find_map(|(id, data)| (*id == FILE_DROP).then_some(data.as_slice()))
+        .and_then(crate::preview::file_paths)?;
+    let mut text = String::new();
+    for path in files {
+        if !std::path::Path::new(&path).is_dir() {
+            text.push_str(&path);
+            text.push_str("\r\n");
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    plain.insert(Format::UnicodeText, text.into_bytes());
+    Some(plain)
+}
+
 fn with_clipboard_buffer<T>(handle: HANDLE, read: impl FnOnce(*const u8, usize) -> T) -> Option<T> {
     unsafe {
         let memory = HGLOBAL(handle.0);
@@ -1908,5 +1997,38 @@ mod tests {
             &published[2..],
             &[(1, b"ansi\0".to_vec()), (custom_id, b"custom".to_vec())]
         );
+    }
+
+    #[test]
+    fn plain_text_snapshot_strips_rich_formats_and_formats_file_drops() {
+        let utf16: Vec<u8> = "Hello 한글"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let snapshot = vec![
+            (0xc001, b"<b>Hello</b>".to_vec()),
+            (UNICODE_TEXT, utf16),
+            (1, b"Hello\0".to_vec()),
+        ];
+        let plain = plain_text_from_snapshot(&snapshot).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[&Format::UnicodeText], "Hello 한글".as_bytes());
+        assert_eq!(plain[&Format::Other("CF_TEXT".into())], b"Hello\0");
+
+        let mut drop_bytes = Vec::new();
+        drop_bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        drop_bytes.extend_from_slice(&[0u8; 12]); // pt + fNC
+        drop_bytes.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
+        for unit in "C:\\a.txt\0C:\\b.txt\0\0".encode_utf16() {
+            drop_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let drop_plain = plain_text_from_snapshot(&[(FILE_DROP, drop_bytes)]).unwrap();
+        assert_eq!(
+            drop_plain[&Format::UnicodeText],
+            b"C:\\a.txt\r\nC:\\b.txt\r\n"
+        );
+
+        assert!(plain_text_from_snapshot(&[(DIB, b"img".to_vec())]).is_none());
     }
 }

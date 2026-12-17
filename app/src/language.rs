@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use ditto_core::keybindings::{MouseAction, QuickPasteAction};
 use ditto_core::paste::TextTransform;
 use ditto_core::{Hotkey, QuickPastePosition};
 use roxmltree::Document;
@@ -943,6 +944,13 @@ impl Language {
         )
     }
 
+    pub fn tab_quick_paste_keyboard(&self) -> String {
+        self.ui_string(
+            "QuickPasteKeyboardTitle",
+            &self.fallback("Quick Paste Keyboard", "빠른 붙여넣기 키보드"),
+        )
+    }
+
     pub fn popup_position_label(&self) -> String {
         self.ui_english(
             "Ditto_Options_General",
@@ -1527,6 +1535,305 @@ impl Language {
 
     pub fn activate_ditto(&self) -> String {
         self.ui_id("Ditto_Options_Shortcuts", 2048, "Activate Ditto")
+    }
+
+    pub fn activate_ditto_extra(&self, index: usize) -> String {
+        let base = match index {
+            0 => self.ui_id("Ditto_Options_Shortcuts", 2064, "Activate Ditto"),
+            _ => self.ui_id("Ditto_Options_Shortcuts", 2066, "Activate Ditto"),
+        };
+        format!("{base} ({})", index + 2)
+    }
+
+    pub fn text_only_paste(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            2070,
+            "Text Only Paste",
+            "텍스트만 붙여넣기",
+        )
+    }
+
+    pub fn global_hotkeys(&self) -> String {
+        self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "Global Hot Keys",
+            &self.fallback("Global Hot Keys", "전역 핫키"),
+        )
+    }
+
+    pub fn global_hotkeys_description(&self) -> String {
+        self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "Description",
+            &self.fallback("Description", "설명"),
+        )
+    }
+
+    pub fn global_hotkeys_hotkey(&self) -> String {
+        self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "HotKey",
+            &self.fallback("Hot Key", "핫키"),
+        )
+    }
+
+    pub fn global_hotkeys_registered(&self) -> String {
+        self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "Registered",
+            &self.fallback("Registered", "등록됨"),
+        )
+    }
+
+    pub fn global_hotkeys_yes(&self) -> String {
+        self.ui_english("Ditto_GlobalHotKeys", "Yes", &self.fallback("Yes", "예"))
+    }
+
+    pub fn global_hotkeys_error(&self) -> String {
+        self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "Error",
+            &self.fallback("Error", "오류"),
+        )
+    }
+
+    pub fn global_hotkeys_clip_prefix(&self) -> String {
+        let raw = self.ui_english(
+            "Ditto_GlobalHotKeys",
+            "(Clip) ",
+            &self.fallback("(Clip) ", "(클립) "),
+        );
+        if raw.ends_with(' ') {
+            raw
+        } else {
+            format!("{raw} ")
+        }
+    }
+
+    pub fn global_hotkeys_empty(&self) -> String {
+        self.fallback(
+            "No global hot keys are configured.",
+            "설정된 전역 핫키가 없습니다.",
+        )
+    }
+
+    pub fn qpk_reset(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2144,
+            "Reset",
+            "재설정",
+        )
+    }
+
+    pub fn qpk_shortcuts_for_command(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2148,
+            "Shortcuts for selected command:",
+            "선택한 명령어 단축키:",
+        )
+    }
+
+    pub fn qpk_remove(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Quick_Paste_Keyboard", 2124, "Remove", "제거")
+    }
+
+    pub fn qpk_add(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Quick_Paste_Keyboard", 2132, "Add", "추가")
+    }
+
+    pub fn qpk_assign(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Quick_Paste_Keyboard", 1040, "Assign", "할당")
+    }
+
+    pub fn qpk_enable_second_keypress(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2146,
+            "Enable Second Keypress",
+            "두 번째 키 활성화",
+        )
+    }
+
+    pub fn qpk_first_keypress(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2149,
+            "First Keypress",
+            "첫 번째 키",
+        )
+    }
+
+    pub fn qpk_second_keypress(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2147,
+            "Second Keypress",
+            "두 번째 키",
+        )
+    }
+
+    pub fn qpk_keyboard_shortcut(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2127,
+            "Keyboard Shortcut",
+            "키보드 단축키",
+        )
+    }
+
+    pub fn qpk_mouse_click(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2130,
+            "Mouse Click",
+            "마우스 클릭",
+        )
+    }
+
+    pub fn qpk_enter_key(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2135,
+            "Enter Key",
+            "엔터 키",
+        )
+    }
+
+    pub fn qpk_shift(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            1042,
+            "Shift",
+            "시프트",
+        )
+    }
+
+    pub fn qpk_control(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            2139,
+            "Control",
+            "컨트롤",
+        )
+    }
+
+    pub fn qpk_alt(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Quick_Paste_Keyboard", 2140, "Alt", "알트")
+    }
+
+    pub fn qpk_command_column(&self) -> String {
+        self.fallback("Command", "명령")
+    }
+
+    pub fn qpk_shortcut_column(&self) -> String {
+        self.fallback("Shortcut", "단축키")
+    }
+
+    pub fn qpk_double_stroke_timeout(&self) -> String {
+        self.fallback(
+            "Double key stroke timeout (ms)",
+            "두 번째 키 입력 제한 시간 (ms)",
+        )
+    }
+
+    pub fn qpk_press_key(&self) -> String {
+        self.fallback("Press a key…", "키를 누르세요…")
+    }
+
+    pub fn qpk_mouse_action(&self, button: MouseAction) -> String {
+        match button {
+            MouseAction::Click => self.fallback("Click", "클릭"),
+            MouseAction::DoubleClick => self.fallback("Double Click", "더블 클릭"),
+            MouseAction::RightClick => self.fallback("Right Click", "오른쪽 클릭"),
+            MouseAction::MiddleClick => self.fallback("Middle Click", "가운데 클릭"),
+        }
+    }
+
+    pub fn qpk_action_label(&self, action: QuickPasteAction) -> String {
+        let ko = match action {
+            QuickPasteAction::ShowDescription => "전체 설명 보기",
+            QuickPasteAction::NextDescription => "다음 전체 설명",
+            QuickPasteAction::PrevDescription => "이전 전체 설명",
+            QuickPasteAction::ShowMenu => "컨텍스트 메뉴 표시",
+            QuickPasteAction::NewGroup => "새 그룹",
+            QuickPasteAction::CloseWindow => "창 닫기",
+            QuickPasteAction::ShowGroups => "그룹 보기",
+            QuickPasteAction::NewClip => "새 클립",
+            QuickPasteAction::EditClip => "클립 편집",
+            QuickPasteAction::CancelFilter => "필터 취소",
+            QuickPasteAction::ToggleShowPersistent => "지속적 표시 전환",
+            QuickPasteAction::PasteSelected => "선택한 항목 붙여넣기",
+            QuickPasteAction::DeleteSelected => "선택한 항목 삭제",
+            QuickPasteAction::ClipProperties => "클립 속성",
+            QuickPasteAction::PasteSelectedPlainText => "선택한 항목 일반 텍스트로 붙여넣기",
+            QuickPasteAction::MoveClipToGroup => "클립을 그룹으로 이동",
+            QuickPasteAction::ShowInTaskbar => "옵션 - 작업 표시줄에 표시",
+            QuickPasteAction::SaveCurrentClipboard => "현재 클립보드 저장",
+            QuickPasteAction::PasteUpperCase => "대문자로 붙여넣기",
+            QuickPasteAction::PasteLowerCase => "소문자로 붙여넣기",
+            QuickPasteAction::PasteCapitalize => "첫 글자 대문자로 붙여넣기",
+            QuickPasteAction::PasteSentenceCase => "문장 첫 글자 대문자로 붙여넣기",
+            QuickPasteAction::PasteRemoveLineFeeds => "줄바꿈 제거하여 붙여넣기",
+            QuickPasteAction::PasteAddOneLineFeed => "줄바꿈 1개 추가하여 붙여넣기",
+            QuickPasteAction::PasteAddTwoLineFeeds => "줄바꿈 2개 추가하여 붙여넣기",
+            QuickPasteAction::PasteTypoglycemia => "타이포글리세미아 붙여넣기",
+            QuickPasteAction::PastePosition1 => "1번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition2 => "2번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition3 => "3번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition4 => "4번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition5 => "5번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition6 => "6번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition7 => "7번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition8 => "8번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition9 => "9번 위치에 붙여넣기",
+            QuickPasteAction::PastePosition10 => "10번 위치에 붙여넣기",
+            QuickPasteAction::MakeTopSticky => "상단 고정 클립 만들기",
+            QuickPasteAction::RemoveSticky => "고정 설정 제거",
+            QuickPasteAction::PasteAddCurrentTime => "현재 시간 추가하여 붙여넣기",
+            QuickPasteAction::GlobalHotKeys => "글로벌 단축키",
+            QuickPasteAction::ToggleClipboardConnection => "클립보드 연결 전환",
+            QuickPasteAction::MoveSelectionUp => "선택 위로 이동",
+            QuickPasteAction::MoveSelectionDown => "선택 아래로 이동",
+            QuickPasteAction::ToggleDescriptionWordWrap => "설명 창 줄 바꿈 전환",
+            QuickPasteAction::PasteDontMoveClip => "붙여넣기(클립 이동 안 함)",
+            QuickPasteAction::PasteTrimWhiteSpace => "공백 제거하여 붙여넣기",
+            QuickPasteAction::TransparencyToggle => "투명도 전환",
+            QuickPasteAction::TransparencyIncrease => "투명도 증가",
+            QuickPasteAction::TransparencyDecrease => "투명도 감소",
+            QuickPasteAction::Slugify => "Slugify로 붙여넣기",
+            QuickPasteAction::InvertCase => "대소문자 반전하여 붙여넣기",
+            QuickPasteAction::CopySelection => "선택 항목 복사",
+            QuickPasteAction::ForceCloseWindow => "창 강제 닫기",
+            QuickPasteAction::RefreshList => "목록 새로 고침",
+            QuickPasteAction::DeleteAllNonUsedClips => "사용하지 않는 클립 모두 삭제",
+            QuickPasteAction::PasteCamelCase => "CamelCase로 붙여넣기",
+            QuickPasteAction::PasteMultiImageHorizontal => "다중 이미지 가로로 붙여넣기",
+            QuickPasteAction::PasteMultiImageVertical => "다중 이미지 세로로 붙여넣기",
+            QuickPasteAction::AsciiTextOnly => "ASCII 텍스트만 붙여넣기",
+            QuickPasteAction::PastePosition1PlainText => "1번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition2PlainText => "2번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition3PlainText => "3번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition4PlainText => "4번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition5PlainText => "5번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition6PlainText => "6번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition7PlainText => "7번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition8PlainText => "8번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition9PlainText => "9번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::PastePosition10PlainText => "10번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::GenerateGuid => "GUID 생성하여 붙여넣기",
+            QuickPasteAction::PastePosixifyPaths => "POSIX 경로로 붙여넣기",
+            QuickPasteAction::PasteAsImage => "이미지로 붙여넣기",
+            QuickPasteAction::ShowStarredClips => "별표 표시 클립 보기",
+        };
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            action.xml_id(),
+            action.default_english(),
+            ko,
+        )
     }
 
     pub fn press_shortcut(&self) -> String {
@@ -2416,6 +2723,31 @@ mod tests {
             languages.load_or_default(Some("NonExistent")).header.name,
             "English"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_quick_paste_keyboard_and_global_hotkeys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+
+        assert_eq!(en.tab_quick_paste_keyboard(), "Quick Paste Keyboard");
+        assert_eq!(ko.tab_quick_paste_keyboard(), "빠른 붙여넣기 키보드");
+        assert_eq!(en.global_hotkeys(), "Global Hot Keys");
+        assert_eq!(ko.global_hotkeys(), "전역 핫키");
+        assert_eq!(en.global_hotkeys_registered(), "Registered");
+        assert_eq!(ko.global_hotkeys_registered(), "등록됨");
+        assert_eq!(en.text_only_paste(), "Text Only Paste");
+        assert_eq!(ko.text_only_paste(), "텍스트만 붙여넣기");
+        assert_eq!(ko.qpk_assign(), "할당");
+        assert_eq!(ko.qpk_reset(), "재설정");
+        for &action in QuickPasteAction::ALL {
+            assert!(!en.qpk_action_label(action).is_empty());
+            assert!(!ko.qpk_action_label(action).is_empty());
+            assert_ne!(en.qpk_action_label(action), ko.qpk_action_label(action));
+        }
         Ok(())
     }
 }

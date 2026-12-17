@@ -9,13 +9,14 @@ use ditto_core::paste_keys::{
     MAX_RESTORE_DELAY_MS, PasteKeySettings, parse_sequence,
 };
 use ditto_core::{
-    BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPastePosition, QuickPasteSettings,
-    Settings,
+    BUFFER_COUNT, History, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPastePosition,
+    QuickPasteSettings, ROOT_GROUP_ID, Settings,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
+    dialog::{DialogAction, DialogClose, DialogFooter},
     input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
@@ -119,6 +120,24 @@ impl SelectItem for PopupPositionChoice {
 }
 
 #[derive(Clone)]
+struct GroupChoice {
+    title: SharedString,
+    id: i64,
+}
+
+impl SelectItem for GroupChoice {
+    type Value = i64;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+#[derive(Clone)]
 struct LanguageChoice {
     title: SharedString,
     name: String,
@@ -160,6 +179,7 @@ pub enum DatabaseAction {
     Compact,
     Repair,
     DeleteUnusedClips,
+    ResetClipOrder(i64),
 }
 
 type DatabaseActionHandler = dyn Fn(DatabaseAction, &Window);
@@ -174,6 +194,7 @@ pub struct OptionsWindow {
     languages: Entity<SelectState<Vec<LanguageChoice>>>,
     language_catalog: Languages,
     language: Rc<RefCell<Language>>,
+    history: Rc<RefCell<History>>,
     themes: Entity<SelectState<Vec<ThemeChoice>>>,
     theme_catalog: Themes,
     theme_directory: PathBuf,
@@ -200,6 +221,7 @@ impl OptionsWindow {
         theme_catalog: Themes,
         language_catalog: Languages,
         language: Rc<RefCell<Language>>,
+        history: Rc<RefCell<History>>,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
         database_action: impl Fn(DatabaseAction, &Window) + 'static,
@@ -337,6 +359,7 @@ impl OptionsWindow {
         });
         let theme_directory = theme_catalog.user_directory.clone();
         Self {
+            history,
             draft: Settings {
                 language: draft_language,
                 theme: if selected == 1 {
@@ -1416,6 +1439,75 @@ impl OptionsWindow {
                     cx.listener(|view, _, window, cx| view.confirm_delete_unused_clips(window, cx)),
                 ),
             ))
+            .child(div().child(
+                dialog_button("reset-clip-order", lang.reset_clip_order(), cx).on_click(
+                    cx.listener(|view, _, window, cx| view.choose_reset_order_group(window, cx)),
+                ),
+            ))
+    }
+
+    fn choose_reset_order_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.language.borrow().clone();
+        let groups = match self.history.borrow().list_groups() {
+            Ok(groups) => groups,
+            Err(error) => {
+                self.status = Some((lang.err_list_groups(&error), true));
+                cx.notify();
+                return;
+            }
+        };
+        let mut choices = vec![GroupChoice {
+            title: lang.no_group_root().into(),
+            id: ROOT_GROUP_ID,
+        }];
+        choices.extend(
+            crate::popup::tree_rows(&groups)
+                .into_iter()
+                .map(|(group, depth)| GroupChoice {
+                    title: format!("{}{}", "　".repeat(depth), group.name).into(),
+                    id: group.id,
+                }),
+        );
+        let select = cx.new(|cx| {
+            SelectState::new(
+                choices,
+                Some(gpui_kit::component::IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            let selected = select.clone();
+            dialog
+                .title(lang.choose_reset_order_group())
+                .child(Select::new(&select).id("reset-order-group").w_full())
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().child(dialog_button(
+                            "cancel-reset-clip-order",
+                            lang.cancel(),
+                            cx,
+                        )))
+                        .child(DialogAction::new().child(dialog_button(
+                            "confirm-reset-clip-order",
+                            lang.ok(),
+                            cx,
+                        ))),
+                )
+                .on_ok(move |_, window, cx| {
+                    let group = selected
+                        .read(cx)
+                        .selected_value()
+                        .copied()
+                        .unwrap_or(ROOT_GROUP_ID);
+                    let _ = view.update(cx, |view, _| {
+                        (view.database_action)(DatabaseAction::ResetClipOrder(group), window);
+                    });
+                    true
+                })
+        });
     }
 
     fn confirm_delete_unused_clips(&self, window: &mut Window, cx: &mut Context<Self>) {

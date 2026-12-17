@@ -68,6 +68,7 @@ struct Entry {
     name: String,
     is_group: bool,
     order: f64,
+    group_order: f64,
     root_sticky: Option<f64>,
     group_sticky: Option<f64>,
     date: i64,
@@ -139,8 +140,8 @@ impl History {
             destination.execute(
                 "INSERT INTO Main(mText, searchText, CRC, clipOrder, thumbnail, lParentID,
                                   stickyClipOrder, stickyClipGroupOrder, lDate, retentionProtected,
-                                  starred, quickPasteText)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                  starred, quickPasteText, clipGroupOrder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     clip.name,
                     search_text,
@@ -154,6 +155,7 @@ impl History {
                     clip.retention_protected,
                     clip.starred,
                     clip.quick_paste_text,
+                    clip.group_order,
                 ],
             )?;
             save_formats(&destination, destination.last_insert_rowid(), &formats)?;
@@ -173,6 +175,11 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
         "COALESCE(clipOrder, lDate, lID)"
     } else {
         "COALESCE(lDate, lID)"
+    };
+    let group_order = if columns.contains("clipgrouporder") {
+        format!("COALESCE(clipGroupOrder, {order})")
+    } else {
+        order.into()
     };
     let root_sticky = if columns.contains("stickycliporder") {
         "stickyClipOrder"
@@ -208,7 +215,7 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
         .prepare(&format!(
             "SELECT lID, COALESCE(lParentID, -1), COALESCE(mText, ''), COALESCE(bIsGroup, 0),
                     {order}, {root_sticky}, {group_sticky}, {date},
-                    ({shortcut} != 0 OR {dont_delete} < 0), {dont_delete} > 0, {quick_paste}
+                    ({shortcut} != 0 OR {dont_delete} < 0), {dont_delete} > 0, {quick_paste}, {group_order}
              FROM Main ORDER BY lID"
         ))?
         .query_map([], |row| {
@@ -224,6 +231,7 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
                 retention_protected: row.get(8)?,
                 starred: row.get(9)?,
                 quick_paste_text: row.get(10)?,
+                group_order: row.get(11)?,
             })
         })?
         .collect()
@@ -280,9 +288,9 @@ fn import_groups(
             id
         } else {
             destination.execute(
-                "INSERT INTO Main(mText, searchText, CRC, clipOrder, bIsGroup, lParentID)
-                 VALUES (?1, ?2, 0, ?3, 1, ?4)",
-                params![group.name, group.name.to_lowercase(), group.order, parent],
+                "INSERT INTO Main(mText, searchText, CRC, clipOrder, bIsGroup, lParentID, clipGroupOrder)
+                 VALUES (?1, ?2, 0, ?3, 1, ?4, ?5)",
+                params![group.name, group.name.to_lowercase(), group.order, parent, group.group_order],
             )?;
             summary.groups += 1;
             destination.last_insert_rowid()

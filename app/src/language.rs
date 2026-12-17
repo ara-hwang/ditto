@@ -929,6 +929,213 @@ impl Language {
     pub fn file_filter_all(&self) -> String {
         self.fallback("All files (*.*)", "모든 파일 (*.*)")
     }
+
+    pub fn view_full_description(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32793, "View Full Description")
+    }
+
+    pub fn edit_clip(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32860, "Edit Clip")
+    }
+
+    pub fn new_clip(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32867, "New Clip")
+    }
+
+    pub fn editor_title(&self) -> String {
+        self.ui_string("Ditto_Edit", "Ditto Editor")
+    }
+
+    pub fn editor_new(&self) -> String {
+        self.ui_string("New", "New")
+    }
+
+    pub fn editor_save(&self) -> String {
+        self.ui_string("Save", "Save")
+    }
+
+    pub fn editor_save_all(&self) -> String {
+        self.ui_string("Save_All", "Save All")
+    }
+
+    pub fn editor_save_close_copy(&self) -> String {
+        self.ui_string("Save_Close", "Save, Close and Copy")
+    }
+
+    pub fn editor_close(&self) -> String {
+        self.ui_id("Ditto_GlobalHotKeys", 2, "Close")
+    }
+
+    pub fn editor_clip_fallback(&self) -> String {
+        self.ui_string("Clip", "Clip")
+    }
+
+    pub fn editor_clip_text_aria(&self) -> String {
+        self.fallback("Clip text", "클립 텍스트")
+    }
+
+    pub fn editor_update_description(&self) -> String {
+        self.ui_string("Update_Desc", "Update clip description on save?")
+    }
+
+    pub fn editor_confirm_save(&self) -> String {
+        self.ui_string("SaveChanges", "Save changes before closing?")
+    }
+
+    pub fn editor_dont_save(&self) -> String {
+        self.fallback("Don't Save", "저장 안 함")
+    }
+
+    pub fn editor_enter_text(&self) -> String {
+        self.fallback(
+            "Enter some text before saving the clip.",
+            "클립을 저장하기 전에 텍스트를 입력하세요.",
+        )
+    }
+
+    pub fn editor_clip_saved(&self) -> String {
+        self.fallback("Clip saved.", "클립이 저장되었습니다.")
+    }
+
+    pub fn editor_save_error(&self, error: &dyn std::fmt::Display) -> String {
+        format!(
+            "{}: {error}",
+            self.ui_string("ErrorSaving", "Could not save the clip")
+        )
+    }
+
+    pub fn editor_copy_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 복사할 수 없습니다: {error}")
+        } else {
+            format!("Could not copy the clip: {error}")
+        }
+    }
+
+    pub fn description_title(&self) -> String {
+        let label = self.ui_id("Ditto_Options_General", 2053, "Description");
+        let label = if label == "Description" {
+            self.fallback("Description", "설명")
+        } else {
+            label
+        };
+        format!("Ditto {label}")
+    }
+
+    pub fn description_full_text_aria(&self) -> String {
+        self.fallback("Full clip text", "전체 클립 텍스트")
+    }
+
+    pub fn description_footer(&self, chars: usize, words: usize) -> String {
+        if self.is_korean() {
+            format!("길이: {chars}  |  단어: {words}")
+        } else {
+            format!("Length: {chars}  |  Words: {words}")
+        }
+    }
+
+    pub fn editor_preview(&self) -> String {
+        self.fallback("Preview", "미리 보기")
+    }
+
+    pub fn editor_bold(&self) -> String {
+        self.fallback("Bold", "굵게")
+    }
+
+    pub fn editor_italic(&self) -> String {
+        self.fallback("Italic", "기울임")
+    }
+
+    pub fn editor_underline(&self) -> String {
+        self.fallback("Underline", "밑줄")
+    }
+
+    pub fn editor_strikethrough(&self) -> String {
+        self.fallback("Strikethrough", "취소선")
+    }
+
+    pub fn editor_color_name(&self, name: &str) -> String {
+        match name {
+            "Default" => self.fallback("Default", "기본"),
+            "Red" => self.fallback("Red", "빨강"),
+            "Blue" => self.fallback("Blue", "파랑"),
+            "Green" => self.fallback("Green", "초록"),
+            "Orange" => self.fallback("Orange", "주황"),
+            "Purple" => self.fallback("Purple", "보라"),
+            other => other.to_owned(),
+        }
+    }
+
+    pub fn description_view_rtf(&self) -> String {
+        self.fallback("View RTF", "RTF 보기")
+    }
+
+    pub fn description_view_html(&self) -> String {
+        self.fallback("View HTML", "HTML 보기")
+    }
+
+    pub fn description_view_text(&self) -> String {
+        self.fallback("View Text", "텍스트 보기")
+    }
+
+    pub fn description_view_image(&self) -> String {
+        self.fallback("View Image", "이미지 보기")
+    }
+
+    pub fn description_actual_size(&self) -> String {
+        self.fallback("Actual Size", "실제 크기")
+    }
+
+    pub fn description_fit_image(&self) -> String {
+        self.fallback("Scale Image to Fit Window", "창에 맞게 이미지 크기 조정")
+    }
+
+    pub fn description_wrap_off(&self) -> String {
+        self.fallback("Turn Off Text Wrap", "자동 줄 바꿈 끄기")
+    }
+
+    pub fn description_wrap_on(&self) -> String {
+        self.fallback("Wrap Text", "자동 줄 바꿈")
+    }
+
+    pub fn no_editable_text(&self) -> String {
+        self.fallback(
+            "The selected clips do not contain editable text.",
+            "선택한 클립에 편집 가능한 텍스트가 없습니다.",
+        )
+    }
+
+    pub fn open_selected_clips_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("선택한 클립을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the selected clips: {error}")
+        }
+    }
+
+    pub fn open_clip_editor_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 편집기를 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the clip editor: {error}")
+        }
+    }
+
+    pub fn read_clip_description_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 설명을 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read clip description: {error}")
+        }
+    }
+
+    pub fn open_description_window_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("설명 창을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the description window: {error}")
+        }
+    }
 }
 
 fn decode_xml_bytes(bytes: &[u8]) -> String {

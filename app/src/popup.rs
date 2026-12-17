@@ -1033,13 +1033,15 @@ impl QuickPaste {
                 Ok(drafts) => {
                     let drafts: Vec<_> = drafts.into_iter().flatten().collect();
                     if drafts.is_empty() {
-                        self.show_error("The selected clips do not contain editable text.", cx);
+                        let message = self.language.borrow().no_editable_text();
+                        self.show_error(message, cx);
                         return;
                     }
                     drafts
                 }
                 Err(error) => {
-                    self.show_error(format!("Could not open the selected clips: {error}"), cx);
+                    let message = self.language.borrow().open_selected_clips_error(&error);
+                    self.show_error(message, cx);
                     return;
                 }
             }
@@ -1052,6 +1054,7 @@ impl QuickPaste {
             self.events.clone(),
             self.group_id(),
             self.palette.get(),
+            self.language.clone(),
             drafts,
             cx,
         );
@@ -1064,7 +1067,8 @@ impl QuickPaste {
             }
             Err(error) => {
                 let _ = view.update(cx, |view, cx| {
-                    view.show_error(format!("Could not open the clip editor: {error}"), cx)
+                    let message = view.language.borrow().open_clip_editor_error(&error);
+                    view.show_error(message, cx)
                 });
             }
         })
@@ -1085,7 +1089,8 @@ impl QuickPaste {
         match result {
             Ok(content) => Some(content),
             Err(error) => {
-                self.show_error(format!("Could not read clip description: {error}"), cx);
+                let message = self.language.borrow().read_clip_description_error(&error);
+                self.show_error(message, cx);
                 None
             }
         }
@@ -1125,6 +1130,7 @@ impl QuickPaste {
         let task = DescriptionWindow::open(
             content,
             self.palette.get(),
+            self.language.clone(),
             query,
             anchor,
             navigate,
@@ -1146,10 +1152,8 @@ impl QuickPaste {
             Err(error) => {
                 let _ = view.update(cx, |view, cx| {
                     view.opening_description = false;
-                    view.show_error(
-                        format!("Could not open the description window: {error}"),
-                        cx,
-                    );
+                    let message = view.language.borrow().open_description_window_error(&error);
+                    view.show_error(message, cx);
                 });
             }
         })

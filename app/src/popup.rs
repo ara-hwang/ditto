@@ -9,9 +9,13 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
 use ditto_core::search::SearchMode;
-use ditto_core::{Clip, Format, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
+use ditto_core::{
+    Clip, ClipShortcut, Format, Group, History, Hotkey, ROOT_GROUP_ID, Settings,
+    default_legacy_database,
+};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{Sizable as _, checkbox::Checkbox};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
@@ -20,11 +24,11 @@ use windows::Win32::Foundation::HWND;
 use crate::clip_editor::{ClipEditor, Draft};
 use crate::description_window::DescriptionWindow;
 use crate::language::{Language, Languages};
-use crate::options::{DatabaseAction, OptionsWindow};
+use crate::options::{DatabaseAction, OptionsWindow, shortcut_field, shortcut_from_key};
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
-use crate::win32::{self, Event, Listener, TrayLabels};
+use crate::win32::{self, Event, Listener, ShortcutAction, TrayLabels};
 use crate::{legacy_import, preview};
 
 const MATCH_LIMIT: u32 = 50;
@@ -80,6 +84,25 @@ fn tray_labels(language: &Language) -> TrayLabels {
 }
 
 impl OptionsState {
+    fn update_hotkeys(&self, settings: &Settings, lang: &Language) -> Result<()> {
+        let mut keys = configured_hotkeys(settings);
+        let history = self.history.borrow();
+        for (key, _) in &keys {
+            anyhow::ensure!(
+                history.clip_for_local_shortcut(*key)?.is_none(),
+                "{}",
+                lang.shortcut_in_use(*key)
+            );
+        }
+        keys.extend(
+            history
+                .clip_shortcuts(true)?
+                .into_iter()
+                .map(|(id, key)| (key, ShortcutAction::Clip(id))),
+        );
+        self.listener.update_hotkeys(&keys, lang)
+    }
+
     fn prune(&self) -> Result<usize> {
         let settings = self.settings.borrow();
         Ok(self.history.borrow_mut().prune(
@@ -99,7 +122,7 @@ impl OptionsState {
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let language = self.languages.load(settings.language.as_deref())?;
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
-        self.listener.update_hotkey(settings.hotkey)?;
+        self.update_hotkeys(&settings, &language)?;
         if startup_changed
             && let Err(error) = win32::set_start_with_windows(settings.start_with_windows)
         {
@@ -138,13 +161,116 @@ impl OptionsState {
     }
 
     fn restore_hotkey(&self, previous: Settings, error: anyhow::Error) -> Result<()> {
-        Err(match self.listener.update_hotkey(previous.hotkey) {
-            Ok(()) => error,
-            Err(restore) => error.context(format!(
-                "Could not restore the previous shortcut: {restore:#}"
-            )),
-        })
+        Err(
+            match self.update_hotkeys(&previous, &self.language.borrow()) {
+                Ok(()) => error,
+                Err(restore) => error.context(format!(
+                    "Could not restore the previous shortcut: {restore:#}"
+                )),
+            },
+        )
     }
+}
+
+fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutAction)> {
+    let mut keys = vec![(settings.hotkey, ShortcutAction::Show)];
+    keys.extend(
+        settings
+            .position_hotkeys
+            .iter()
+            .enumerate()
+            .filter_map(|(index, key)| key.map(|key| (key, ShortcutAction::Position(index)))),
+    );
+    for (slot, buffer) in settings.copy_buffers.iter().enumerate() {
+        for (key, action) in [
+            (buffer.copy, ShortcutAction::Copy(slot)),
+            (buffer.paste, ShortcutAction::Paste(slot)),
+            (buffer.cut, ShortcutAction::Cut(slot)),
+        ] {
+            if let Some(key) = key {
+                keys.push((key, action));
+            }
+        }
+    }
+    keys
+}
+
+fn paste_shortcut(
+    history: &Rc<RefCell<History>>,
+    listener: &Listener,
+    target: HWND,
+    id: i64,
+    buffer: bool,
+    move_to_top: bool,
+    lang: &Language,
+) -> Result<()> {
+    let formats = history.borrow().formats(id)?;
+    if !formats.is_empty() {
+        if buffer {
+            listener.paste_buffer(target, &formats, lang)?;
+        } else {
+            listener.paste(target, &formats)?;
+        }
+        let updated = if move_to_top {
+            history.borrow_mut().bump_pasted_clips(&[id])
+        } else {
+            history.borrow_mut().record_paste(&[id])
+        };
+        if let Err(error) = updated {
+            eprintln!("Could not update pasted clip: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_shortcut(
+    state: &OptionsState,
+    target: HWND,
+    group: i64,
+    action: ShortcutAction,
+) -> Result<()> {
+    if target.is_invalid() {
+        return Ok(());
+    }
+    let lang = state.language.borrow();
+    let (clip, buffer, move_to_top) = match action {
+        ShortcutAction::Show => return Ok(()),
+        ShortcutAction::Copy(slot) | ShortcutAction::Cut(slot) => {
+            return state.listener.capture_buffer(
+                target,
+                slot,
+                action == ShortcutAction::Cut(slot),
+                &lang,
+            );
+        }
+        ShortcutAction::Position(index) => {
+            let settings = state.settings.borrow();
+            let group = if settings.position_hotkeys_use_current_group {
+                group
+            } else {
+                ROOT_GROUP_ID
+            };
+            (
+                state.history.borrow().clip_at_position(group, index)?,
+                false,
+                settings.move_position_clip_to_top,
+            )
+        }
+        ShortcutAction::Clip(id) => (Some(id), false, true),
+        ShortcutAction::Paste(slot) => (state.history.borrow().buffer_clip(slot)?, true, false),
+    };
+    if let Some(id) = clip {
+        paste_shortcut(
+            &state.history,
+            &state.listener,
+            target,
+            id,
+            buffer,
+            move_to_top,
+            &lang,
+        )?;
+    }
+    Ok(())
 }
 
 fn start(cx: &mut App) -> Result<()> {
@@ -176,6 +302,7 @@ fn start(cx: &mut App) -> Result<()> {
         sender.clone(),
         settings.hotkey,
         tray_labels(&language),
+        &language,
     )?);
     let automatic_backups = settings.automatic_backups;
     let state = Rc::new(OptionsState {
@@ -189,6 +316,9 @@ fn start(cx: &mut App) -> Result<()> {
         history,
         listener,
     });
+    if let Err(error) = state.update_hotkeys(&state.settings.borrow(), &state.language.borrow()) {
+        win32::report_message(None, &format!("{error:#}"), true);
+    }
     if automatic_backups
         && let Err(error) = state
             .history
@@ -234,23 +364,37 @@ fn start(cx: &mut App) -> Result<()> {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
-            if let Event::Clipboard(formats) = &event
+            if let Event::Clipboard(formats) | Event::BufferCapture(_, formats) = &event
                 && state.settings.borrow().allows_clip(formats)
             {
                 let description = preview::description(formats);
                 let thumbnail = preview::thumbnail(formats);
-                if let Err(error) = state.history.borrow_mut().capture_formats(
-                    formats,
-                    &description,
-                    thumbnail.as_deref(),
-                ) {
+                let result = if let Event::BufferCapture(slot, _) = &event {
+                    let result = state.history.borrow_mut().capture_to_buffer(
+                        *slot,
+                        formats,
+                        &description,
+                        thumbnail.as_deref(),
+                    );
+                    if result.is_ok() && state.settings.borrow().copy_buffers[*slot].play_sound {
+                        win32::play_copy_sound();
+                    }
+                    result
+                } else {
+                    state.history.borrow_mut().capture_formats(
+                        formats,
+                        &description,
+                        thumbnail.as_deref(),
+                    )
+                };
+                if let Err(error) = result {
                     eprintln!("Could not save clipboard history: {error}");
                 }
                 if let Err(error) = state.prune() {
                     eprintln!("Could not prune clipboard history: {error}");
                 }
             }
-            if let Event::Hotkey(_, hotkey) = event
+            if let Event::Hotkey(_, hotkey, _) = event
                 && let Some((handle, view)) = &options
                 && handle
                     .update(cx, |_, window, cx| {
@@ -258,6 +402,21 @@ fn start(cx: &mut App) -> Result<()> {
                             view.capture_registered_shortcut(hotkey, window, cx)
                         })
                         .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Event::Hotkey(_, hotkey, _) = event
+                && let Some((handle, view)) = &active
+                && handle
+                    .update(cx, |_, window, cx| {
+                        window.is_window_active()
+                            && view
+                                .update(cx, |view, cx| {
+                                    view.record_clip_shortcut(hotkey, window, cx)
+                                })
+                                .unwrap_or(false)
                     })
                     .unwrap_or(false)
             {
@@ -369,7 +528,13 @@ fn start(cx: &mut App) -> Result<()> {
                         Err(error) => win32::report_message(owner, &format!("{error:#}"), true),
                     }
                 }
-                Event::Clipboard(_) | Event::HistoryChanged => {
+                Event::Clipboard(_) | Event::BufferCapture(_, _) | Event::HistoryChanged => {
+                    if matches!(event, Event::HistoryChanged)
+                        && let Err(error) =
+                            state.update_hotkeys(&state.settings.borrow(), &state.language.borrow())
+                    {
+                        eprintln!("Could not refresh hotkeys: {error:#}");
+                    }
                     if let Some((handle, view)) = &active {
                         let _ = handle.update(cx, |_, window, cx| {
                             let _ = view.update(cx, |view, cx| {
@@ -379,7 +544,25 @@ fn start(cx: &mut App) -> Result<()> {
                         });
                     }
                 }
-                Event::Show(target) | Event::Hotkey(target, _) => {
+                Event::Hotkey(target, _, action) if action != ShortcutAction::Show => {
+                    let mut target = target;
+                    let mut group = ROOT_GROUP_ID;
+                    if let Some((handle, view)) = &active {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = view.update(cx, |view, _| {
+                                group = view.group_id();
+                                if target.is_invalid() && window.is_window_active() {
+                                    target = view.target;
+                                }
+                            });
+                        });
+                    }
+                    if let Err(error) = dispatch_shortcut(&state, target, group, action) {
+                        let message = state.language.borrow().shortcut_action_error(&error);
+                        win32::report_message(None, &message, true);
+                    }
+                }
+                Event::Show(target) | Event::Hotkey(target, _, _) => {
                     if let Some((handle, view)) = &active
                         && let Ok(Some(hwnd)) = handle.update(cx, |_, window, cx| {
                             if !target.is_invalid() {
@@ -442,7 +625,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let import_sender = sender.clone();
                     let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(480.), px(440.)), cx);
+                        let bounds = Bounds::centered(None, size(px(500.), px(550.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -560,6 +743,7 @@ struct QuickPaste {
     selection: Selection,
     all_loaded: bool,
     list_focus: FocusHandle,
+    shortcut_focus: FocusHandle,
     settings: Rc<RefCell<Settings>>,
     settings_path: PathBuf,
     starred_only: bool,
@@ -589,6 +773,12 @@ enum Panel {
     Name {
         edit: GroupEdit,
         input: Entity<InputState>,
+    },
+    Properties {
+        id: i64,
+        hotkey: Option<Hotkey>,
+        global: bool,
+        recording: bool,
     },
 }
 
@@ -621,6 +811,7 @@ enum MenuAction {
     Delete(i64),
     NewClip,
     EditClip,
+    Properties(i64),
     Description(i64),
 }
 
@@ -696,6 +887,7 @@ impl QuickPaste {
             selection: Selection::default(),
             all_loaded: false,
             list_focus: cx.focus_handle(),
+            shortcut_focus: cx.focus_handle().tab_stop(true),
             settings: state.settings.clone(),
             settings_path: state.path.clone(),
             starred_only: false,
@@ -804,6 +996,36 @@ impl QuickPaste {
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.panel, Panel::Properties { .. }) {
+            self.properties_key_down(key, window, cx);
+            return;
+        }
+        if !self.editing()
+            && let Some(hotkey) = shortcut_from_key(key)
+        {
+            let clip = self.history.borrow().clip_for_local_shortcut(hotkey);
+            if let Ok(Some(id)) = clip {
+                let result = paste_shortcut(
+                    &self.history,
+                    &self.listener,
+                    self.target,
+                    id,
+                    false,
+                    true,
+                    &self.language.borrow(),
+                );
+                match result {
+                    Ok(()) => window.remove_window(),
+                    Err(error) => {
+                        let message = self.language.borrow().shortcut_action_error(&error);
+                        self.show_error(message, cx);
+                    }
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
         if key.modifiers.alt || key.modifiers.platform {
             return;
         }
@@ -894,7 +1116,7 @@ impl QuickPaste {
     }
 
     fn editing(&self) -> bool {
-        matches!(self.panel, Panel::Name { .. })
+        matches!(self.panel, Panel::Name { .. } | Panel::Properties { .. })
     }
 
     fn row_ids(&self) -> Vec<i64> {
@@ -998,6 +1220,151 @@ impl QuickPaste {
     fn show_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
+    }
+
+    fn show_properties(&mut self, id: i64, cx: &mut Context<Self>) {
+        let result = self.history.borrow().clip_shortcut(id);
+        match result {
+            Ok(shortcut) => {
+                self.panel = Panel::Properties {
+                    id,
+                    hotkey: shortcut.map(|value| value.hotkey),
+                    global: shortcut.is_some_and(|value| value.global),
+                    recording: false,
+                };
+                self.error = None;
+                cx.notify();
+            }
+            Err(error) => {
+                let message = self.language.borrow().read_clip_shortcut_error(&error);
+                self.show_error(message, cx);
+            }
+        }
+    }
+
+    fn record_clip_shortcut(
+        &mut self,
+        key: Hotkey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Panel::Properties {
+            hotkey, recording, ..
+        } = &mut self.panel
+            && *recording
+            && self.shortcut_focus.is_focused(window)
+        {
+            *hotkey = Some(key);
+            *recording = false;
+            self.error = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn begin_clip_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Panel::Properties { recording, .. } = &mut self.panel {
+            *recording = true;
+            self.shortcut_focus.focus(window, cx);
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    fn properties_key_down(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Panel::Properties {
+            hotkey, recording, ..
+        } = &mut self.panel
+        else {
+            return;
+        };
+        if *recording && self.shortcut_focus.is_focused(window) {
+            match (key.key.as_str(), key.modifiers.modified()) {
+                ("escape", false) => *recording = false,
+                ("tab", false) => {
+                    *recording = false;
+                    cx.notify();
+                    return;
+                }
+                ("backspace" | "delete", false) => {
+                    *hotkey = None;
+                    *recording = false;
+                }
+                _ => {
+                    if let Some(hotkey) = shortcut_from_key(key) {
+                        self.record_clip_shortcut(hotkey, window, cx);
+                    }
+                }
+            }
+            cx.notify();
+        } else {
+            match (key.key.as_str(), key.modifiers.modified()) {
+                ("escape", false) => self.close_panel(window, cx),
+                ("enter" | "space", false) if self.shortcut_focus.is_focused(window) => {
+                    self.begin_clip_shortcut(window, cx)
+                }
+                _ => return,
+            }
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+
+    fn save_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Panel::Properties {
+            id, hotkey, global, ..
+        } = self.panel
+        else {
+            return;
+        };
+        let result = (|| {
+            let lang = self.language.borrow();
+            let mut history = self.history.borrow_mut();
+            let mut previous = configured_hotkeys(&self.settings.borrow());
+            previous.extend(
+                history
+                    .clip_shortcuts(true)?
+                    .into_iter()
+                    .map(|(clip, key)| (key, ShortcutAction::Clip(clip))),
+            );
+            let mut next = previous.clone();
+            next.retain(|(_, action)| *action != ShortcutAction::Clip(id));
+            if let Some(hotkey) = hotkey {
+                anyhow::ensure!(
+                    !next.iter().any(|&(key, _)| key == hotkey)
+                        && history
+                            .clip_for_local_shortcut(hotkey)?
+                            .is_none_or(|other_id| other_id == id),
+                    "{}",
+                    lang.shortcut_in_use(hotkey)
+                );
+                if global {
+                    next.push((hotkey, ShortcutAction::Clip(id)));
+                }
+            }
+            self.listener.update_hotkeys(&next, &lang)?;
+            let saved = history
+                .set_clip_shortcut(id, hotkey.map(|hotkey| ClipShortcut { hotkey, global }))
+                .map_err(anyhow::Error::from)
+                .and_then(|saved| {
+                    anyhow::ensure!(saved, "{}", lang.err_clip_not_found());
+                    Ok(())
+                });
+            if saved.is_err() {
+                self.listener.update_hotkeys(&previous, &lang)?;
+            }
+            saved
+        })();
+        match result {
+            Ok(()) => self.close_panel(window, cx),
+            Err(error) => self.show_error(format!("{error:#}"), cx),
+        }
     }
 
     fn edit_clip(&mut self, new: bool, window: &Window, cx: &mut Context<Self>) {
@@ -1493,6 +1860,7 @@ impl QuickPaste {
             MenuAction::Delete(id) => self.delete_group(id, window, cx),
             MenuAction::NewClip => self.edit_clip(true, window, cx),
             MenuAction::EditClip => self.edit_clip(false, window, cx),
+            MenuAction::Properties(id) => self.show_properties(id, cx),
             MenuAction::Description(id) => self.show_description(id, window, cx),
         }
     }
@@ -1672,6 +2040,7 @@ impl QuickPaste {
                 (lang.move_to_group(), MenuAction::Move(id)),
                 (lang.new_group_menu(), MenuAction::Edit(GroupEdit::Create)),
                 (lang.edit_clip(), MenuAction::EditClip),
+                (lang.clip_properties_menu(), MenuAction::Properties(id)),
                 (lang.new_clip(), MenuAction::NewClip),
             ]
         } else {
@@ -1880,6 +2249,79 @@ impl QuickPaste {
                                 )
                             })
                     })),
+            )
+    }
+
+    fn properties_bar(
+        &self,
+        hotkey: Option<Hotkey>,
+        global: bool,
+        recording: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let theme = self.palette.get();
+        let lang = self.language.borrow();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .bg(rgb(theme.main_bg))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(lang.clip_properties()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(lang.clip_shortcut())
+                    .child(
+                        shortcut_field(
+                            "clip-shortcut",
+                            &self.shortcut_focus,
+                            hotkey,
+                            recording,
+                            &lang,
+                        )
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.begin_clip_shortcut(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Checkbox::new("clip-shortcut-global")
+                            .small()
+                            .label(lang.global_clip_shortcut())
+                            .checked(global)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                if let Panel::Properties {
+                                    global, recording, ..
+                                } = &mut view.panel
+                                {
+                                    *global = *checked;
+                                    *recording = false;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(div().text_size(px(12.)).child(lang.shortcut_hint()))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button(theme, "save-properties", lang.ok()).on_click(
+                        cx.listener(|view, _, window, cx| view.save_properties(window, cx)),
+                    ))
+                    .child(
+                        button(theme, "cancel-properties", lang.cancel()).on_click(
+                            cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
+                        ),
+                    ),
             )
     }
 
@@ -2193,7 +2635,18 @@ impl Render for QuickPaste {
                 )
             })
             .children(match &self.panel {
-                Panel::Name { edit, input } => Some(self.name_bar(input, *edit, cx)),
+                Panel::Name { edit, input } => {
+                    Some(self.name_bar(input, *edit, cx).into_any_element())
+                }
+                Panel::Properties {
+                    hotkey,
+                    global,
+                    recording,
+                    ..
+                } => Some(
+                    self.properties_bar(*hotkey, *global, *recording, cx)
+                        .into_any_element(),
+                ),
                 _ => None,
             })
             .child(

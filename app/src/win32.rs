@@ -14,6 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::{
     DataExchange::*,
+    Diagnostics::Debug::MessageBeep,
     LibraryLoader::GetModuleHandleW,
     Memory::*,
     Registry::*,
@@ -24,17 +25,20 @@ use windows::Win32::UI::{
 };
 use windows::core::{Error, PCWSTR, PWSTR, w};
 
+use crate::language::Language;
 use crate::options::DatabaseAction;
 
 const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8; // CF_DIB
 const FILE_DROP: u32 = 15; // CF_HDROP
-const HOTKEY_IDS: [i32; 2] = [1, 2];
 const TRAY_ID: u32 = 1;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const CAPTURE_TIMER: usize = 1;
 const CAPTURE_ATTEMPTS: u8 = 10;
+const BUFFER_TIMER: usize = 2;
+const BUFFER_CAPTURE_TIMEOUT: u32 = 1500;
+const BUFFER_RESTORE_DELAY: u32 = 750;
 const SHOW: u32 = 1;
 const QUIT: u32 = 2;
 const OPTIONS: u32 = 3;
@@ -42,8 +46,9 @@ const IMPORT_LEGACY: u32 = 4;
 
 pub enum Event {
     Clipboard(Formats),
+    BufferCapture(usize, Formats),
     Show(HWND),
-    Hotkey(HWND, Hotkey),
+    Hotkey(HWND, Hotkey, ShortcutAction),
     OpenOptions,
     HistoryChanged,
     ChooseLegacyDatabase(HWND),
@@ -72,6 +77,30 @@ impl Default for TrayLabels {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    Show,
+    Position(usize),
+    Clip(i64),
+    Copy(usize),
+    Paste(usize),
+    Cut(usize),
+}
+
+type Snapshot = Vec<(u32, Vec<u8>)>;
+
+enum BufferAction {
+    Capture {
+        slot: usize,
+        sequence: u32,
+        snapshot: Snapshot,
+    },
+    Restore {
+        snapshot: Snapshot,
+        attempts: u8,
+    },
+}
+
 thread_local! {
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static FORMATS: Cell<Option<ClipboardFormats>> = const { Cell::new(None) };
@@ -79,8 +108,9 @@ thread_local! {
     static LAST_CAPTURE: Cell<Option<u32>> = const { Cell::new(None) };
     static RETRIES: Cell<u8> = const { Cell::new(0) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
-    static REGISTERED_HOTKEY: Cell<Option<(i32, Hotkey)>> = const { Cell::new(None) };
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
+    static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
+    static BUFFER_ACTION: RefCell<Option<BufferAction>> = const { RefCell::new(None) };
 }
 
 pub struct Listener {
@@ -89,7 +119,12 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn new(sender: Sender<Event>, hotkey: Hotkey, tray_labels: TrayLabels) -> Result<Self> {
+    pub fn new(
+        sender: Sender<Event>,
+        hotkey: Hotkey,
+        tray_labels: TrayLabels,
+        lang: &Language,
+    ) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -127,8 +162,7 @@ impl Listener {
             FORMATS.set(Some(ClipboardFormats::register()?));
             LAST_CAPTURE.set(None);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-            register_hotkey(window, HOTKEY_IDS[0], hotkey)?;
-            REGISTERED_HOTKEY.set(Some((HOTKEY_IDS[0], hotkey)));
+            listener.update_hotkeys(&[(hotkey, ShortcutAction::Show)], lang)?;
             AddClipboardFormatListener(window).context("Could not monitor the clipboard")?;
             add_tray(window, hotkey).context("Could not add the Ditto system tray icon")?;
             Ok(listener)
@@ -139,33 +173,144 @@ impl Listener {
         TRAY_LABELS.replace(labels);
     }
 
-    pub fn update_hotkey(&self, hotkey: Hotkey) -> Result<()> {
-        let (previous_id, previous) = REGISTERED_HOTKEY
-            .get()
-            .context("No shortcut is registered")?;
-        if hotkey == previous {
-            return Ok(());
+    pub fn update_hotkeys(
+        &self,
+        shortcuts: &[(Hotkey, ShortcutAction)],
+        lang: &Language,
+    ) -> Result<()> {
+        for (index, (hotkey, _)) in shortcuts.iter().enumerate() {
+            ensure!(
+                !shortcuts[..index].iter().any(|(other, _)| other == hotkey),
+                "{}",
+                lang.shortcut_in_use(*hotkey)
+            );
         }
-        let id = if previous_id == HOTKEY_IDS[0] {
-            HOTKEY_IDS[1]
-        } else {
-            HOTKEY_IDS[0]
-        };
-        register_hotkey(self.window, id, hotkey)?;
-        unsafe {
-            if let Err(error) = UnregisterHotKey(Some(self.window), previous_id) {
-                let _ = UnregisterHotKey(Some(self.window), id);
-                return Err(error).context("Could not release the previous shortcut");
+        REGISTERED_HOTKEYS.with_borrow_mut(|previous| {
+            let mut added = Vec::new();
+            let mut next = Vec::new();
+            for &(hotkey, action) in shortcuts {
+                let id =
+                    if let Some(&(id, _, _)) = previous.iter().find(|(_, key, _)| *key == hotkey) {
+                        id
+                    } else {
+                        let result = (|| {
+                            let id = (1..=0xBFFF)
+                                .find(|id| {
+                                    !previous.iter().any(|(other, _, _)| other == id)
+                                        && !added.contains(id)
+                                })
+                                .with_context(|| lang.too_many_global_shortcuts())?;
+                            register_hotkey(self.window, id, hotkey, lang)?;
+                            Ok::<_, anyhow::Error>(id)
+                        })();
+                        match result {
+                            Ok(id) => {
+                                added.push(id);
+                                id
+                            }
+                            Err(error) => {
+                                for id in added {
+                                    let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
+                                }
+                                return Err(error);
+                            }
+                        }
+                    };
+                next.push((id, hotkey, action));
             }
+            for &(id, _, _) in previous.iter() {
+                if !next.iter().any(|&(next_id, _, _)| next_id == id) {
+                    let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
+                }
+            }
+            *previous = next;
+            Ok(())
+        })?;
+        if let Some(&(hotkey, _)) = shortcuts
+            .iter()
+            .find(|(_, action)| *action == ShortcutAction::Show)
+        {
+            let mut data = tray_data(self.window);
+            set_tray_tip(&mut data, hotkey);
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
-        REGISTERED_HOTKEY.set(Some((id, hotkey)));
-        let mut data = tray_data(self.window);
-        set_tray_tip(&mut data, hotkey);
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        Ok(())
+    }
+
+    pub fn capture_buffer(
+        &self,
+        target: HWND,
+        slot: usize,
+        cut: bool,
+        lang: &Language,
+    ) -> Result<()> {
+        ensure!(
+            focus_external(target),
+            "{}",
+            lang.shortcut_target_unavailable()
+        );
+        finish_buffer_action(self.window, false);
+        let (snapshot, sequence) = {
+            let clipboard =
+                Clipboard::open(self.window).with_context(|| lang.shortcut_clipboard_busy())?;
+            (clipboard.snapshot(), unsafe {
+                GetClipboardSequenceNumber()
+            })
+        };
+        BUFFER_ACTION.replace(Some(BufferAction::Capture {
+            slot,
+            sequence,
+            snapshot,
+        }));
+        unsafe {
+            SetTimer(
+                Some(self.window),
+                BUFFER_TIMER,
+                BUFFER_CAPTURE_TIMEOUT,
+                None,
+            )
+        };
+        if !send_control_key(if cut { b'X' } else { b'C' }) {
+            finish_buffer_action(self.window, false);
+            bail!("{}", lang.shortcut_input_blocked());
+        }
+        Ok(())
+    }
+
+    pub fn paste_buffer(&self, target: HWND, clip: &Formats, lang: &Language) -> Result<()> {
+        ensure!(
+            focus_external(target),
+            "{}",
+            lang.shortcut_target_unavailable()
+        );
+        finish_buffer_action(self.window, false);
+        let (snapshot, result) = {
+            let formats = FORMATS
+                .get()
+                .with_context(|| lang.shortcut_clipboard_formats_unavailable())?;
+            let clipboard =
+                Clipboard::open(self.window).with_context(|| lang.shortcut_clipboard_busy())?;
+            let snapshot = clipboard.snapshot();
+            let result = clipboard.write(clip, formats);
+            (snapshot, result)
+        };
+        BUFFER_ACTION.replace(Some(BufferAction::Restore {
+            snapshot,
+            attempts: CAPTURE_ATTEMPTS,
+        }));
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|()| {
+            ensure!(send_control_key(b'V'), "{}", lang.shortcut_input_blocked());
+            Ok(())
+        }) {
+            finish_buffer_action(self.window, true);
+            return Err(error);
+        }
+        unsafe { SetTimer(Some(self.window), BUFFER_TIMER, BUFFER_RESTORE_DELAY, None) };
         Ok(())
     }
 
     pub fn copy_clip(&self, clip: &Formats) -> Result<()> {
+        finish_buffer_action(self.window, false);
         let formats = FORMATS
             .get()
             .context("Clipboard formats are not registered.")?;
@@ -185,33 +330,43 @@ impl Listener {
                 focus_window(target),
                 "Windows did not restore the previous window. The clip is on the clipboard."
             );
-            let mut inputs = Vec::with_capacity(12);
-            for modifier in [
-                VK_LSHIFT,
-                VK_RSHIFT,
-                VK_LCONTROL,
-                VK_RCONTROL,
-                VK_LMENU,
-                VK_RMENU,
-                VK_LWIN,
-                VK_RWIN,
-            ] {
-                if GetAsyncKeyState(modifier.0.into()) < 0 {
-                    inputs.push(key(modifier, KEYEVENTF_KEYUP));
-                }
-            }
-            inputs.extend([
-                key(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
-                key(VIRTUAL_KEY(b'V'.into()), KEYBD_EVENT_FLAGS::default()),
-                key(VIRTUAL_KEY(b'V'.into()), KEYEVENTF_KEYUP),
-                key(VK_CONTROL, KEYEVENTF_KEYUP),
-            ]);
-            ensure!(
-                SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32,
-                "Windows blocked the paste. The clip is on the clipboard."
-            );
         }
+        ensure!(
+            send_control_key(b'V'),
+            "Windows blocked the paste. The clip is on the clipboard."
+        );
         Ok(())
+    }
+}
+
+fn focus_external(target: HWND) -> bool {
+    !target.is_invalid() && unsafe { IsWindow(Some(target)).as_bool() } && focus_window(target)
+}
+
+fn send_control_key(letter: u8) -> bool {
+    unsafe {
+        let mut inputs = Vec::with_capacity(12);
+        for modifier in [
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            if GetAsyncKeyState(modifier.0.into()) < 0 {
+                inputs.push(key(modifier, KEYEVENTF_KEYUP));
+            }
+        }
+        inputs.extend([
+            key(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
+            key(VIRTUAL_KEY(letter.into()), KEYBD_EVENT_FLAGS::default()),
+            key(VIRTUAL_KEY(letter.into()), KEYEVENTF_KEYUP),
+            key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ]);
+        SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32
     }
 }
 
@@ -221,8 +376,9 @@ impl Drop for Listener {
             EVENTS.replace(None);
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.window));
             let _ = KillTimer(Some(self.window), CAPTURE_TIMER);
+            finish_buffer_action(self.window, false);
             let _ = RemoveClipboardFormatListener(self.window);
-            if let Some((id, _)) = REGISTERED_HOTKEY.take() {
+            for (id, _, _) in REGISTERED_HOTKEYS.take() {
                 let _ = UnregisterHotKey(Some(self.window), id);
             }
             let _ = DestroyWindow(self.window);
@@ -231,11 +387,8 @@ impl Drop for Listener {
     }
 }
 
-fn register_hotkey(window: HWND, id: i32, hotkey: Hotkey) -> Result<()> {
-    ensure!(
-        hotkey.is_valid(),
-        "Choose a modifier and a non-modifier key"
-    );
+fn register_hotkey(window: HWND, id: i32, hotkey: Hotkey, lang: &Language) -> Result<()> {
+    ensure!(hotkey.is_valid(), "{}", lang.invalid_hotkey_error());
     let mods = hotkey.modifiers;
     let mut flags = MOD_NOREPEAT;
     for (enabled, flag) in [
@@ -248,9 +401,8 @@ fn register_hotkey(window: HWND, id: i32, hotkey: Hotkey) -> Result<()> {
             flags |= flag;
         }
     }
-    unsafe { RegisterHotKey(Some(window), id, flags, hotkey.vk.into()) }.with_context(|| {
-        format!("Could not register {hotkey}; Windows or another app may be using it")
-    })
+    unsafe { RegisterHotKey(Some(window), id, flags, hotkey.vk.into()) }
+        .with_context(|| lang.register_shortcut_error(hotkey))
 }
 
 pub fn set_start_with_windows(enabled: bool) -> Result<()> {
@@ -511,11 +663,12 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             capture(window);
         }
         WM_TIMER if wp.0 == CAPTURE_TIMER => capture(window),
+        WM_TIMER if wp.0 == BUFFER_TIMER => finish_buffer_action(window, true),
         WM_HOTKEY => {
-            if let Some((id, hotkey)) = REGISTERED_HOTKEY.get()
-                && wp.0 == id as usize
+            if let Some((_, hotkey, action)) = REGISTERED_HOTKEYS
+                .with_borrow(|keys| keys.iter().find(|(id, _, _)| wp.0 == *id as usize).copied())
             {
-                send(Event::Hotkey(foreground_target(), hotkey));
+                send(Event::Hotkey(foreground_target(), hotkey, action));
             }
         }
         TRAY_CALLBACK if wp.0 == TRAY_ID as usize => match lp.0 as u32 {
@@ -525,7 +678,11 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             _ => {}
         },
         message if message == TASKBAR_CREATED.get() && message != 0 => {
-            if let Some((_, hotkey)) = REGISTERED_HOTKEY.get() {
+            if let Some((_, hotkey, _)) = REGISTERED_HOTKEYS.with_borrow(|keys| {
+                keys.iter()
+                    .find(|(_, _, action)| *action == ShortcutAction::Show)
+                    .copied()
+            }) {
                 let _ = add_tray(window, hotkey);
             }
         }
@@ -535,7 +692,24 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
 }
 
 fn capture(window: HWND) {
-    let result = Clipboard::open(window).map(|clipboard| clipboard.read(window));
+    let result = Clipboard::open(window).map(|clipboard| {
+        let formats = clipboard.read(window)?;
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let is_buffer = BUFFER_ACTION.with_borrow(|action| matches!(
+            action, Some(BufferAction::Capture { sequence: original, .. }) if sequence != *original
+        ));
+        if is_buffer
+            && let Some(BufferAction::Capture { slot, snapshot, .. }) = BUFFER_ACTION.take()
+        {
+            let _ = unsafe { KillTimer(Some(window), BUFFER_TIMER) };
+            if let Err(error) = clipboard.restore(&snapshot) {
+                eprintln!("Could not restore the clipboard: {error}");
+            }
+            Some(Event::BufferCapture(slot, formats))
+        } else {
+            Some(Event::Clipboard(formats))
+        }
+    });
     unsafe {
         let _ = KillTimer(Some(window), CAPTURE_TIMER);
         if result.is_err() && RETRIES.get() > 0 {
@@ -543,9 +717,37 @@ fn capture(window: HWND) {
             SetTimer(Some(window), CAPTURE_TIMER, 35, None);
         }
     }
-    if let Ok(Some(formats)) = result {
-        send(Event::Clipboard(formats));
+    if let Ok(Some(event)) = result {
+        send(event);
     }
+}
+
+fn finish_buffer_action(window: HWND, retry: bool) {
+    let _ = unsafe { KillTimer(Some(window), BUFFER_TIMER) };
+    let Some(BufferAction::Restore { snapshot, attempts }) = BUFFER_ACTION.take() else {
+        return;
+    };
+    match Clipboard::open(window) {
+        Ok(clipboard) => {
+            if unsafe { GetClipboardOwner() }.ok() == Some(window)
+                && let Err(error) = clipboard.restore(&snapshot)
+            {
+                eprintln!("Could not restore the clipboard: {error}");
+            }
+        }
+        Err(_) if retry && attempts > 0 => {
+            BUFFER_ACTION.replace(Some(BufferAction::Restore {
+                snapshot,
+                attempts: attempts - 1,
+            }));
+            unsafe { SetTimer(Some(window), BUFFER_TIMER, 35, None) };
+        }
+        Err(error) => eprintln!("Could not restore the clipboard: {error}"),
+    }
+}
+
+pub fn play_copy_sound() {
+    let _ = unsafe { MessageBeep(MB_OK) };
 }
 
 struct Clipboard;
@@ -732,6 +934,34 @@ impl Clipboard {
             LAST_CAPTURE.set(Some(GetClipboardSequenceNumber()));
             (!clip.is_empty()).then_some(clip)
         }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Vec::new();
+        unsafe {
+            let mut id = EnumClipboardFormats(0);
+            while id != 0 {
+                // GDI objects and metafiles are handles, not HGLOBAL data.
+                if !matches!(id, 2 | 3 | 9 | 14 | 0x82 | 0x83 | 0x8e | 0x300..=0x3ff)
+                    && let Ok(handle) = GetClipboardData(id)
+                    && let Some(data) = with_clipboard_buffer(handle, |source, bytes| {
+                        slice::from_raw_parts(source, bytes).to_vec()
+                    })
+                {
+                    snapshot.push((id, data));
+                }
+                id = EnumClipboardFormats(id);
+            }
+        }
+        snapshot
+    }
+
+    fn restore(&self, snapshot: &Snapshot) -> windows::core::Result<()> {
+        unsafe { EmptyClipboard()? };
+        for (id, data) in snapshot {
+            Self::set_data(*id, data)?;
+        }
+        Ok(())
     }
 
     fn write(&self, clip: &Formats, formats: ClipboardFormats) -> windows::core::Result<()> {

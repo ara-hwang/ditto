@@ -37,6 +37,28 @@ impl Default for Hotkey {
 }
 
 impl Hotkey {
+    pub(crate) fn packed(self) -> u16 {
+        let mods = self.modifiers;
+        self.vk
+            | (u16::from(mods.shift) << 8)
+            | (u16::from(mods.ctrl) << 9)
+            | (u16::from(mods.alt) << 10)
+            | (u16::from(mods.win) << 11)
+    }
+
+    pub(crate) fn from_packed(value: u16) -> Option<Self> {
+        let hotkey = Self {
+            vk: value & 0xff,
+            modifiers: HotkeyModifiers {
+                shift: value & 0x100 != 0,
+                ctrl: value & 0x200 != 0,
+                alt: value & 0x400 != 0,
+                win: value & 0x800 != 0,
+            },
+        };
+        hotkey.is_valid().then_some(hotkey)
+    }
+
     pub fn is_valid(self) -> bool {
         let mods = self.modifiers;
         (mods.ctrl || mods.alt || mods.shift || mods.win)
@@ -111,6 +133,10 @@ impl fmt::Display for Hotkey {
 #[serde(default)]
 pub struct Settings {
     pub hotkey: Hotkey,
+    pub position_hotkeys: [Option<Hotkey>; POSITION_COUNT],
+    pub move_position_clip_to_top: bool,
+    pub position_hotkeys_use_current_group: bool,
+    pub copy_buffers: [CopyBufferSettings; BUFFER_COUNT],
     pub start_with_windows: bool,
     pub max_saved_copies_enabled: bool,
     pub max_saved_copies: u32,
@@ -125,10 +151,26 @@ pub struct Settings {
     pub search: SearchOptions,
 }
 
+pub const POSITION_COUNT: usize = 10;
+pub const BUFFER_COUNT: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct CopyBufferSettings {
+    pub copy: Option<Hotkey>,
+    pub paste: Option<Hotkey>,
+    pub cut: Option<Hotkey>,
+    pub play_sound: bool,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: Hotkey::default(),
+            position_hotkeys: [None; POSITION_COUNT],
+            move_position_clip_to_top: false,
+            position_hotkeys_use_current_group: false,
+            copy_buffers: [CopyBufferSettings::default(); BUFFER_COUNT],
             start_with_windows: false,
             max_saved_copies_enabled: false,
             max_saved_copies: 500,
@@ -185,6 +227,23 @@ impl Settings {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "The Quick Paste shortcut must include a modifier and a non-modifier key.",
+            ));
+        }
+        if self
+            .position_hotkeys
+            .iter()
+            .copied()
+            .chain(
+                self.copy_buffers
+                    .iter()
+                    .flat_map(|buffer| [buffer.copy, buffer.paste, buffer.cut]),
+            )
+            .flatten()
+            .any(|hotkey| !hotkey.is_valid())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid position or copy buffer shortcut.",
             ));
         }
         Ok(())
@@ -261,6 +320,13 @@ mod tests {
                 mode: crate::search::SearchMode::Regex,
                 ..SearchOptions::default()
             },
+            position_hotkeys: [Some(Hotkey::default()); POSITION_COUNT],
+            move_position_clip_to_top: true,
+            position_hotkeys_use_current_group: true,
+            copy_buffers: [CopyBufferSettings {
+                cut: Some(Hotkey::default()),
+                ..Default::default()
+            }; BUFFER_COUNT],
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

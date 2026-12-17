@@ -17,7 +17,8 @@ const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
     WHERE Main.bIsGroup = 1
 )";
 const PRUNABLE_CLIP: &str = "bIsGroup = 0 AND lParentID <= 0 AND
-    stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL AND retentionProtected = 0 AND starred = 0";
+    stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL AND retentionProtected = 0
+    AND starred = 0 AND pasteShortcut IS NULL AND lID NOT IN (SELECT clip_id FROM CopyBuffers)";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
@@ -67,7 +68,15 @@ pub mod rich_text;
 pub mod search;
 mod settings;
 
-pub use settings::{Hotkey, HotkeyModifiers, Settings};
+pub use settings::{
+    BUFFER_COUNT, CopyBufferSettings, Hotkey, HotkeyModifiers, POSITION_COUNT, Settings,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipShortcut {
+    pub hotkey: Hotkey,
+    pub global: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
@@ -198,8 +207,18 @@ impl History {
                 [],
             )?;
         }
-        if version < 2 {
-            transaction.pragma_update(None, "user_version", 2)?;
+        if version < 3 {
+            transaction.execute_batch(
+                "ALTER TABLE Main ADD COLUMN pasteShortcut INTEGER;
+                 ALTER TABLE Main ADD COLUMN pasteShortcutGlobal INTEGER NOT NULL DEFAULT 0;
+                 CREATE UNIQUE INDEX main_paste_shortcut ON Main(pasteShortcut)
+                     WHERE pasteShortcut IS NOT NULL;
+                 CREATE TABLE CopyBuffers (
+                     slot INTEGER PRIMARY KEY CHECK (slot >= 0 AND slot < 5),
+                     clip_id INTEGER NOT NULL REFERENCES Main(lID) ON DELETE CASCADE
+                 );",
+            )?;
+            transaction.pragma_update(None, "user_version", 3)?;
         }
         transaction.commit()?;
         Ok(Self(connection))
@@ -223,6 +242,26 @@ impl History {
         description: &str,
         thumbnail: Option<&[u8]>,
     ) -> Result<()> {
+        self.capture_to_slot(formats, description, thumbnail, None)
+    }
+
+    pub fn capture_to_buffer(
+        &mut self,
+        slot: usize,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+    ) -> Result<()> {
+        self.capture_to_slot(formats, description, thumbnail, Some(slot))
+    }
+
+    fn capture_to_slot(
+        &mut self,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+        slot: Option<usize>,
+    ) -> Result<()> {
         if formats.is_empty() {
             return Ok(());
         }
@@ -230,13 +269,14 @@ impl History {
         let crc = format_crc(formats);
         let transaction = self.0.transaction()?;
         let existing = find_duplicate(&transaction, crc, formats, None)?;
-        if let Some(id) = existing {
+        let id = if let Some(id) = existing {
             transaction.execute(
                 "UPDATE Main SET clipOrder = (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
                                  lDate = unixepoch()
                  WHERE lID = ?1",
                 [id],
             )?;
+            id
         } else {
             transaction.execute(
                 "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder, lDate)
@@ -245,8 +285,90 @@ impl History {
             )?;
             let id = transaction.last_insert_rowid();
             save_formats(&transaction, id, formats)?;
+            id
+        };
+        if let Some(slot) = slot {
+            transaction.execute(
+                "INSERT INTO CopyBuffers(slot, clip_id) VALUES (?1, ?2)
+                 ON CONFLICT(slot) DO UPDATE SET clip_id = excluded.clip_id",
+                params![i64::try_from(slot).map_err(|_| Error::InvalidQuery)?, id],
+            )?;
         }
         transaction.commit()
+    }
+
+    pub fn buffer_clip(&self, slot: usize) -> Result<Option<i64>> {
+        self.0
+            .query_row(
+                "SELECT clip_id FROM CopyBuffers WHERE slot = ?1",
+                [i64::try_from(slot).map_err(|_| Error::InvalidQuery)?],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn clip_at_position(&self, group: i64, position: usize) -> Result<Option<i64>> {
+        let sticky = sticky_column(group)?;
+        self.0
+            .query_row(
+                &format!(
+                    "SELECT lID FROM Main WHERE lParentID = ?1 AND bIsGroup = 0
+             ORDER BY {sticky} DESC NULLS LAST, clipOrder DESC LIMIT 1 OFFSET ?2"
+                ),
+                params![
+                    group,
+                    i64::try_from(position).map_err(|_| Error::InvalidQuery)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn clip_for_local_shortcut(&self, hotkey: Hotkey) -> Result<Option<i64>> {
+        self.0.query_row(
+            "SELECT lID FROM Main WHERE pasteShortcut = ?1 AND pasteShortcutGlobal = 0 AND bIsGroup = 0",
+            [hotkey.packed()], |row| row.get(0),
+        ).optional()
+    }
+
+    pub fn clip_shortcut(&self, id: i64) -> Result<Option<ClipShortcut>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT pasteShortcut, pasteShortcutGlobal FROM Main
+             WHERE lID = ?1 AND bIsGroup = 0 AND pasteShortcut IS NOT NULL",
+                [id],
+                |row| {
+                    let packed = row.get(0)?;
+                    let global = row.get(1)?;
+                    Ok(Hotkey::from_packed(packed).map(|hotkey| ClipShortcut { hotkey, global }))
+                },
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_clip_shortcut(&mut self, id: i64, shortcut: Option<ClipShortcut>) -> Result<bool> {
+        if shortcut.is_some_and(|shortcut| !shortcut.hotkey.is_valid()) {
+            return Err(Error::InvalidParameterName("clip shortcut".into()));
+        }
+        Ok(self.0.execute(
+            "UPDATE Main SET pasteShortcut = ?1, pasteShortcutGlobal = ?2 WHERE lID = ?3 AND bIsGroup = 0",
+            params![shortcut.map(|item| item.hotkey.packed()), shortcut.is_some_and(|item| item.global), id],
+        )? != 0)
+    }
+
+    pub fn clip_shortcuts(&self, global: bool) -> Result<Vec<(i64, Hotkey)>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT lID, pasteShortcut FROM Main
+             WHERE pasteShortcut IS NOT NULL AND pasteShortcutGlobal = ?1 AND bIsGroup = 0",
+        )?;
+        let rows = statement.query_map([global], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.filter_map(|row| match row {
+            Ok((id, packed)) => Hotkey::from_packed(packed).map(|hotkey| Ok((id, hotkey))),
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
     }
 
     /// Save a text-editor draft without applying clipboard-capture deduplication.
@@ -615,6 +737,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffer_slots_survive_restart_and_retention() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let mut history = History::open(&path)?;
+        let first = Formats::from([(Format::UnicodeText, b"first".to_vec())]);
+        let second = Formats::from([(Format::UnicodeText, b"second".to_vec())]);
+        history.capture_to_buffer(0, &first, "first", None)?;
+        history.capture_to_buffer(1, &first, "first", None)?;
+        history.capture_to_buffer(0, &second, "second", None)?;
+        drop(history);
+
+        let mut history = History::open(path)?;
+        assert_eq!(history.prune(Some(0), None)?, 0);
+        assert_eq!(history.formats(history.buffer_clip(0)?.unwrap())?, second);
+        assert_eq!(history.formats(history.buffer_clip(1)?.unwrap())?, first);
+        assert_eq!(history.buffer_clip(2)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn position_order_is_unfiltered_root_clip_order() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        let group = history.create_group("group", ROOT_GROUP_ID)?;
+        history.capture("sticky")?;
+        let sticky = history.search("sticky", 1)?[0].id;
+        history.make_top_sticky(sticky, ROOT_GROUP_ID)?;
+        history.capture("grouped")?;
+        let grouped = history.search("grouped", 1)?[0].id;
+        history.move_to_group(grouped, group)?;
+        history.capture("recent")?;
+        let recent = history.search("recent", 1)?[0].id;
+        assert_eq!(history.clip_at_position(ROOT_GROUP_ID, 0)?, Some(sticky));
+        assert_eq!(history.clip_at_position(ROOT_GROUP_ID, 1)?, Some(recent));
+        assert_eq!(history.clip_at_position(ROOT_GROUP_ID, 2)?, None);
+        assert_eq!(history.clip_at_position(group, 0)?, Some(grouped));
+        Ok(())
+    }
+
+    #[test]
+    fn clip_shortcuts_are_unique_and_only_global_ones_are_registered() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        history.capture("first")?;
+        history.capture("second")?;
+        let first = history.search("first", 1)?[0].id;
+        let second = history.search("second", 1)?[0].id;
+        let hotkey = Hotkey::default();
+        let local = ClipShortcut {
+            hotkey,
+            global: false,
+        };
+        let global = ClipShortcut {
+            hotkey,
+            global: true,
+        };
+        assert!(history.set_clip_shortcut(first, Some(local))?);
+        assert_eq!(history.clip_shortcut(first)?, Some(local));
+        assert_eq!(history.clip_for_local_shortcut(hotkey)?, Some(first));
+        assert!(history.clip_shortcuts(true)?.is_empty());
+        assert!(history.set_clip_shortcut(second, Some(global)).is_err());
+        assert!(history.set_clip_shortcut(first, Some(global))?);
+        assert_eq!(history.clip_shortcuts(true)?, [(first, hotkey)]);
+        assert_eq!(history.clip_for_local_shortcut(hotkey)?, None);
+        assert_eq!(history.prune(Some(0), None)?, 1);
+        assert!(history.set_clip_shortcut(first, None)?);
+        assert_eq!(history.prune(Some(0), None)?, 1);
+        assert!(history.clip_shortcuts(true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn rich_editor_saves_and_replaces_all_text_formats_in_place() -> Result<()> {
         let mut history = History::initialize(Connection::open_in_memory()?)?;
         let group = history.create_group("Work", ROOT_GROUP_ID)?;
@@ -770,7 +962,7 @@ mod tests {
         let version: u32 = history
             .0
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(
             history.search("", 10)?,
             [Clip {
@@ -1197,6 +1389,36 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_migration_preserves_advanced_search_metadata_and_retention() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        history.capture("starred clip")?;
+        history.capture("ordinary clip")?;
+        let starred = history.search("starred clip", 1)?[0].id;
+        history.toggle_starred(starred)?;
+        history.set_quick_paste_text(starred, "keep me")?;
+        history.0.execute_batch(
+            "DROP TABLE CopyBuffers;
+             DROP INDEX main_paste_shortcut;
+             ALTER TABLE Main DROP COLUMN pasteShortcut;
+             ALTER TABLE Main DROP COLUMN pasteShortcutGlobal;
+             PRAGMA user_version = 2;",
+        )?;
+
+        let mut history = History::initialize(history.0)?;
+        assert_eq!(history.clip_shortcut(starred)?, None);
+        assert_eq!(history.buffer_clip(0)?, None);
+        assert_eq!(
+            history.clip_search_metadata(starred)?,
+            Some((true, Some("keep me".into())))
+        );
+        assert_eq!(history.prune_at(Some(1), None, 0)?, 0);
+        history.0.execute("UPDATE Main SET lDate = 1", [])?;
+        assert_eq!(history.prune_at(None, Some(1), 86_402)?, 1);
+        assert_eq!(history.search("", 10)?[0].id, starred);
+        Ok(())
+    }
+
+    #[test]
     fn adds_retention_dates_to_version_two_group_history() -> Result<()> {
         let mut history = History::open(":memory:")?;
         let group = history.create_group("group", ROOT_GROUP_ID)?;
@@ -1212,7 +1434,7 @@ mod tests {
         let version: u32 = history
             .0
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(history.prune_at(None, Some(1), 200_000)?, 0);
         assert_eq!(history.search_in_group(group, "", 10)?[0].id, clip);
         assert!(history.search_in_group(group, "", 10)?[0].is_sticky);

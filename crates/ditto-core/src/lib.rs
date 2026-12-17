@@ -264,6 +264,26 @@ impl History {
         self.capture_to_slot(formats, description, thumbnail, None, policy)
     }
 
+    pub fn save_combined_clip(
+        &mut self,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+    ) -> Result<()> {
+        if formats.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.0.transaction()?;
+        Self::insert_captured_clip(
+            &transaction,
+            formats,
+            description,
+            thumbnail,
+            format_crc(formats),
+        )?;
+        transaction.commit()
+    }
+
     pub fn capture_to_buffer(
         &mut self,
         slot: usize,
@@ -313,14 +333,7 @@ impl History {
             )?;
             id
         } else {
-            transaction.execute(
-                "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder, lDate)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
-                params![short_description(description), description.to_lowercase(), crc, thumbnail],
-            )?;
-            let id = transaction.last_insert_rowid();
-            save_formats(&transaction, id, formats)?;
-            id
+            Self::insert_captured_clip(&transaction, formats, description, thumbnail, crc)?
         };
         if let Some(slot) = slot {
             transaction.execute(
@@ -332,6 +345,23 @@ impl History {
         transaction.commit()?;
         self.1 = Some(id);
         Ok(())
+    }
+
+    fn insert_captured_clip(
+        transaction: &rusqlite::Transaction<'_>,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+        crc: u32,
+    ) -> Result<i64> {
+        transaction.execute(
+            "INSERT INTO Main(mText, searchText, CRC, thumbnail, clipOrder, lDate)
+             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
+            params![short_description(description), description.to_lowercase(), crc, thumbnail],
+        )?;
+        let id = transaction.last_insert_rowid();
+        save_formats(transaction, id, formats)?;
+        Ok(id)
     }
 
     pub fn buffer_clip(&self, slot: usize) -> Result<Option<i64>> {
@@ -844,6 +874,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn saves_combined_formats_as_a_new_clip_even_if_already_present() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let mut history = History::open(directory.path().join("history.sqlite3"))?;
+        let formats = Formats::from([
+            (Format::UnicodeText, b"first\r\nsecond".to_vec()),
+            (Format::Rtf, b"{\\rtf1 first\\par second}\0".to_vec()),
+        ]);
+        history.capture_formats(&formats, "first\r\nsecond", None)?;
+        let existing = history.search("", 10)?[0].id;
+        history.save_combined_clip(&formats, "first\r\nsecond", None)?;
+        let clips = history.search("", 10)?;
+        assert_eq!(clips.len(), 2);
+        assert_ne!(clips[0].id, existing);
+        assert_eq!(clips[1].id, existing);
+        assert_eq!(history.formats(clips[0].id)?, formats);
+        Ok(())
+    }
 
     #[test]
     fn buffer_slots_survive_restart_and_retention() -> Result<()> {

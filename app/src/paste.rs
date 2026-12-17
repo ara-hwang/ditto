@@ -128,11 +128,12 @@ fn transform_formats(
     let mut formats = join(&parts, separator.as_bytes(), settings.multi_paste_reverse).map_or_else(
         Formats::new,
         |text| {
-            text_formats(
-                transform.apply(&String::from_utf8_lossy(&text), &now, "-", |len| {
-                    rand::random_range(0..len)
-                }),
-            )
+            text_formats(transform.apply(
+                &String::from_utf8_lossy(&text),
+                &now,
+                &settings.slugify_separator,
+                |len| rand::random_range(0..len),
+            ))
         },
     );
     if let [clip] = clips
@@ -434,6 +435,25 @@ fn combine_images(images: Vec<DynamicImage>, horizontal: bool) -> Result<Dynamic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepares_slug_with_configured_separator() -> Result<()> {
+        for (separator, expected) in [("__", "one__two"), ("", "onetwo")] {
+            let settings = Settings {
+                slugify_separator: separator.into(),
+                ..Settings::default()
+            };
+            assert_eq!(
+                prepare(
+                    vec![text_formats("One Two".into())],
+                    PasteMode::Text(Slugify),
+                    &settings,
+                )?,
+                text_formats(expected.into())
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn plain_text_and_transforms_do_not_republish_rich_formats() -> Result<()> {

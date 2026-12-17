@@ -583,6 +583,15 @@ impl Language {
         self.ui_id("Ditto_Options_CopyBuffers", 2080, "Paste")
     }
 
+    pub fn copy_selection(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            116,
+            "Copy Selection",
+            "선택 항목 복사",
+        )
+    }
+
     pub fn special_paste(&self) -> String {
         self.ui_english("Ditto_Right_Click_Menu", "Special Paste", "Special Paste")
     }
@@ -1139,6 +1148,54 @@ impl Language {
 
     pub fn multi_paste_reverse(&self) -> String {
         self.fallback("Multi-paste in reverse order", "역순으로 다중 붙여넣기")
+    }
+
+    pub fn send_paste_after_selection(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_General",
+            1041,
+            "Paste clip in active window after selection",
+            "선택한 클립을 활성 창에 붙여넣기",
+        )
+    }
+
+    pub fn send_paste_on_position_hotkeys(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            1042,
+            "Send Paste (otherwise only copy to clipboard)",
+            "붙여넣기 실행 (해제하면 클립보드에만 복사)",
+        )
+    }
+
+    pub fn update_order_on_paste(&self) -> String {
+        self.fallback(
+            "Update clip order on paste",
+            "붙여넣을 때 클립 순서 업데이트",
+        )
+    }
+
+    pub fn update_order_on_ctrl_c(&self) -> String {
+        self.fallback(
+            "Update clip order on Ctrl+C",
+            "Ctrl+C로 복사할 때 클립 순서 업데이트",
+        )
+    }
+
+    pub fn save_multi_paste(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_General",
+            1039,
+            "Save multi-pastes",
+            "다중 붙여넣기 결과 저장",
+        )
+    }
+
+    pub fn slugify_separator(&self) -> String {
+        self.fallback(
+            "Slugify separator (default: -)",
+            "Slugify 구분자 (기본값: -)",
+        )
     }
 
     pub fn language_label(&self) -> String {
@@ -1843,6 +1900,24 @@ mod tests {
         assert_eq!(ko.save_current_clipboard(), "현재 클립보드 저장");
         assert_eq!(ko.copy_and_save_clipboard(), "복사 및 현재 클립보드 저장");
         assert_eq!(ko.capture_regex_pattern(), "정규식");
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_copy_selection_and_paste_behavior_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+
+        assert_eq!(en.copy_selection(), "Copy Selection");
+        assert_eq!(ko.copy_selection(), "선택 항목 복사");
+        assert!(ko.send_paste_after_selection().contains("붙여넣기"));
+        assert!(ko.send_paste_on_position_hotkeys().contains("클립보드"));
+        assert!(ko.update_order_on_paste().contains("클립 순서"));
+        assert!(ko.update_order_on_ctrl_c().contains("Ctrl+C"));
+        assert!(ko.save_multi_paste().contains("저장"));
+        assert!(ko.slugify_separator().contains("구분자"));
         Ok(())
     }
 

@@ -103,15 +103,7 @@ impl OptionsState {
     }
 
     fn prune(&self) -> Result<usize> {
-        let settings = self.settings.borrow();
-        Ok(self.history.borrow_mut().prune(
-            settings
-                .max_saved_copies_enabled
-                .then_some(settings.max_saved_copies),
-            settings
-                .expire_after_enabled
-                .then_some(settings.expire_after_days),
-        )?)
+        prune_history(&mut self.history.borrow_mut(), &self.settings.borrow())
     }
 
     fn apply(&self, mut settings: Settings) -> Result<()> {
@@ -201,6 +193,17 @@ fn update_hotkeys(
     listener.update_hotkeys(&keys, lang)
 }
 
+fn prune_history(history: &mut History, settings: &Settings) -> Result<usize> {
+    Ok(history.prune(
+        settings
+            .max_saved_copies_enabled
+            .then_some(settings.max_saved_copies),
+        settings
+            .expire_after_enabled
+            .then_some(settings.expire_after_days),
+    )?)
+}
+
 fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutAction)> {
     let mut keys = vec![(settings.hotkey, ShortcutAction::Show)];
     keys.extend(
@@ -237,16 +240,16 @@ fn paste_shortcut(
     listener: &Listener,
     target: HWND,
     id: i64,
-    buffer: bool,
+    destination: PasteDestination,
     move_to_top: bool,
     lang: &Language,
 ) -> Result<()> {
     let formats = history.borrow().formats(id)?;
     if !formats.is_empty() {
-        if buffer {
-            listener.paste_buffer(target, &formats, lang)?;
-        } else {
-            listener.paste(target, &formats)?;
+        match destination {
+            PasteDestination::Buffer => listener.paste_buffer(target, &formats, lang)?,
+            PasteDestination::Window => listener.paste(target, &formats)?,
+            PasteDestination::Clipboard => listener.copy_clip(&formats)?,
         }
         let updated = if move_to_top {
             history.borrow_mut().bump_pasted_clips(&[id])
@@ -260,24 +263,47 @@ fn paste_shortcut(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteDestination {
+    Window,
+    Clipboard,
+    Buffer,
+}
+
+impl PasteDestination {
+    fn for_send_paste(send_paste: bool) -> Self {
+        if send_paste {
+            Self::Window
+        } else {
+            Self::Clipboard
+        }
+    }
+}
+
 fn dispatch_shortcut(
     state: &OptionsState,
     target: HWND,
     group: i64,
     action: ShortcutAction,
 ) -> Result<()> {
-    if action == ShortcutAction::SaveCurrent {
-        state.listener.save_current();
-        return Ok(());
-    }
-    if target.is_invalid() {
-        return Ok(());
-    }
     let lang = state.language.borrow();
-    let (clip, buffer, move_to_top) = match action {
-        ShortcutAction::Show | ShortcutAction::SaveCurrent => return Ok(()),
-        ShortcutAction::CopyAndSave => return state.listener.copy_and_save(target, &lang),
+    let settings = state.settings.borrow();
+    let (clip, destination, move_to_top) = match action {
+        ShortcutAction::Show => return Ok(()),
+        ShortcutAction::SaveCurrent => {
+            state.listener.save_current();
+            return Ok(());
+        }
+        ShortcutAction::CopyAndSave => {
+            if target.is_invalid() {
+                return Ok(());
+            }
+            return state.listener.copy_and_save(target, &lang);
+        }
         ShortcutAction::Copy(slot) | ShortcutAction::Cut(slot) => {
+            if target.is_invalid() {
+                return Ok(());
+            }
             return state.listener.capture_buffer(
                 target,
                 slot,
@@ -286,7 +312,6 @@ fn dispatch_shortcut(
             );
         }
         ShortcutAction::Position(index) => {
-            let settings = state.settings.borrow();
             let group = if settings.position_hotkeys_use_current_group {
                 group
             } else {
@@ -294,20 +319,30 @@ fn dispatch_shortcut(
             };
             (
                 state.history.borrow().clip_at_position(group, index)?,
-                false,
-                settings.move_position_clip_to_top,
+                PasteDestination::for_send_paste(settings.send_paste_on_position_hotkeys),
+                settings.move_position_clip_to_top && settings.update_order_on_paste,
             )
         }
-        ShortcutAction::Clip(id) => (Some(id), false, true),
-        ShortcutAction::Paste(slot) => (state.history.borrow().buffer_clip(slot)?, true, false),
+        ShortcutAction::Clip(id) => (
+            Some(id),
+            PasteDestination::Window,
+            settings.update_order_on_paste,
+        ),
+        ShortcutAction::Paste(slot) => (
+            state.history.borrow().buffer_clip(slot)?,
+            PasteDestination::Buffer,
+            false,
+        ),
     };
-    if let Some(id) = clip {
+    if let Some(id) = clip
+        && (destination == PasteDestination::Clipboard || !target.is_invalid())
+    {
         paste_shortcut(
             &state.history,
             &state.listener,
             target,
             id,
-            buffer,
+            destination,
             move_to_top,
             &lang,
         )?;
@@ -915,6 +950,7 @@ enum MenuAction {
     Activate(i64),
     Paste(PasteMode),
     Context(ContextMenu),
+    CopySelection,
     Sticky(i64),
     Star(i64),
     Move(i64),
@@ -938,6 +974,29 @@ enum EntryChange {
     RetentionProtection(bool),
     RemoveHotKey,
     RemoveQuickPaste,
+}
+
+#[derive(Clone, Copy)]
+enum SelectionAction {
+    Paste(PasteMode),
+    Copy,
+}
+
+impl SelectionAction {
+    fn behavior(self, settings: &Settings) -> (PasteMode, PasteDestination, bool) {
+        match self {
+            Self::Copy => (
+                PasteMode::Normal,
+                PasteDestination::Clipboard,
+                settings.update_order_on_ctrl_c,
+            ),
+            Self::Paste(mode) => (
+                mode,
+                PasteDestination::for_send_paste(settings.send_paste_after_selection),
+                mode != PasteMode::KeepOrder && settings.update_order_on_paste,
+            ),
+        }
+    }
 }
 
 struct HistoryRow {
@@ -1179,8 +1238,8 @@ impl QuickPaste {
                     &self.listener,
                     self.target,
                     id,
-                    false,
-                    true,
+                    PasteDestination::Window,
+                    self.settings.borrow().update_order_on_paste,
                     &self.language.borrow(),
                 );
                 match result {
@@ -1244,6 +1303,13 @@ impl QuickPaste {
             {
                 self.request_delete_entries(window, cx);
             }
+            (true, false, "c")
+                if !editing
+                    && (self.list_focus.is_focused(window)
+                        || self.input.read(cx).selected_range().is_empty()) =>
+            {
+                self.transfer_selection(SelectionAction::Copy, window, cx);
+            }
             (false, false, "escape") if matches!(self.panel, Panel::Context { menu, .. } if menu != ContextMenu::Main) =>
             {
                 if let Panel::Context { menu, .. } = &mut self.panel {
@@ -1276,12 +1342,12 @@ impl QuickPaste {
                 self.select(self.rows.len().saturating_sub(1), false, true, cx)
             }
             (false, false, "enter") if editing => self.submit_name(window, cx),
-            (false, shift, "enter") if !editing => self.paste_selection(
-                if shift {
+            (false, shift, "enter") if !editing => self.transfer_selection(
+                SelectionAction::Paste(if shift {
                     PasteMode::Text(TextTransform::Plain)
                 } else {
                     PasteMode::Normal
-                },
+                }),
                 window,
                 cx,
             ),
@@ -1348,7 +1414,13 @@ impl QuickPaste {
             .map_or(ROOT_GROUP_ID, |group| group.id)
     }
 
-    fn paste_selection(&mut self, mode: PasteMode, window: &mut Window, cx: &mut Context<Self>) {
+    fn transfer_selection(
+        &mut self,
+        action: SelectionAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mode, destination, move_to_top) = action.behavior(&self.settings.borrow());
         let mut selected = self
             .rows
             .iter()
@@ -1357,7 +1429,7 @@ impl QuickPaste {
             && row.is_group
             && selected.next().is_none()
         {
-            if mode == PasteMode::Normal {
+            if matches!(action, SelectionAction::Paste(PasteMode::Normal)) {
                 self.browse(row.id, window, cx);
             }
             return;
@@ -1366,7 +1438,7 @@ impl QuickPaste {
         if ids.is_empty() {
             return;
         }
-        let result = (|| {
+        let result = (|| -> Result<_> {
             let clips = {
                 let history = self.history.borrow();
                 ids.iter()
@@ -1380,21 +1452,44 @@ impl QuickPaste {
                 "{}",
                 self.language.borrow().err_no_data_for_paste_mode()
             );
-            self.listener.paste(self.target, &formats)
+            if destination == PasteDestination::Clipboard {
+                self.listener.copy_clip(&formats)?;
+                if !self.target.is_invalid() {
+                    win32::focus_window(self.target);
+                }
+            } else {
+                self.listener.paste(self.target, &formats)?;
+            }
+            Ok(formats)
         })();
         match result {
-            Ok(()) => {
+            Ok(formats) => {
                 let mut history = self.history.borrow_mut();
-                let updated = if mode == PasteMode::KeepOrder {
-                    history.record_paste(&ids)
-                } else {
+                let updated = if move_to_top {
                     history.bump_pasted_clips(&ids)
+                } else {
+                    history.record_paste(&ids)
                 };
                 if let Err(error) = updated {
                     eprintln!("Could not update pasted clips: {error}");
                 }
+                let settings = self.settings.borrow();
+                if ids.len() > 1 && settings.save_multi_paste && settings.allows_clip(&formats) {
+                    let description = preview::description(&formats);
+                    let thumbnail = preview::thumbnail(&formats);
+                    if let Err(error) =
+                        history.save_combined_clip(&formats, &description, thumbnail.as_deref())
+                    {
+                        eprintln!("Could not save clipboard history: {error}");
+                    }
+                    if let Err(error) = prune_history(&mut history, &settings) {
+                        eprintln!("Could not prune clipboard history: {error}");
+                    }
+                }
+                let always_on_top = settings.quick_paste.always_on_top;
+                drop(settings);
                 drop(history);
-                if self.settings.borrow().quick_paste.always_on_top {
+                if always_on_top {
                     self.refresh(false, cx);
                 } else {
                     self.dismiss(window, cx, false);
@@ -2099,7 +2194,10 @@ impl QuickPaste {
         }
         match action {
             MenuAction::Activate(id) => self.browse(id, window, cx),
-            MenuAction::Paste(mode) => self.paste_selection(mode, window, cx),
+            MenuAction::Paste(mode) => {
+                self.transfer_selection(SelectionAction::Paste(mode), window, cx)
+            }
+            MenuAction::CopySelection => self.transfer_selection(SelectionAction::Copy, window, cx),
             MenuAction::Context(_) => unreachable!(),
             MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
             MenuAction::Star(id) => {
@@ -2309,6 +2407,7 @@ impl QuickPaste {
                 .is_some_and(|(starred, _)| starred);
             vec![
                 (lang.paste(), MenuAction::Paste(PasteMode::Normal)),
+                (lang.copy_selection(), MenuAction::CopySelection),
                 (lang.view_full_description(), MenuAction::Description(id)),
                 (
                     format!("{}  ›", lang.special_paste()),
@@ -2845,7 +2944,11 @@ impl Render for QuickPaste {
                             window.focus(&view.list_focus, cx);
                             let mods = event.modifiers();
                             if event.click_count() == 2 && !mods.control && !mods.shift {
-                                view.paste_selection(PasteMode::Normal, window, cx);
+                                view.transfer_selection(
+                                    SelectionAction::Paste(PasteMode::Normal),
+                                    window,
+                                    cx,
+                                );
                             } else {
                                 view.select(index, mods.control, mods.shift, cx);
                             }
@@ -3151,7 +3254,37 @@ impl Render for QuickPaste {
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, ROOT_GROUP_ID, quick_paste_number, search_ranges, tree_rows};
+    use super::{
+        Group, PasteDestination, PasteMode, ROOT_GROUP_ID, SelectionAction, Settings,
+        quick_paste_number, search_ranges, tree_rows,
+    };
+
+    #[test]
+    fn copy_selection_and_quick_paste_use_independent_order_settings() {
+        let mut settings = Settings::default();
+        let (_, destination, reorder) = SelectionAction::Copy.behavior(&settings);
+        assert_eq!(destination, PasteDestination::Clipboard);
+        assert!(!reorder);
+
+        let (_, destination, reorder) =
+            SelectionAction::Paste(PasteMode::Normal).behavior(&settings);
+        assert_eq!(destination, PasteDestination::Window);
+        assert!(reorder);
+        assert!(
+            !SelectionAction::Paste(PasteMode::KeepOrder)
+                .behavior(&settings)
+                .2
+        );
+
+        settings.send_paste_after_selection = false;
+        settings.update_order_on_paste = false;
+        settings.update_order_on_ctrl_c = true;
+        let (_, destination, reorder) =
+            SelectionAction::Paste(PasteMode::Normal).behavior(&settings);
+        assert_eq!(destination, PasteDestination::Clipboard);
+        assert!(!reorder);
+        assert!(SelectionAction::Copy.behavior(&settings).2);
+    }
 
     #[test]
     fn finds_case_insensitive_highlights_on_original_utf8_boundaries() {

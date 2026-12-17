@@ -151,6 +151,7 @@ pub struct OptionsWindow {
     maximum: Entity<InputState>,
     expiration: Entity<InputState>,
     separator: Entity<InputState>,
+    slugify_separator: Entity<InputState>,
     languages: Entity<SelectState<Vec<LanguageChoice>>>,
     language_catalog: Languages,
     language: Rc<RefCell<Language>>,
@@ -167,7 +168,7 @@ pub struct OptionsWindow {
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 9],
+    _subscriptions: [Subscription; 10],
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -189,10 +190,14 @@ impl OptionsWindow {
         let separator = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.multi_paste_separator.clone())
         });
+        let slugify_separator = cx.new(|cx| {
+            InputState::new(window, cx).default_value(settings.slugify_separator.clone())
+        });
         let clip_size = numeric_state(settings.max_clip_size_bytes, window, cx);
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
+        let slugify_edits = cx.subscribe_in(&slugify_separator, window, Self::input_changed);
         let size_edits = cx.subscribe_in(&clip_size, window, Self::input_changed);
         let mut text_input =
             |value: &String| cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
@@ -323,6 +328,7 @@ impl OptionsWindow {
             maximum,
             expiration,
             separator,
+            slugify_separator,
             languages,
             language_catalog,
             language,
@@ -343,6 +349,7 @@ impl OptionsWindow {
                 maximum_edits,
                 expiration_edits,
                 separator_edits,
+                slugify_edits,
                 language_edits,
                 theme_edits,
                 size_edits,
@@ -477,6 +484,7 @@ impl OptionsWindow {
         let lang = self.language.borrow();
         let mut settings = self.draft.clone();
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
+        settings.slugify_separator = self.slugify_separator.read(cx).value().to_string();
         if settings.max_saved_copies_enabled {
             settings.max_saved_copies = whole_number(
                 &self.maximum.read(cx).value(),
@@ -706,6 +714,54 @@ impl OptionsWindow {
                         view.draft.multi_paste_reverse = *checked;
                         view.edited(cx);
                     })),
+            )
+            .child(
+                Checkbox::new("save-multi-paste")
+                    .small()
+                    .label(lang.save_multi_paste())
+                    .checked(self.draft.save_multi_paste)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.save_multi_paste = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("send-paste-after-selection")
+                    .small()
+                    .label(lang.send_paste_after_selection())
+                    .checked(self.draft.send_paste_after_selection)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.send_paste_after_selection = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("update-order-on-paste")
+                    .small()
+                    .label(lang.update_order_on_paste())
+                    .checked(self.draft.update_order_on_paste)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.update_order_on_paste = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("update-order-on-ctrl-c")
+                    .small()
+                    .label(lang.update_order_on_ctrl_c())
+                    .checked(self.draft.update_order_on_ctrl_c)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.update_order_on_ctrl_c = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(236.)).child(lang.slugify_separator()))
+                    .child(Input::new(&self.slugify_separator).small().w(px(116.))),
             )
             .child(
                 div()
@@ -1018,6 +1074,16 @@ impl OptionsWindow {
                     .checked(self.draft.position_hotkeys_use_current_group)
                     .on_change(cx.listener(|view, checked: &bool, _, cx| {
                         view.draft.position_hotkeys_use_current_group = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("send-paste-on-position-hotkeys")
+                    .small()
+                    .label(lang.send_paste_on_position_hotkeys())
+                    .checked(self.draft.send_paste_on_position_hotkeys)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.send_paste_on_position_hotkeys = *checked;
                         view.edited(cx);
                     })),
             )

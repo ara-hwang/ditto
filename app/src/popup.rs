@@ -407,9 +407,7 @@ fn start(cx: &mut App) -> Result<()> {
                         };
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title(&language.borrow().quick_paste_title());
-                            cx.new(|cx| {
-                                QuickPaste::new(&popup_state, (target, events), window, cx)
-                            })
+                            cx.new(|cx| QuickPaste::new(&popup_state, (target, events), window, cx))
                         })
                     });
                     match task.await {
@@ -796,7 +794,8 @@ impl QuickPaste {
                 SearchAction::Starred => unreachable!(),
             }
             if let Err(error) = settings.save(&self.settings_path) {
-                self.show_error(format!("Could not save search settings: {error}"), cx);
+                let message = self.language.borrow().err_save_search_settings(&error);
+                self.show_error(message, cx);
                 return;
             }
             self.settings.replace(settings);
@@ -1348,22 +1347,28 @@ impl QuickPaste {
                 let result = self.history.borrow().clip_search_metadata(id);
                 match result {
                     Ok(Some((_, text))) => text.unwrap_or_default(),
-                    Ok(None) => return self.show_error("The clip no longer exists.", cx),
+                    Ok(None) => {
+                        let message = self.language.borrow().err_clip_not_found();
+                        return self.show_error(message, cx);
+                    }
                     Err(error) => {
-                        return self
-                            .show_error(format!("Could not read Quick Paste text: {error}"), cx);
+                        let message = self.language.borrow().err_read_quick_paste_text(&error);
+                        return self.show_error(message, cx);
                     }
                 }
             }
         };
-        let placeholder = self.language.borrow().group_name_placeholder();
+        let placeholder = {
+            let lang = self.language.borrow();
+            if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                lang.quick_paste_text()
+            } else {
+                lang.group_name_placeholder()
+            }
+        };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(if matches!(edit, GroupEdit::QuickPasteText(_)) {
-                    "Quick Paste Text".to_owned()
-                } else {
-                    placeholder
-                })
+                .placeholder(placeholder)
                 .default_value(name)
         });
         window.focus(&input.read(cx).focus_handle(cx), cx);
@@ -1413,7 +1418,14 @@ impl QuickPaste {
                 self.show_error(message, cx);
             }
             Err(error) => {
-                let message = self.language.borrow().err_save_group(&error);
+                let message = {
+                    let lang = self.language.borrow();
+                    if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                        lang.err_save_quick_paste_text(&error)
+                    } else {
+                        lang.err_save_group(&error)
+                    }
+                };
                 self.show_error(message, cx);
             }
         }
@@ -1471,7 +1483,8 @@ impl QuickPaste {
                 match result {
                     Ok(()) => self.refresh(false, cx),
                     Err(error) => {
-                        self.show_error(format!("Could not change starred status: {error}"), cx)
+                        let message = self.language.borrow().err_change_starred(&error);
+                        self.show_error(message, cx)
                     }
                 }
             }
@@ -1495,40 +1508,41 @@ impl QuickPaste {
 
     fn search_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.palette.get();
+        let lang = self.language.borrow();
         let options = self.settings.borrow().search;
         let choices = [
             (
-                "Search Description",
+                lang.search_description(),
                 options.description,
                 SearchAction::Description,
             ),
             (
-                "Search Full Text",
+                lang.search_full_text(),
                 options.full_text,
                 SearchAction::FullText,
             ),
             (
-                "Search Quick Paste",
+                lang.search_quick_paste(),
                 options.quick_paste,
                 SearchAction::QuickPaste,
             ),
             (
-                "Contains Text Search",
+                lang.search_contains(),
                 options.mode == SearchMode::Contains,
                 SearchAction::Mode(SearchMode::Contains),
             ),
             (
-                "Regular Expression Search",
+                lang.search_regex(),
                 options.mode == SearchMode::Regex,
                 SearchAction::Mode(SearchMode::Regex),
             ),
             (
-                "Wildcard Search",
+                lang.search_wildcard(),
                 options.mode == SearchMode::Wildcard,
                 SearchAction::Mode(SearchMode::Wildcard),
             ),
             (
-                "Show Starred Clips",
+                lang.show_starred_clips(),
                 self.starred_only,
                 SearchAction::Starred,
             ),
@@ -1645,14 +1659,14 @@ impl QuickPaste {
                 ),
                 (
                     if starred {
-                        "Unstar Clip".to_owned()
+                        lang.unstar_clip()
                     } else {
-                        "Star Clip".to_owned()
+                        lang.star_clip()
                     },
                     MenuAction::Star(id),
                 ),
                 (
-                    "Quick Paste Text...".to_owned(),
+                    lang.quick_paste_text_menu(),
                     MenuAction::Edit(GroupEdit::QuickPasteText(id)),
                 ),
                 (lang.move_to_group(), MenuAction::Move(id)),
@@ -1903,7 +1917,7 @@ impl QuickPaste {
                     match edit {
                         GroupEdit::Create => lang.create(),
                         GroupEdit::Rename(_) => lang.rename(),
-                        GroupEdit::QuickPasteText(_) => "Save".to_owned(),
+                        GroupEdit::QuickPasteText(_) => lang.editor_save(),
                     },
                 )
                 .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
@@ -2034,7 +2048,7 @@ impl Render for QuickPaste {
                 list.child(div().p_2().child(if has_query {
                     lang.no_search_results(&raw_query)
                 } else if self.starred_only {
-                    "There are no starred clips.".to_owned()
+                    lang.no_starred_clips()
                 } else if self.current_group.is_some() {
                     lang.empty_group()
                 } else {
@@ -2244,6 +2258,7 @@ impl Render for QuickPaste {
                     )
                     .child(
                         button(theme, "search-options", "▾")
+                            .aria_label(lang.search_options())
                             .border_1()
                             .border_color(rgb(theme.border))
                             .when(

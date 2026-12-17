@@ -1098,6 +1098,100 @@ impl Language {
         self.fallback("Wrap Text", "자동 줄 바꿈")
     }
 
+    pub fn search_options(&self) -> String {
+        self.ui_string("SearchOptionsTooltip", "Search Options")
+    }
+
+    pub fn search_description(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32873, "Search Description")
+    }
+
+    pub fn search_full_text(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32874, "Search Full Text")
+    }
+
+    pub fn search_quick_paste(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32875, "Search Quick Paste")
+    }
+
+    pub fn search_contains(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32876, "Contains Text Search")
+    }
+
+    pub fn search_regex(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32899, "Regular Expression Search")
+    }
+
+    pub fn search_wildcard(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32903, "Wildcard Search")
+    }
+
+    pub fn show_starred_clips(&self) -> String {
+        self.fallback("Show Starred Clips", "별표 표시된 클립 보기")
+    }
+
+    pub fn star_clip(&self) -> String {
+        self.fallback("Star Clip", "클립에 별표 표시")
+    }
+
+    pub fn unstar_clip(&self) -> String {
+        self.fallback("Unstar Clip", "클립 별표 해제")
+    }
+
+    pub fn quick_paste_text(&self) -> String {
+        self.ui_id("Ditto_Clip_Properties", 2125, "Quick Paste Text")
+    }
+
+    pub fn quick_paste_text_menu(&self) -> String {
+        format!("{}...", self.quick_paste_text())
+    }
+
+    pub fn no_starred_clips(&self) -> String {
+        self.fallback(
+            "There are no starred clips.",
+            "별표 표시된 클립이 없습니다.",
+        )
+    }
+
+    pub fn err_save_search_settings(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("검색 설정을 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save search settings: {error}")
+        }
+    }
+
+    pub fn err_clip_not_found(&self) -> String {
+        self.fallback(
+            "The clip no longer exists.",
+            "클립이 더 이상 존재하지 않습니다.",
+        )
+    }
+
+    pub fn err_read_quick_paste_text(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("빠른 붙여넣기 텍스트를 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read Quick Paste text: {error}")
+        }
+    }
+
+    pub fn err_save_quick_paste_text(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("빠른 붙여넣기 텍스트를 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save Quick Paste text: {error}")
+        }
+    }
+
+    pub fn err_change_starred(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("별표 상태를 변경할 수 없습니다: {error}")
+        } else {
+            format!("Could not change starred status: {error}")
+        }
+    }
+
     pub fn no_editable_text(&self) -> String {
         self.fallback(
             "The selected clips do not contain editable text.",

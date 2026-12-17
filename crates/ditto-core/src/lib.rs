@@ -71,7 +71,8 @@ pub mod search;
 mod settings;
 
 pub use settings::{
-    BUFFER_COUNT, CopyBufferSettings, Hotkey, HotkeyModifiers, POSITION_COUNT, Settings,
+    BUFFER_COUNT, CopyBufferSettings, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPasteBounds,
+    QuickPastePosition, QuickPasteSettings, Settings,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

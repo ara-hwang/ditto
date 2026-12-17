@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
 use ditto_core::capture::{DuplicatePolicy, MAX_CAPTURE_DELAY_MS, REGEX_EXCLUSION_COUNT};
-use ditto_core::{BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, Settings};
+use ditto_core::{
+    BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPastePosition, QuickPasteSettings,
+    Settings,
+};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -26,6 +29,7 @@ use crate::win32;
 enum Tab {
     General,
     Capture,
+    QuickPaste,
     Shortcuts,
     CopyBuffers,
     Database,
@@ -75,6 +79,24 @@ struct CaptureInputs {
     delay: Entity<InputState>,
     copy_delay: Entity<InputState>,
     rules: [(Entity<InputState>, Entity<InputState>); REGEX_EXCLUSION_COUNT],
+}
+
+#[derive(Clone)]
+struct PopupPositionChoice {
+    title: SharedString,
+    position: QuickPastePosition,
+}
+
+impl SelectItem for PopupPositionChoice {
+    type Value = QuickPastePosition;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.position
+    }
 }
 
 #[derive(Clone)]
@@ -136,13 +158,15 @@ pub struct OptionsWindow {
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
     capture: CaptureInputs,
+    popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
+    popup_transparency: Entity<InputState>,
     shortcut_focus: [FocusHandle; 3 + POSITION_COUNT + 3 * BUFFER_COUNT],
     recording: Option<ShortcutField>,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 7],
+    _subscriptions: [Subscription; 9],
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -199,6 +223,22 @@ impl OptionsWindow {
         )
         .map(|input| cx.subscribe_in(input, window, Self::input_changed))
         .collect();
+        let popup_transparency = numeric_state(
+            u32::from(settings.quick_paste.transparency_percent),
+            window,
+            cx,
+        );
+        let transparency_edits = cx.subscribe_in(&popup_transparency, window, Self::input_changed);
+        let (choices, selected_position) =
+            popup_position_choices(&language.borrow(), settings.quick_paste.position);
+        let popup_position =
+            cx.new(|cx| SelectState::new(choices, Some(selected_position), window, cx));
+        let position_edits = cx.subscribe(&popup_position, |view, _, event, cx| {
+            if let SelectEvent::Confirm(Some(position)) = event {
+                view.draft.quick_paste.position = *position;
+                view.edited(cx);
+            }
+        });
 
         let language_choices: Vec<_> = language_catalog
             .names()
@@ -290,6 +330,8 @@ impl OptionsWindow {
             theme_directory,
             clip_size,
             capture,
+            popup_position,
+            popup_transparency,
             shortcut_focus,
             recording: None,
             status: None,
@@ -303,6 +345,8 @@ impl OptionsWindow {
                 language_edits,
                 theme_edits,
                 size_edits,
+                position_edits,
+                transparency_edits,
                 keys,
             ],
             _capture_subscriptions: capture_subscriptions,
@@ -477,6 +521,16 @@ impl OptionsWindow {
                 lang.capture_regex_error(index + 1)
             );
         }
+        if settings.quick_paste.transparency_enabled {
+            settings.quick_paste.transparency_percent = self
+                .popup_transparency
+                .read(cx)
+                .value()
+                .parse::<u8>()
+                .ok()
+                .filter(|&percent| percent <= QuickPasteSettings::MAX_TRANSPARENCY)
+                .with_context(|| lang.invalid_transparency(QuickPasteSettings::MAX_TRANSPARENCY))?;
+        }
         ensure!(
             settings.hotkey.is_valid(),
             "{}",
@@ -511,6 +565,12 @@ impl OptionsWindow {
                             window,
                             cx,
                         );
+                    });
+                    let (choices, selected) =
+                        popup_position_choices(&lang, self.draft.quick_paste.position);
+                    self.popup_position.update(cx, |state, cx| {
+                        state.set_items(choices, window, cx);
+                        state.set_selected_index(Some(selected), window, cx);
                     });
                     self.status = Some((lang.settings_saved(), false));
                 }
@@ -786,6 +846,76 @@ impl OptionsWindow {
         )
     }
 
+    fn render_quick_paste(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let popup = self.draft.quick_paste;
+        let checkbox = |id, label, field: fn(&mut QuickPasteSettings) -> &mut bool| {
+            let mut copy = popup;
+            Checkbox::new(id)
+                .small()
+                .label(label)
+                .checked(*field(&mut copy))
+                .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                    *field(&mut view.draft.quick_paste) = *checked;
+                    view.edited(cx);
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(lang.popup_position_label())
+                    .child(Select::new(&self.popup_position).small().w(px(180.))),
+            )
+            .child(checkbox(
+                "always-on-top",
+                lang.popup_always_on_top(),
+                |popup| &mut popup.always_on_top,
+            ))
+            .child(checkbox(
+                "keep-on-deactivate",
+                lang.popup_keep_on_deactivate(),
+                |popup| &mut popup.keep_on_deactivate,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(checkbox(
+                        "enable-transparency",
+                        lang.popup_transparency(),
+                        |popup| &mut popup.transparency_enabled,
+                    ))
+                    .child(numeric_input(
+                        &self.popup_transparency,
+                        popup.transparency_enabled,
+                    ))
+                    .child("%"),
+            )
+            .child(checkbox("show-tray-icon", lang.show_tray_icon(), |popup| {
+                &mut popup.show_tray_icon
+            }))
+            .child(checkbox(
+                "show-in-taskbar",
+                lang.popup_show_in_taskbar(),
+                |popup| &mut popup.show_in_taskbar,
+            ))
+            .child(
+                checkbox(
+                    "hide-taskbar-icon-on-close",
+                    lang.popup_hide_taskbar_icon_on_close(),
+                    |popup| &mut popup.hide_taskbar_icon_on_close,
+                )
+                .disabled(!popup.show_in_taskbar),
+            )
+    }
+
     fn render_shortcuts(&self, window: &Window, cx: &Context<Self>) -> Div {
         let lang = self.language.borrow();
         div()
@@ -1055,6 +1185,12 @@ impl Render for OptionsWindow {
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
                     .child(self.render_tab(Tab::Capture, "capture", lang.capture_tab(), cx))
+                    .child(self.render_tab(
+                        Tab::QuickPaste,
+                        "quick-paste",
+                        lang.tab_quick_paste(),
+                        cx,
+                    ))
                     .child(self.render_tab(Tab::Shortcuts, "shortcuts", lang.tab_shortcuts(), cx))
                     .child(self.render_tab(
                         Tab::CopyBuffers,
@@ -1075,6 +1211,7 @@ impl Render for OptionsWindow {
                     .child(match self.tab {
                         Tab::General => self.render_general(cx),
                         Tab::Capture => self.render_capture(cx),
+                        Tab::QuickPaste => self.render_quick_paste(cx),
                         Tab::Shortcuts => self.render_shortcuts(window, cx),
                         Tab::CopyBuffers => self.render_copy_buffers(window, cx),
                         Tab::Database => self.render_database(cx),
@@ -1113,6 +1250,29 @@ impl Render for OptionsWindow {
                     ),
             )
     }
+}
+
+fn popup_position_choices(
+    language: &Language,
+    selected: QuickPastePosition,
+) -> (Vec<PopupPositionChoice>, gpui_kit::component::IndexPath) {
+    let positions = [
+        QuickPastePosition::Caret,
+        QuickPastePosition::Cursor,
+        QuickPastePosition::Previous,
+    ];
+    let choices = positions
+        .into_iter()
+        .map(|position| PopupPositionChoice {
+            title: language.popup_position(position).into(),
+            position,
+        })
+        .collect();
+    let index = positions
+        .iter()
+        .position(|&position| position == selected)
+        .unwrap_or(0);
+    (choices, gpui_kit::component::IndexPath::new(index))
 }
 
 fn build_theme_choices(

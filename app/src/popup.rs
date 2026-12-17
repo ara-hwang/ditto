@@ -133,6 +133,7 @@ impl OptionsState {
         let previous = self.settings.borrow().clone();
         settings.search = previous.search;
         settings.capture.connected = previous.capture.connected;
+        settings.quick_paste.bounds = previous.quick_paste.bounds;
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let language = self.languages.load(settings.language.as_deref())?;
@@ -161,10 +162,14 @@ impl OptionsState {
         }
         let enable_backups = settings.automatic_backups && !previous.automatic_backups;
         self.listener.update_capture_settings(&settings.capture);
+        let tray = (settings.quick_paste.show_tray_icon, settings.hotkey);
         self.settings.replace(settings);
         self.palette.set(palette);
         self.listener.update_tray_labels(tray_labels(&language));
         self.language.replace(language);
+        self.listener
+            .set_tray_visibility(tray.0, tray.1)
+            .context("Settings saved, but could not update the Ditto system tray icon")?;
         if enable_backups {
             self.history
                 .borrow()
@@ -330,7 +335,7 @@ fn start(cx: &mut App) -> Result<()> {
     let listener = Rc::new(Listener::new(
         sender.clone(),
         settings.hotkey,
-        tray_labels(&language),
+        (tray_labels(&language), settings.quick_paste.show_tray_icon),
         &settings.capture,
         &language,
     )?);
@@ -588,6 +593,12 @@ fn start(cx: &mut App) -> Result<()> {
                         eprintln!("Could not refresh hotkeys: {error:#}");
                     }
                     if let Some((handle, view)) = &active {
+                        if matches!(event, Event::HistoryChanged)
+                            && let Ok(Some(hwnd)) =
+                                handle.update(cx, |_, window, _| native_window(window))
+                        {
+                            win32::style_quick_paste(hwnd, state.settings.borrow().quick_paste);
+                        }
                         let _ = handle.update(cx, |_, window, cx| {
                             let _ = view.update(cx, |view, cx| {
                                 view.sync_language(window, cx);
@@ -616,14 +627,21 @@ fn start(cx: &mut App) -> Result<()> {
                 }
                 Event::Show(target) | Event::Hotkey(target, _, _) => {
                     if let Some((handle, view)) = &active
-                        && let Ok(Some(hwnd)) = handle.update(cx, |_, window, cx| {
-                            if !target.is_invalid() {
-                                let _ = view.update(cx, |view, _| view.target = target);
-                            }
-                            native_window(window)
+                        && let Ok(Some((hwnd, placement))) = handle.update(cx, |_, window, cx| {
+                            let hwnd = native_window(window)?;
+                            view.update(cx, |view, _| {
+                                if !target.is_invalid() {
+                                    view.target = target;
+                                }
+                                let settings = view.settings.borrow().quick_paste;
+                                let placement = (!target.is_invalid() && !settings.always_on_top)
+                                    .then_some((target, settings));
+                                (hwnd, placement)
+                            })
+                            .ok()
                         })
                     {
-                        win32::focus_window(hwnd);
+                        win32::show_quick_paste(hwnd, placement);
                         continue;
                     }
 
@@ -634,10 +652,10 @@ fn start(cx: &mut App) -> Result<()> {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
-                            kind: WindowKind::PopUp,
+                            kind: WindowKind::Normal,
                             titlebar: None,
-                            is_resizable: false,
-                            is_minimizable: false,
+                            show: false,
+                            window_min_size: Some(size(px(200.), px(160.))),
                             ..Default::default()
                         };
                         gpui_kit::open_window(options, cx, move |window, cx| {
@@ -650,7 +668,9 @@ fn start(cx: &mut App) -> Result<()> {
                             if let Ok(Some(hwnd)) =
                                 handle.update(cx, |_, window, _| native_window(window))
                             {
-                                win32::focus_window(hwnd);
+                                let settings = state.settings.borrow().quick_paste;
+                                win32::style_quick_paste(hwnd, settings);
+                                win32::show_quick_paste(hwnd, Some((target, settings)));
                             }
                             active = Some((handle, view.downgrade()));
                         }
@@ -677,7 +697,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let import_sender = sender.clone();
                     let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(500.), px(550.)), cx);
+                        let bounds = Bounds::centered(None, size(px(550.), px(550.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -735,6 +755,11 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::Quit => {
+                    if let Some((handle, view)) = &active {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = view.update(cx, |view, _| view.save_window_bounds(window));
+                        });
+                    }
                     cx.update(|cx| cx.quit());
                     break;
                 }
@@ -867,6 +892,8 @@ enum MenuAction {
     Description(i64),
     ToggleCapture,
     SaveCurrent,
+    Options,
+    Quit,
 }
 
 struct HistoryRow {
@@ -917,9 +944,18 @@ impl QuickPaste {
         });
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() && !win32::foreground_target().is_invalid() {
+                view.save_window_bounds(window);
                 view.close_description(cx);
+                if view.settings.borrow().quick_paste.hides_on_deactivate() {
+                    view.dismiss(window, cx, false);
+                }
             }
             cx.notify();
+        });
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |view, cx| view.dismiss(window, cx, true))
+                .is_err()
         });
         cx.on_release(|view, cx| {
             if let Some((handle, _)) = view.description.take() {
@@ -958,6 +994,32 @@ impl QuickPaste {
         view.refresh(true, cx);
         window.focus(&view.input.read(cx).focus_handle(cx), cx);
         view
+    }
+
+    fn save_window_bounds(&self, window: &Window) {
+        let Some(bounds) = native_window(window).and_then(win32::quick_paste_bounds) else {
+            return;
+        };
+        let mut settings = self.settings.borrow_mut();
+        if settings.quick_paste.bounds != Some(bounds) {
+            settings.quick_paste.bounds = Some(bounds);
+            if let Err(error) = settings.save(&self.settings_path) {
+                eprintln!("Could not save Quick Paste window bounds: {error}");
+            }
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>, restore_target: bool) {
+        self.save_window_bounds(window);
+        self.close_description(cx);
+        if restore_target && !self.target.is_invalid() {
+            win32::focus_window(self.target);
+        }
+        if self.settings.borrow().quick_paste.minimizes_on_close() {
+            window.minimize_window();
+        } else {
+            window.remove_window();
+        }
     }
 
     fn sync_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1069,7 +1131,11 @@ impl QuickPaste {
                     &self.language.borrow(),
                 );
                 match result {
-                    Ok(()) => window.remove_window(),
+                    Ok(()) => {
+                        if !self.settings.borrow().quick_paste.always_on_top {
+                            self.dismiss(window, cx, false);
+                        }
+                    }
                     Err(error) => {
                         let message = self.language.borrow().shortcut_action_error(&error);
                         self.show_error(message, cx);
@@ -1134,7 +1200,7 @@ impl QuickPaste {
                 if let Some(group) = &self.current_group {
                     self.browse(group.parent_id, window, cx);
                 } else {
-                    window.remove_window();
+                    self.dismiss(window, cx, true);
                 }
             }
             (false, shift, "up") if !editing => {
@@ -1265,7 +1331,12 @@ impl QuickPaste {
                 if let Err(error) = updated {
                     eprintln!("Could not update pasted clips: {error}");
                 }
-                window.remove_window();
+                drop(history);
+                if self.settings.borrow().quick_paste.always_on_top {
+                    self.refresh(false, cx);
+                } else {
+                    self.dismiss(window, cx, false);
+                }
             }
             Err(error) => self.show_error(format!("{error:#}"), cx),
         }
@@ -1467,6 +1538,7 @@ impl QuickPaste {
             }
         };
         self.close_description(cx);
+        self.save_window_bounds(window);
         let parent = window.window_handle();
         let task = ClipEditor::open(
             self.history.clone(),
@@ -1922,6 +1994,12 @@ impl QuickPaste {
             MenuAction::SaveCurrent => {
                 let _ = self.events.try_send(Event::SaveCurrent);
             }
+            MenuAction::Options => {
+                let _ = self.events.try_send(Event::OpenOptions);
+            }
+            MenuAction::Quit => {
+                let _ = self.events.try_send(Event::Quit);
+            }
         }
     }
 
@@ -2042,7 +2120,7 @@ impl QuickPaste {
         let theme = self.palette.get();
         let lang = self.language.borrow();
         let row = id.and_then(|id| self.rows.iter().find(|row| row.id == id));
-        let actions = if special {
+        let mut actions = if special {
             std::iter::once((
                 format!("‹ {}", lang.special_paste()),
                 MenuAction::BackToContext,
@@ -2106,7 +2184,6 @@ impl QuickPaste {
         } else {
             vec![(lang.new_clip(), MenuAction::NewClip)]
         };
-        let mut actions = actions;
         if !special {
             actions.extend([
                 (
@@ -2114,6 +2191,8 @@ impl QuickPaste {
                     MenuAction::ToggleCapture,
                 ),
                 (lang.save_current_clipboard(), MenuAction::SaveCurrent),
+                (lang.tray_options().replace('&', ""), MenuAction::Options),
+                (lang.tray_quit().replace('&', ""), MenuAction::Quit),
             ]);
         }
         let width = px(if special { 237. } else { 205. });
@@ -2869,7 +2948,9 @@ impl Render for QuickPaste {
                                     .bg(rgb(theme.selected_bg))
                                     .text_color(rgb(theme.selected_text))
                             })
-                            .on_click(|_, window, _| window.remove_window())
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.dismiss(window, cx, true)),
+                            )
                             .child("×"),
                     )
                     .child(
@@ -2879,9 +2960,7 @@ impl Render for QuickPaste {
                             .flex()
                             .justify_center()
                             .pt(px(10.))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move()
-                            })
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 svg()
                                     .path(CAPTION_ASSET)

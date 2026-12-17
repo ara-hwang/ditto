@@ -9,10 +9,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
 use ditto_core::capture::{CaptureFilters, CaptureSettings};
-use ditto_core::{Format, Formats, Hotkey};
+use ditto_core::{
+    Format, Formats, Hotkey, QuickPasteBounds, QuickPastePosition, QuickPasteSettings,
+};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM,
-    LRESULT, POINT, WPARAM,
+    COLORREF, CloseHandle, ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND,
+    LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::{
     DataExchange::*,
@@ -24,11 +29,17 @@ use windows::Win32::System::{
         AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
+    Variant::VARIANT,
 };
 use windows::Win32::UI::{
-    Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
+    Accessibility::{AccessibleObjectFromWindow, IAccessible},
+    Controls::Dialogs::*,
+    HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+    Input::KeyboardAndMouse::*,
+    Shell::*,
+    WindowsAndMessaging::*,
 };
-use windows::core::{Error, PCWSTR, PWSTR, w};
+use windows::core::{Error, Interface as _, PCWSTR, PWSTR, w};
 
 use crate::language::Language;
 use crate::options::DatabaseAction;
@@ -166,6 +177,7 @@ thread_local! {
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static FORMATS: Cell<Option<ClipboardFormats>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static SHOW_TRAY_ICON: Cell<bool> = const { Cell::new(false) };
     static LAST_CAPTURE: Cell<Option<u32>> = const { Cell::new(None) };
     static RETRIES: Cell<u8> = const { Cell::new(0) };
     static BUFFER_RETRIES: Cell<u8> = const { Cell::new(0) };
@@ -189,7 +201,7 @@ impl Listener {
     pub fn new(
         sender: Sender<Event>,
         hotkey: Hotkey,
-        tray_labels: TrayLabels,
+        tray: (TrayLabels, bool),
         capture_settings: &CaptureSettings,
         lang: &Language,
     ) -> Result<Self> {
@@ -226,14 +238,15 @@ impl Listener {
             };
             let listener = Self { window, instance };
             EVENTS.replace(Some(sender));
-            TRAY_LABELS.replace(tray_labels);
+            TRAY_LABELS.replace(tray.0);
+            SHOW_TRAY_ICON.set(false);
             FORMATS.set(Some(ClipboardFormats::register()?));
             LAST_CAPTURE.set(Some(GetClipboardSequenceNumber()));
             listener.update_capture_settings(capture_settings);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             listener.update_hotkeys(&[(hotkey, ShortcutAction::Show)], lang)?;
             AddClipboardFormatListener(window).context("Could not monitor the clipboard")?;
-            add_tray(window, hotkey).context("Could not add the Ditto system tray icon")?;
+            listener.set_tray_visibility(tray.1, hotkey)?;
             Ok(listener)
         }
     }
@@ -268,6 +281,19 @@ impl Listener {
             set_tray_appearance(&mut data, hotkey);
             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
+    }
+
+    pub fn set_tray_visibility(&self, show: bool, hotkey: Hotkey) -> Result<()> {
+        if show != SHOW_TRAY_ICON.get() {
+            if show {
+                add_tray(self.window, hotkey)
+                    .context("Could not add the Ditto system tray icon")?;
+            } else {
+                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray_data(self.window)) };
+            }
+            SHOW_TRAY_ICON.set(show);
+        }
+        Ok(())
     }
 
     pub fn update_hotkeys(
@@ -650,6 +676,247 @@ pub fn focus_window(target: HWND) -> bool {
     }
 }
 
+fn caret_position(target: HWND) -> Option<POINT> {
+    if target.is_invalid() {
+        return None;
+    }
+    let native_caret = || unsafe {
+        let thread = GetWindowThreadProcessId(target, None);
+        if thread == 0 {
+            return None;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(thread, &mut info).ok()?;
+        if info.hwndCaret.is_invalid() || info.rcCaret.bottom <= info.rcCaret.top {
+            return None;
+        }
+        let mut caret = POINT {
+            x: info.rcCaret.right,
+            y: info.rcCaret.bottom,
+        };
+        ClientToScreen(info.hwndCaret, &mut caret)
+            .as_bool()
+            .then_some(caret)
+    };
+    native_caret().or_else(|| unsafe {
+        let mut accessible = std::ptr::null_mut();
+        AccessibleObjectFromWindow(
+            target,
+            OBJID_CARET.0 as u32,
+            &IAccessible::IID,
+            &mut accessible,
+        )
+        .ok()?;
+        if accessible.is_null() {
+            return None;
+        }
+        let accessible = IAccessible::from_raw(accessible);
+        let (mut x, mut y, mut width, mut height) = (0, 0, 0, 0);
+        accessible
+            .accLocation(
+                &mut x,
+                &mut y,
+                &mut width,
+                &mut height,
+                &VARIANT::from(0i32),
+            )
+            .ok()?;
+        (height > 0).then(|| POINT {
+            x: x.saturating_add(width),
+            y: y.saturating_add(height),
+        })
+    })
+}
+
+pub fn quick_paste_bounds(hwnd: HWND) -> Option<QuickPasteBounds> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let dpi = GetDpiForWindow(hwnd).max(1);
+        let unscale = |pixels: i32| (f64::from(pixels) * 96. / f64::from(dpi)).round() as u32;
+        let width = unscale(rect.right - rect.left);
+        let height = unscale(rect.bottom - rect.top);
+        (width > 0 && height > 0).then_some(QuickPasteBounds {
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+        })
+    }
+}
+
+fn fit_popup(anchor: POINT, width: i32, height: i32, area: RECT, center: bool) -> RECT {
+    let width = width.clamp(1, (area.right - area.left).max(1));
+    let height = height.clamp(1, (area.bottom - area.top).max(1));
+    let (x, y) = if center {
+        (anchor.x - width / 2, anchor.y - height / 2)
+    } else {
+        (anchor.x, anchor.y)
+    };
+    let left = x.clamp(area.left, (area.right - width).max(area.left));
+    let top = y.clamp(area.top, (area.bottom - height).max(area.top));
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+pub fn place_quick_paste(hwnd: HWND, target: HWND, settings: QuickPasteSettings) {
+    unsafe {
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let mut target_rect = RECT::default();
+        let anchor = match settings.position {
+            QuickPastePosition::Caret => caret_position(target),
+            QuickPastePosition::Cursor => Some(POINT {
+                x: cursor.x + 2,
+                y: cursor.y + 2,
+            }),
+            QuickPastePosition::Previous => Some(settings.bounds.map_or(
+                POINT { x: 300, y: 300 },
+                |bounds| POINT {
+                    x: bounds.x,
+                    y: bounds.y,
+                },
+            )),
+        };
+        let anchor_for_monitor = anchor.or_else(|| {
+            (!target.is_invalid()
+                && GetWindowRect(target, &mut target_rect).is_ok()
+                && target_rect.right > target_rect.left
+                && target_rect.bottom > target_rect.top)
+                .then(|| rect_center(target_rect))
+        });
+        let monitor = MonitorFromPoint(
+            anchor_for_monitor.unwrap_or(cursor),
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut monitor_info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
+            return;
+        }
+        let (mut dpi, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        let scale =
+            |pixels: u32, dpi: u32| (f64::from(pixels) * f64::from(dpi) / 96.).round() as i32;
+        let width = scale(
+            settings.bounds.map_or(300, |bounds| bounds.width.max(200)),
+            dpi,
+        );
+        let height = scale(
+            settings.bounds.map_or(300, |bounds| bounds.height.max(160)),
+            dpi_y,
+        );
+        let rect = fit_popup(
+            anchor_for_monitor.unwrap_or_else(|| rect_center(monitor_info.rcWork)),
+            width,
+            height,
+            monitor_info.rcWork,
+            anchor.is_none(),
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+fn rect_center(rect: RECT) -> POINT {
+    POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    }
+}
+
+pub fn style_quick_paste(hwnd: HWND, settings: QuickPasteSettings) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let taskbar = if settings.show_in_taskbar {
+            WS_EX_APPWINDOW
+        } else {
+            WS_EX_TOOLWINDOW
+        };
+        let opacity = settings.opacity();
+        let layered = if opacity < u8::MAX {
+            WS_EX_LAYERED.0 as isize
+        } else {
+            0
+        };
+        let taskbar_mask = (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW).0 as isize;
+        let next =
+            (style & !(taskbar_mask | WS_EX_LAYERED.0 as isize)) | taskbar.0 as isize | layered;
+        if next != style {
+            let refresh_taskbar =
+                (style & taskbar_mask) != taskbar.0 as isize && IsWindowVisible(hwnd).as_bool();
+            let minimized = IsIconic(hwnd).as_bool();
+            if refresh_taskbar {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            if refresh_taskbar {
+                let _ = ShowWindow(
+                    hwnd,
+                    if minimized {
+                        SW_SHOWMINNOACTIVE
+                    } else {
+                        SW_SHOWNA
+                    },
+                );
+            }
+        }
+        if layered != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), opacity, LWA_ALPHA);
+        }
+        if (style & WS_EX_TOPMOST.0 as isize != 0) != settings.always_on_top {
+            let z_order = if settings.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                Some(z_order),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+pub fn show_quick_paste(hwnd: HWND, placement: Option<(HWND, QuickPasteSettings)>) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        if let Some((target, settings)) = placement {
+            place_quick_paste(hwnd, target, settings);
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+    focus_window(hwnd);
+}
+
 pub fn report_startup_error(error: &anyhow::Error) {
     report_message(None, &format!("{error:#}"), true);
 }
@@ -829,7 +1096,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             WM_RBUTTONUP => tray_menu(window, TRAY_TARGET.get()),
             _ => {}
         },
-        message if message == TASKBAR_CREATED.get() && message != 0 => {
+        message if message == TASKBAR_CREATED.get() && message != 0 && SHOW_TRAY_ICON.get() => {
             if let Some((_, hotkey, _)) = REGISTERED_HOTKEYS.with_borrow(|keys| {
                 keys.iter()
                     .find(|(_, _, action)| *action == ShortcutAction::Show)
@@ -1452,6 +1719,35 @@ mod tests {
         assert!(queue.take_ready(now + Duration::from_millis(100)).is_none());
         queue.schedule(5, "immediate.exe".into(), now, 0);
         assert_eq!(queue.take_ready(now), Some((5, "immediate.exe".into())));
+    }
+
+    #[test]
+    fn fits_popup_to_work_area_including_negative_monitor_coordinates() {
+        let area = RECT {
+            left: -1200,
+            top: 20,
+            right: 0,
+            bottom: 800,
+        };
+        assert_eq!(
+            fit_popup(POINT { x: -20, y: 790 }, 300, 300, area, false),
+            RECT {
+                left: -300,
+                top: 500,
+                right: 0,
+                bottom: 800
+            }
+        );
+        assert_eq!(
+            fit_popup(POINT { x: -600, y: 410 }, 300, 300, area, true),
+            RECT {
+                left: -750,
+                top: 260,
+                right: -450,
+                bottom: 560
+            }
+        );
+        assert_eq!(fit_popup(POINT::default(), 1500, 1000, area, false), area);
     }
 
     fn registered_formats() -> ClipboardFormats {

@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
 use std::slice;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,8 +19,10 @@ use windows::Win32::System::{
     Registry::*,
     Threading::{AttachThreadInput, GetCurrentThreadId},
 };
-use windows::Win32::UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*};
-use windows::core::{Error, PCWSTR, w};
+use windows::Win32::UI::{
+    Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
+};
+use windows::core::{Error, PCWSTR, PWSTR, w};
 
 const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
@@ -32,6 +36,7 @@ const CAPTURE_ATTEMPTS: u8 = 10;
 const SHOW: u32 = 1;
 const QUIT: u32 = 2;
 const OPTIONS: u32 = 3;
+const IMPORT_LEGACY: u32 = 4;
 
 pub enum Event {
     Clipboard(Formats),
@@ -39,6 +44,8 @@ pub enum Event {
     Hotkey(HWND, Hotkey),
     OpenOptions,
     HistoryChanged,
+    ChooseLegacyDatabase(HWND),
+    ImportLegacyDatabase(PathBuf, Option<HWND>),
     Quit,
 }
 
@@ -294,10 +301,62 @@ pub fn focus_window(target: HWND) -> bool {
 }
 
 pub fn report_startup_error(error: &anyhow::Error) {
-    let message: Vec<u16> = format!("{error:#}").encode_utf16().chain([0]).collect();
+    report_message(None, &format!("{error:#}"), true);
+}
+
+pub fn report_message(owner: Option<HWND>, message: &str, error: bool) {
+    let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
     unsafe {
-        MessageBoxW(None, PCWSTR(message.as_ptr()), w!("Ditto"), MB_ICONERROR);
+        let owner = owner.filter(|window| IsWindow(Some(*window)).as_bool());
+        MessageBoxW(
+            owner,
+            PCWSTR(message.as_ptr()),
+            w!("Ditto"),
+            icon | MB_SETFOREGROUND,
+        );
     }
+}
+
+pub fn choose_legacy_database(
+    owner: HWND,
+    initial_folder: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let initial_folder: Option<Vec<u16>> =
+        initial_folder.map(|path| path.as_os_str().encode_wide().chain([0]).collect());
+    let mut file = vec![0u16; 32_768];
+    let mut picker = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: w!("Ditto databases (*.db)\0*.db\0All files (*.*)\0*.*\0"),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrInitialDir: initial_folder
+            .as_ref()
+            .map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
+        lpstrTitle: w!("Import Legacy Ditto Database"),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut picker) }.as_bool() {
+        let end = file
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(file.len());
+        return Ok(Some(OsString::from_wide(&file[..end]).into()));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    ensure!(
+        error.0 == 0,
+        "Could not open the database picker (error {:#x})",
+        error.0
+    );
+    Ok(None)
 }
 
 fn key(key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -407,7 +466,7 @@ impl ClipboardFormats {
         })
     }
 
-    fn id(self, format: Format) -> u32 {
+    fn id(self, format: &Format) -> u32 {
         match format {
             Format::UnicodeText => UNICODE_TEXT,
             Format::Rtf => self.rtf,
@@ -415,6 +474,7 @@ impl ClipboardFormats {
             Format::Dib => DIB,
             Format::Html => self.html,
             Format::Png => self.png,
+            Format::Other(_) => unreachable!(),
         }
     }
 
@@ -438,7 +498,7 @@ impl ClipboardFormats {
         Format::ALL
             .into_iter()
             .filter_map(|format| {
-                let data = read(self.id(format))?;
+                let data = read(self.id(&format))?;
                 if format == Format::UnicodeText {
                     let units: Vec<u16> = data
                         .as_chunks::<2>()
@@ -462,6 +522,21 @@ impl ClipboardFormats {
         let opt_out = 0u32.to_le_bytes();
         publish(self.upload_to_cloud, &opt_out)?;
         publish(self.include_in_history, &opt_out)?;
+        for (format, data) in clip {
+            if let Format::Other(name) = format
+                && !data.is_empty()
+                && let Some(id) = other_clipboard_id(name)
+                && ![
+                    self.ditto,
+                    self.exclude_from_monitoring,
+                    self.upload_to_cloud,
+                    self.include_in_history,
+                ]
+                .contains(&id)
+            {
+                publish(id, data)?;
+            }
+        }
         for format in Self::PASTE_ORDER {
             let Some(data) = clip.get(&format) else {
                 continue;
@@ -473,13 +548,37 @@ impl ClipboardFormats {
                     .chain([0])
                     .flat_map(u16::to_le_bytes)
                     .collect();
-                publish(self.id(format), &utf16)?;
-            } else {
-                publish(self.id(format), data)?;
+                publish(self.id(&format), &utf16)?;
+            } else if !data.is_empty() {
+                publish(self.id(&format), data)?;
             }
         }
         Ok(())
     }
+}
+
+fn other_clipboard_id(name: &str) -> Option<u32> {
+    Some(match name {
+        "CF_TEXT" => 1,
+        "CF_SYLK" => 4,
+        "CF_DIF" => 5,
+        "CF_TIFF" => 6,
+        "CF_OEMTEXT" => 7,
+        "CF_PENDATA" => 10,
+        "CF_RIFF" => 11,
+        "CF_WAVE" => 12,
+        "CF_LOCALE" => 16,
+        "CF_DIBV5" => 17,
+        "CF_DSPTEXT" => 0x81,
+        "CF_BITMAP" | "CF_METAFILEPICT" | "CF_PALETTE" | "CF_ENHMETAFILE" | "CF_OWNERDISPLAY"
+        | "CF_DSPBITMAP" | "CF_DSPMETAFILEPICT" | "CF_DSPENHMETAFILE" => return None,
+        _ if name.is_empty() || name.contains('\0') => return None,
+        _ => {
+            let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+            let id = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
+            return (id != 0).then_some(id);
+        }
+    })
 }
 
 impl Clipboard {
@@ -616,6 +715,13 @@ fn tray_menu(window: HWND, target: HWND) {
         let mut cursor = POINT::default();
         if AppendMenuW(menu, MF_STRING, SHOW as usize, w!("Show Quick Paste")).is_ok()
             && AppendMenuW(menu, MF_STRING, OPTIONS as usize, w!("Options...")).is_ok()
+            && AppendMenuW(
+                menu,
+                MF_STRING,
+                IMPORT_LEGACY as usize,
+                w!("Import Legacy Database..."),
+            )
+            .is_ok()
             && AppendMenuW(menu, MF_STRING, QUIT as usize, w!("Quit Ditto")).is_ok()
             && GetCursorPos(&mut cursor).is_ok()
         {
@@ -633,6 +739,7 @@ fn tray_menu(window: HWND, target: HWND) {
             match command.0 as u32 {
                 SHOW => send(Event::Show(target)),
                 OPTIONS => send(Event::OpenOptions),
+                IMPORT_LEGACY => send(Event::ChooseLegacyDatabase(window)),
                 QUIT => send(Event::Quit),
                 _ => {}
             }
@@ -736,5 +843,36 @@ mod tests {
         let formats = registered_formats();
         let clip = formats.collect(|id| (id == formats.html).then(|| b"HTML\0".to_vec()));
         assert_eq!(clip, Formats::from([(Format::Html, b"HTML\0".to_vec())]));
+    }
+
+    #[test]
+    fn republishes_imported_registered_formats_and_handle_free_native_formats() {
+        let custom = "DittoRust.ImportTest";
+        let custom_id = other_clipboard_id(custom).unwrap();
+        let clip = Formats::from([
+            (Format::Other(custom.into()), b"custom".to_vec()),
+            (Format::Other("CF_TEXT".into()), b"ansi\0".to_vec()),
+            (
+                Format::Other("CF_BITMAP".into()),
+                b"not a bitmap handle".to_vec(),
+            ),
+            (Format::Other("Empty format".into()), vec![]),
+        ]);
+        let mut published = Vec::new();
+        let mut formats = registered_formats();
+        formats.include_in_history = 0xc100;
+        formats.upload_to_cloud = 0xc101;
+        formats.ditto = 0xc102;
+        formats.exclude_from_monitoring = 0xc103;
+        formats
+            .publish(&clip, |id, data| {
+                published.push((id, data.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            &published[2..],
+            &[(1, b"ansi\0".to_vec()), (custom_id, b"custom".to_vec())]
+        );
     }
 }

@@ -25,6 +25,7 @@ pub struct OptionsWindow {
     recording: bool,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
+    import_legacy: Box<dyn Fn(&Window)>,
     _subscriptions: [Subscription; 4],
 }
 
@@ -32,6 +33,7 @@ impl OptionsWindow {
     pub fn new(
         settings: Settings,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
+        import_legacy: impl Fn(&Window) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -60,6 +62,7 @@ impl OptionsWindow {
             recording: false,
             status: None,
             apply_settings: Box::new(apply_settings),
+            import_legacy: Box::new(import_legacy),
             _subscriptions: [maximum_edits, expiration_edits, shortcut_blur, keys],
         }
     }
@@ -260,6 +263,12 @@ impl OptionsWindow {
                         self.draft.expire_after_enabled,
                     ))
                     .child("Days"),
+            )
+            .child(
+                div().pt_2().child(
+                    dialog_button("import-legacy", "Import Legacy Database...", cx)
+                        .on_click(cx.listener(|view, _, window, _| (view.import_legacy)(window))),
+                ),
             )
     }
 

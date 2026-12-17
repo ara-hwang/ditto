@@ -395,7 +395,7 @@ fn read_image(path: &Path) -> Result<DynamicImage> {
 
 fn encode_image(image: &DynamicImage) -> Result<Formats> {
     let mut bmp = Cursor::new(Vec::new());
-    image.write_to(&mut bmp, ImageFormat::Bmp)?;
+    DynamicImage::ImageRgb8(image.to_rgb8()).write_to(&mut bmp, ImageFormat::Bmp)?;
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png)?;
     Ok(Formats::from([
@@ -482,6 +482,26 @@ mod tests {
         assert_eq!(
             guid.split('-').map(str::len).collect::<Vec<_>>(),
             [8, 4, 4, 4, 12]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_image_produces_a_bi_rgb_dib_and_preserves_png_alpha() -> Result<()> {
+        let pixel = image::Rgba([46, 139, 87, 128]);
+        let formats = encode_image(&DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2, 1, pixel,
+        )))?;
+        let dib = &formats[&Format::Dib];
+        assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+        assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+        assert_eq!(&dib[16..20], &0u32.to_le_bytes());
+        assert_eq!(&dib[40..43], &[87, 139, 46]);
+        assert_eq!(
+            image::load_from_memory(&formats[&Format::Png])?
+                .to_rgba8()
+                .get_pixel(0, 0),
+            &pixel
         );
         Ok(())
     }

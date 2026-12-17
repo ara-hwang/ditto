@@ -7,6 +7,8 @@ mod data_directory;
 #[cfg(windows)]
 mod description_window;
 #[cfg(windows)]
+mod language;
+#[cfg(windows)]
 mod legacy_import;
 #[cfg(windows)]
 mod options;

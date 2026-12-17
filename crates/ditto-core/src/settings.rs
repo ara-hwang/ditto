@@ -118,6 +118,7 @@ pub struct Settings {
     pub expire_after_days: u32,
     pub multi_paste_separator: String,
     pub multi_paste_reverse: bool,
+    pub language: Option<String>,
     pub theme: Option<String>,
     pub max_clip_size_bytes: u32,
     pub automatic_backups: bool,
@@ -135,6 +136,7 @@ impl Default for Settings {
             expire_after_days: 5,
             multi_paste_separator: DEFAULT_SEPARATOR.into(),
             multi_paste_reverse: DEFAULT_REVERSE,
+            language: None,
             theme: None,
             max_clip_size_bytes: 0,
             automatic_backups: true,
@@ -208,6 +210,8 @@ mod tests {
         assert!(settings.multi_paste_reverse);
         assert_eq!(settings.max_clip_size_bytes, 0);
         assert!(settings.automatic_backups);
+        assert_eq!(settings.language, None);
+        assert_eq!(settings.theme, None);
         Ok(())
     }
 
@@ -248,6 +252,7 @@ mod tests {
             expire_after_days: 2,
             multi_paste_separator: " | [lf] ".into(),
             multi_paste_reverse: false,
+            language: Some("Korean".into()),
             theme: Some("Nord".into()),
             max_clip_size_bytes: 128,
             automatic_backups: false,
@@ -272,6 +277,8 @@ mod tests {
         assert!(settings.start_with_windows);
         assert_eq!(settings.multi_paste_separator, "[LF]");
         assert!(settings.multi_paste_reverse);
+        assert_eq!(settings.language, None);
+        assert_eq!(settings.theme, None);
         Ok(())
     }
 

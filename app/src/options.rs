@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
 use ditto_core::{Hotkey, HotkeyModifiers, Settings};
@@ -11,15 +13,37 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use raw_window_handle::RawWindowHandle;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
 
+use crate::language::{DEFAULT_LANGUAGE, Language, Languages};
 use crate::theme::{Themes, is_default_name};
+use crate::win32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
     Shortcuts,
     Database,
+}
+
+#[derive(Clone)]
+struct LanguageChoice {
+    title: SharedString,
+    name: String,
+}
+
+impl SelectItem for LanguageChoice {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.name
+    }
 }
 
 #[derive(Clone)]
@@ -55,7 +79,11 @@ pub struct OptionsWindow {
     maximum: Entity<InputState>,
     expiration: Entity<InputState>,
     separator: Entity<InputState>,
+    languages: Entity<SelectState<Vec<LanguageChoice>>>,
+    language_catalog: Languages,
+    language: Rc<RefCell<Language>>,
     themes: Entity<SelectState<Vec<ThemeChoice>>>,
+    theme_catalog: Themes,
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
     shortcut_focus: FocusHandle,
@@ -64,13 +92,16 @@ pub struct OptionsWindow {
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 7],
+    _subscriptions: [Subscription; 8],
 }
 
 impl OptionsWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         theme_catalog: Themes,
+        language_catalog: Languages,
+        language: Rc<RefCell<Language>>,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
         database_action: impl Fn(DatabaseAction, &Window) + 'static,
@@ -87,28 +118,49 @@ impl OptionsWindow {
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
         let size_edits = cx.subscribe_in(&clip_size, window, Self::input_changed);
-        let mut names = vec!["(Ditto)".to_owned()];
-        names.extend(theme_catalog.names());
-        let mut choices = vec![ThemeChoice {
-            title: "Follow Windows theme".into(),
-            name: None,
-        }];
-        choices.extend(names.into_iter().map(|name| ThemeChoice {
-            title: name.clone().into(),
-            name: Some(name),
-        }));
-        let selected = match settings.theme.as_deref() {
-            None | Some("") => 0,
-            Some(name) if is_default_name(name) => 1,
-            Some(name) => choices
-                .iter()
-                .position(|item| {
-                    item.name
-                        .as_deref()
-                        .is_some_and(|item| item.eq_ignore_ascii_case(name))
-                })
-                .unwrap_or(1),
-        };
+
+        let language_choices: Vec<_> = language_catalog
+            .names()
+            .into_iter()
+            .map(|name| LanguageChoice {
+                title: name.clone().into(),
+                name,
+            })
+            .collect();
+        let current_language = settings
+            .language
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(DEFAULT_LANGUAGE);
+        let selected_language = language_choices
+            .iter()
+            .position(|item| item.name.eq_ignore_ascii_case(current_language))
+            .or_else(|| {
+                language_choices
+                    .iter()
+                    .position(|item| item.name.eq_ignore_ascii_case(DEFAULT_LANGUAGE))
+            })
+            .unwrap_or(0);
+        let draft_language = language_choices
+            .get(selected_language)
+            .map(|item| item.name.clone());
+        let languages = cx.new(|cx| {
+            SelectState::new(
+                language_choices,
+                Some(gpui_kit::component::IndexPath::new(selected_language)),
+                window,
+                cx,
+            )
+        });
+        let language_edits = cx.subscribe(&languages, |view, _, event, cx| {
+            if let SelectEvent::Confirm(Some(name)) = event {
+                view.draft.language = Some(name.clone());
+                view.edited(cx);
+            }
+        });
+
+        let (choices, selected) =
+            build_theme_choices(&theme_catalog, &language.borrow(), settings.theme.as_deref());
         let themes = cx.new(|cx| {
             SelectState::new(
                 choices,
@@ -135,8 +187,10 @@ impl OptionsWindow {
                 let _ = entity.update(cx, |view, cx| view.key_down(&event.keystroke, window, cx));
             }
         });
+        let theme_directory = theme_catalog.user_directory.clone();
         Self {
             draft: Settings {
+                language: draft_language,
                 theme: if selected == 1 {
                     Some("(Ditto)".into())
                 } else {
@@ -148,8 +202,12 @@ impl OptionsWindow {
             maximum,
             expiration,
             separator,
+            languages,
+            language_catalog,
+            language,
             themes,
-            theme_directory: theme_catalog.user_directory,
+            theme_catalog,
+            theme_directory,
             clip_size,
             shortcut_focus,
             recording: false,
@@ -161,6 +219,7 @@ impl OptionsWindow {
                 maximum_edits,
                 expiration_edits,
                 separator_edits,
+                language_edits,
                 theme_edits,
                 size_edits,
                 shortcut_blur,
@@ -228,7 +287,7 @@ impl OptionsWindow {
                     Some(hotkey) => self.set_shortcut(hotkey, cx),
                     None => {
                         self.status = Some((
-                            "Press a shortcut with Ctrl, Alt, Shift, or Win.".into(),
+                            self.language.borrow().invalid_shortcut_status(),
                             true,
                         ));
                         cx.notify();
@@ -253,22 +312,29 @@ impl OptionsWindow {
     }
 
     fn candidate(&self, cx: &App) -> Result<Settings> {
+        let lang = self.language.borrow();
         let mut settings = self.draft.clone();
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         if settings.max_saved_copies_enabled {
-            settings.max_saved_copies =
-                whole_number(&self.maximum.read(cx).value(), "Maximum saved copies")?;
+            settings.max_saved_copies = whole_number(
+                &self.maximum.read(cx).value(),
+                &lang.max_saved_copies(),
+                &lang,
+            )?;
         }
         if settings.expire_after_enabled {
-            settings.expire_after_days =
-                whole_number(&self.expiration.read(cx).value(), "Expiration days")?;
+            settings.expire_after_days = whole_number(
+                &self.expiration.read(cx).value(),
+                &lang.expire_after(),
+                &lang,
+            )?;
         }
-        settings.max_clip_size_bytes =
-            whole_number(&self.clip_size.read(cx).value(), "Maximum clip size")?;
-        ensure!(
-            settings.hotkey.is_valid(),
-            "Choose a modifier and a non-modifier key."
-        );
+        settings.max_clip_size_bytes = whole_number(
+            &self.clip_size.read(cx).value(),
+            &lang.max_clip_size_label(),
+            &lang,
+        )?;
+        ensure!(settings.hotkey.is_valid(), "{}", lang.invalid_hotkey_error());
         Ok(settings)
     }
 
@@ -284,7 +350,22 @@ impl OptionsWindow {
                 if close {
                     window.remove_window();
                 } else {
-                    self.status = Some(("Settings saved.".into(), false));
+                    let lang = self.language.borrow().clone();
+                    window.set_window_title(&lang.options_title());
+                    let (choices, selected) = build_theme_choices(
+                        &self.theme_catalog,
+                        &lang,
+                        self.draft.theme.as_deref(),
+                    );
+                    self.themes.update(cx, |state, cx| {
+                        state.set_items(choices, window, cx);
+                        state.set_selected_index(
+                            Some(gpui_kit::component::IndexPath::new(selected)),
+                            window,
+                            cx,
+                        );
+                    });
+                    self.status = Some((lang.settings_saved(), false));
                 }
             }
             Err(error) => self.status = Some((format!("{error:#}"), true)),
@@ -292,11 +373,28 @@ impl OptionsWindow {
         cx.notify();
     }
 
+    fn show_about_language(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let owner = native_window(window);
+        match self.language_catalog.load(self.draft.language.as_deref()) {
+            Ok(selected) => {
+                let message = self
+                    .language
+                    .borrow()
+                    .about_language_message(&selected.header);
+                win32::report_message(owner, &message, false);
+            }
+            Err(error) => {
+                self.status = Some((format!("{error:#}"), true));
+                cx.notify();
+            }
+        }
+    }
+
     fn render_tab(
         &self,
         tab: Tab,
         id: &'static str,
-        title: &'static str,
+        title: impl Into<SharedString>,
         cx: &Context<Self>,
     ) -> Button {
         let selected = self.tab == tab;
@@ -312,6 +410,7 @@ impl OptionsWindow {
     }
 
     fn render_general(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
         div()
             .flex()
             .flex_col()
@@ -319,7 +418,7 @@ impl OptionsWindow {
             .child(
                 Checkbox::new("start-with-windows")
                     .small()
-                    .label("Start Ditto on System Startup")
+                    .label(lang.start_with_windows())
                     .checked(self.draft.start_with_windows)
                     .on_change(cx.listener(|view, checked: &bool, _, cx| {
                         view.draft.start_with_windows = *checked;
@@ -335,7 +434,7 @@ impl OptionsWindow {
                         Checkbox::new("maximum-enabled")
                             .small()
                             .w(px(236.))
-                            .label("Maximum Number of Saved Copies")
+                            .label(lang.max_saved_copies())
                             .checked(self.draft.max_saved_copies_enabled)
                             .on_change(cx.listener(|view, checked: &bool, _, cx| {
                                 view.draft.max_saved_copies_enabled = *checked;
@@ -356,7 +455,7 @@ impl OptionsWindow {
                         Checkbox::new("expiration-enabled")
                             .small()
                             .w(px(236.))
-                            .label("Paste Entries Expire after")
+                            .label(lang.expire_after())
                             .checked(self.draft.expire_after_enabled)
                             .on_change(cx.listener(|view, checked: &bool, _, cx| {
                                 view.draft.expire_after_enabled = *checked;
@@ -367,24 +466,20 @@ impl OptionsWindow {
                         &self.expiration,
                         self.draft.expire_after_enabled,
                     ))
-                    .child("Days"),
+                    .child(lang.days()),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(236.))
-                            .child("Multi-paste clip separator ([LF] = line feed)"),
-                    )
+                    .child(div().w(px(236.)).child(lang.multi_paste_separator()))
                     .child(Input::new(&self.separator).small().w(px(116.))),
             )
             .child(
                 Checkbox::new("multi-paste-reverse")
                     .small()
-                    .label("Multi-paste in reverse order")
+                    .label(lang.multi_paste_reverse())
                     .checked(self.draft.multi_paste_reverse)
                     .on_change(cx.listener(|view, checked: &bool, _, cx| {
                         view.draft.multi_paste_reverse = *checked;
@@ -396,10 +491,25 @@ impl OptionsWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child("Theme:")
-                    .child(Select::new(&self.themes).id("theme").small().w(px(166.)))
+                    .child(div().w(px(64.)).child(lang.language_label()))
+                    .child(Select::new(&self.languages).id("language").small().w(px(180.)))
                     .child(
-                        dialog_button("theme-folder", "Open Themes Folder", cx).on_click(
+                        dialog_button("about-language", lang.about_language(), cx).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.show_about_language(window, cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(64.)).child(lang.theme_label()))
+                    .child(Select::new(&self.themes).id("theme").small().w(px(180.)))
+                    .child(
+                        dialog_button("theme-folder", lang.open_themes_folder(), cx).on_click(
                             cx.listener(|view, _, _, cx| {
                                 let result = std::fs::create_dir_all(&view.theme_directory)
                                     .and_then(|()| {
@@ -407,13 +517,10 @@ impl OptionsWindow {
                                             .arg(&view.theme_directory)
                                             .spawn()
                                     });
+                                let lang = view.language.borrow();
                                 view.status = Some(match result {
-                                    Ok(_) => {
-                                        ("Copy XML files here, then reopen Options.".into(), false)
-                                    }
-                                    Err(error) => {
-                                        (format!("Could not open Themes folder: {error}"), true)
-                                    }
+                                    Ok(_) => (lang.copy_xml_hint(), false),
+                                    Err(error) => (lang.open_themes_folder_error(&error), true),
                                 });
                                 cx.notify();
                             }),
@@ -422,18 +529,19 @@ impl OptionsWindow {
             )
             .child(
                 div().pt_2().child(
-                    dialog_button("import-legacy", "Import Legacy Database...", cx)
+                    dialog_button("import-legacy", lang.import_legacy_database(), cx)
                         .on_click(cx.listener(|view, _, window, _| (view.import_legacy)(window))),
                 ),
             )
     }
 
     fn render_shortcuts(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
         div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().w(px(116.)).child("Activate Ditto"))
+            .child(div().w(px(116.)).child(lang.activate_ditto()))
             .child(
                 div()
                     .id("record-hotkey")
@@ -451,19 +559,20 @@ impl OptionsWindow {
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, window, cx| view.begin_recording(window, cx)))
                     .child(if self.is_recording(window) {
-                        "Press a shortcut…".to_string()
+                        lang.press_shortcut()
                     } else {
                         self.draft.hotkey.to_string()
                     }),
             )
             .child(
-                dialog_button("reset-hotkey", "Reset Default", cx).on_click(
+                dialog_button("reset-hotkey", lang.reset_default(), cx).on_click(
                     cx.listener(|view, _, _, cx| view.set_shortcut(Hotkey::default(), cx)),
                 ),
             )
     }
 
     fn render_database(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
         div()
             .flex()
             .flex_col()
@@ -473,34 +582,34 @@ impl OptionsWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(236.))
-                            .child("Maximum clip size in bytes (0 for no limit)"),
-                    )
+                    .child(div().w(px(236.)).child(lang.max_clip_size_bytes()))
                     .child(numeric_input(&self.clip_size, true)),
             )
             .child(
                 Checkbox::new("automatic-backups")
                     .small()
-                    .label("Back up the database automatically")
+                    .label(lang.automatic_backups())
                     .checked(self.draft.automatic_backups)
                     .on_change(cx.listener(|view, checked: &bool, _, cx| {
                         view.draft.automatic_backups = *checked;
                         view.edited(cx);
                     })),
             )
-            .child("Ditto keeps up to 50 daily copies in the Backups folder.")
+            .child(lang.automatic_backups_hint())
             .child(
                 div().flex().gap(px(8.)).children(
                     [
-                        ("backup-database", "Backup Now...", DatabaseAction::Backup),
+                        ("backup-database", lang.backup_now(), DatabaseAction::Backup),
                         (
                             "compact-database",
-                            "Compact Database",
+                            lang.compact_database(),
                             DatabaseAction::Compact,
                         ),
-                        ("repair-database", "Repair Database", DatabaseAction::Repair),
+                        (
+                            "repair-database",
+                            lang.repair_database(),
+                            DatabaseAction::Repair,
+                        ),
                     ]
                     .map(|(id, title, action)| {
                         dialog_button(id, title, cx).on_click(cx.listener(
@@ -509,12 +618,13 @@ impl OptionsWindow {
                     }),
                 ),
             )
-            .child("Repair rebuilds indexes and checks database integrity.")
+            .child(lang.repair_database_hint())
     }
 }
 
 impl Render for OptionsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.language.borrow().clone();
         div()
             .size_full()
             .flex()
@@ -530,9 +640,14 @@ impl Render for OptionsWindow {
                     .flex()
                     .items_end()
                     .gap(px(2.))
-                    .child(self.render_tab(Tab::General, "general", "General", cx))
-                    .child(self.render_tab(Tab::Shortcuts, "shortcuts", "Keyboard Shortcuts", cx))
-                    .child(self.render_tab(Tab::Database, "database", "Database", cx)),
+                    .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
+                    .child(self.render_tab(
+                        Tab::Shortcuts,
+                        "shortcuts",
+                        lang.tab_shortcuts(),
+                        cx,
+                    ))
+                    .child(self.render_tab(Tab::Database, "database", lang.tab_database(), cx)),
             )
             .child(
                 div()
@@ -562,23 +677,67 @@ impl Render for OptionsWindow {
                         },
                     ))
                     .child(
-                        dialog_button("ok", "OK", cx).w(px(72.)).on_click(
+                        dialog_button("ok", lang.ok(), cx).w(px(72.)).on_click(
                             cx.listener(|view, _, window, cx| view.apply(true, window, cx)),
                         ),
                     )
                     .child(
-                        dialog_button("cancel", "Cancel", cx)
+                        dialog_button("cancel", lang.cancel(), cx)
                             .w(px(72.))
                             .on_click(|_, window, _| window.remove_window()),
                     )
-                    .child(dialog_button("apply", "Apply", cx).w(px(72.)).on_click(
-                        cx.listener(|view, _, window, cx| view.apply(false, window, cx)),
-                    )),
+                    .child(
+                        dialog_button("apply", lang.apply(), cx)
+                            .w(px(72.))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.apply(false, window, cx)),
+                            ),
+                    ),
             )
     }
 }
 
-fn dialog_button(id: &'static str, title: &'static str, cx: &App) -> Button {
+fn build_theme_choices(
+    theme_catalog: &Themes,
+    language: &Language,
+    current: Option<&str>,
+) -> (Vec<ThemeChoice>, usize) {
+    let mut names = vec!["(Ditto)".to_owned()];
+    names.extend(theme_catalog.names());
+    let mut choices = vec![ThemeChoice {
+        title: language.follow_windows_theme().into(),
+        name: None,
+    }];
+    choices.extend(names.into_iter().map(|name| ThemeChoice {
+        title: name.clone().into(),
+        name: Some(name),
+    }));
+    let selected = match current {
+        None | Some("") => 0,
+        Some(name) if is_default_name(name) => 1,
+        Some(name) => choices
+            .iter()
+            .position(|item| {
+                item.name
+                    .as_deref()
+                    .is_some_and(|item| item.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(1),
+    };
+    (choices, selected)
+}
+
+fn native_window(window: &Window) -> Option<HWND> {
+    match raw_window_handle::HasWindowHandle::window_handle(window)
+        .ok()?
+        .as_raw()
+    {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
+        _ => None,
+    }
+}
+
+fn dialog_button(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Button {
     Button::new(id)
         .small()
         .h(px(25.))
@@ -622,9 +781,9 @@ fn numeric_input(state: &Entity<InputState>, enabled: bool) -> Input {
         .disabled(!enabled)
 }
 
-fn whole_number(text: &str, label: &str) -> Result<u32> {
+fn whole_number(text: &str, label: &str, language: &Language) -> Result<u32> {
     text.parse::<u32>()
-        .with_context(|| format!("{label} must be a whole number from 0 to {}.", u32::MAX))
+        .with_context(|| language.whole_number_error(label))
 }
 
 fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {

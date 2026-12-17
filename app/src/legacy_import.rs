@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use async_channel::Sender;
@@ -6,6 +8,7 @@ use ditto_core::{History, ImportSummary};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 
+use crate::language::Language;
 use crate::preview;
 use crate::win32::{self, Event};
 
@@ -13,6 +16,7 @@ pub fn offer_on_first_run(
     directory: &Path,
     source: Option<PathBuf>,
     history: &History,
+    language: Rc<RefCell<Language>>,
     sender: Sender<Event>,
     cx: &mut App,
 ) -> Result<()> {
@@ -33,8 +37,12 @@ pub fn offer_on_first_run(
                     },
                     cx,
                     move |window, cx| {
-                        window.set_window_title("Import Legacy Ditto Database");
-                        cx.new(|_| ImportPrompt { path, sender })
+                        window.set_window_title(&language.borrow().import_legacy_title());
+                        cx.new(|_| ImportPrompt {
+                            path,
+                            language,
+                            sender,
+                        })
                     },
                 )
             });
@@ -65,11 +73,13 @@ pub fn import(history_path: &Path, source: &Path) -> Result<ImportSummary> {
 
 struct ImportPrompt {
     path: PathBuf,
+    language: Rc<RefCell<Language>>,
     sender: Sender<Event>,
 }
 
 impl Render for ImportPrompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.language.borrow();
         div()
             .size_full()
             .flex()
@@ -78,7 +88,7 @@ impl Render for ImportPrompt {
             .p_4()
             .bg(rgb(0xf5f5f5))
             .text_color(rgb(0x202020))
-            .child("An original Ditto database was found. Import its clipboard history into Ditto?")
+            .child(lang.import_legacy_prompt())
             .child(
                 div()
                     .text_sm()
@@ -93,12 +103,16 @@ impl Render for ImportPrompt {
                     .items_end()
                     .justify_end()
                     .gap_2()
-                    .child(Button::new("skip").label("Skip").on_click(|_, window, _| {
-                        window.remove_window();
-                    }))
+                    .child(
+                        Button::new("skip")
+                            .label(lang.skip())
+                            .on_click(|_, window, _| {
+                                window.remove_window();
+                            }),
+                    )
                     .child(
                         Button::new("import")
-                            .label("Import")
+                            .label(lang.import())
                             .primary()
                             .on_click(cx.listener(|view, _, window, _| {
                                 let _ = view

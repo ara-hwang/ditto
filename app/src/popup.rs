@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,18 +14,32 @@ use windows::Win32::Foundation::HWND;
 use crate::win32::{self, Event, Listener};
 
 const MATCH_LIMIT: u32 = 50;
+const CAPTION_ASSET: &str = "ditto-caption.svg";
+
+struct PopupAssets;
+
+impl AssetSource for PopupAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == CAPTION_ASSET {
+            return Ok(Some(Cow::Borrowed(include_bytes!("ditto-caption.svg"))));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
 
 pub fn run() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            cx.set_quit_mode(QuitMode::Explicit);
-            if let Err(error) = start(cx) {
-                win32::report_startup_error(&error);
-                cx.quit();
-            }
-        });
+    gpui_kit::application().with_assets(PopupAssets).run(|cx| {
+        gpui_kit::init(cx);
+        cx.set_quit_mode(QuitMode::Explicit);
+        if let Err(error) = start(cx) {
+            win32::report_startup_error(&error);
+            cx.quit();
+        }
+    });
 }
 
 fn start(cx: &mut App) -> Result<()> {
@@ -67,7 +82,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let history = history.clone();
                     let listener = listener.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(480.), px(390.)), cx);
+                        let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::PopUp,
@@ -140,8 +155,7 @@ impl QuickPaste {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history…"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscription = cx.subscribe_in(&input, window, |view, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 view.refresh(true, cx);
@@ -246,74 +260,176 @@ impl QuickPaste {
     }
 }
 
+fn quick_paste_number(index: usize) -> Option<usize> {
+    (index < 10).then(|| (index + 1) % 10)
+}
+
 impl Render for QuickPaste {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let history = div()
+            .id("clipboard-history")
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(0xffffff))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .when(self.rows.is_empty(), |list| {
+                list.child(
+                    div()
+                        .p_2()
+                        .child(if self.input.read(cx).value().is_empty() {
+                            "Copy some text to start your clipboard history."
+                        } else {
+                            "No search results."
+                        }),
+                )
+            })
+            .children(self.rows.iter().enumerate().map(|(index, clip)| {
+                div()
+                    .id(("clip", clip.id as u64))
+                    .flex()
+                    .h(px(36.))
+                    .bg(rgb(if index == self.selected {
+                        0xcccccc
+                    } else if index % 2 == 0 {
+                        0xffffff
+                    } else {
+                        0xf3f3f3
+                    }))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                        view.select(index, cx);
+                        if event.click_count() == 2 {
+                            view.paste(window, cx);
+                        }
+                    }))
+                    .when_some(quick_paste_number(index), |row, number| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_end()
+                                .justify_center()
+                                .w(px(9.))
+                                .pb(px(2.))
+                                .border_r_1()
+                                .border_color(rgb(0xb4b4b4))
+                                .text_size(px(8.))
+                                .line_height(px(9.))
+                                .text_color(rgb(0xb4b4b4))
+                                .child(number.to_string()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .pt(px(1.))
+                            .px(px(5.))
+                            .line_clamp(2)
+                            .child(if clip.preview.trim().is_empty() {
+                                "(whitespace)".into()
+                            } else {
+                                clip.preview.clone()
+                            }),
+                    )
+            }));
+        let body = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .child(history)
+            .when_some(self.error.clone(), |body, message| {
+                body.child(div().px_2().text_color(rgb(0xb91c1c)).child(message))
+            })
+            .child(
+                div().h(px(33.)).flex().items_center().px(px(34.)).child(
+                    Input::new(&self.input)
+                        .w_full()
+                        .h(px(25.))
+                        .bg(rgb(0xffffff))
+                        .rounded_none()
+                        .appearance(false)
+                        .cleanable(true),
+                ),
+            );
         div()
             .size_full()
             .flex()
-            .flex_col()
-            .p_4()
-            .gap_3()
-            .bg(rgb(0xf8fafc))
-            .text_color(rgb(0x0f172a))
+            .font_family("Segoe UI")
+            .text_size(px(13.))
+            .line_height(px(16.))
+            .text_color(rgb(0x000000))
+            .bg(rgb(0xf0f0f0))
+            .border_1()
+            .border_color(rgb(0xcccccc))
+            .child(body)
             .child(
                 div()
+                    .w(px(24.))
+                    .flex_shrink_0()
                     .flex()
-                    .justify_between()
+                    .flex_col()
                     .items_center()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Quick Paste"))
-                    .child(div().text_sm().text_color(rgb(0x475569)).child("DITTO")),
-            )
-            .child(Input::new(&self.input).w_full())
-            .child(
-                div()
-                    .id("clipboard-history")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .when(self.rows.is_empty(), |view| {
-                        view.child(div().p_3().text_sm().text_color(rgb(0x475569)).child(
-                            if self.input.read(cx).value().is_empty() {
-                                "Copy some text to start your clipboard history."
-                            } else {
-                                "No matching clips."
-                            },
-                        ))
-                    })
-                    .children(self.rows.iter().enumerate().map(|(index, clip)| {
-                        let preview = clip
-                            .preview
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                    .bg(rgb(0xffffff))
+                    .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .text_sm()
-                            .truncate()
-                            .when(index == self.selected, |row| {
-                                row.bg(rgb(0xdbeafe)).text_color(rgb(0x1e3a8a))
+                            .id("close-quick-paste")
+                            .w_full()
+                            .h(px(25.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(0xcccccc))
+                            .text_color(rgb(0x767676))
+                            .text_size(px(17.))
+                            .hover(|style| style.bg(rgb(0xb4b4b4)))
+                            .on_click(|_, window, _| window.remove_window())
+                            .child("×"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .pt(px(10.))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
                             })
-                            .child(if preview.is_empty() {
-                                "(whitespace)".into()
-                            } else {
-                                preview
-                            })
-                    })),
+                            .child(
+                                svg()
+                                    .path(CAPTION_ASSET)
+                                    .w(px(17.))
+                                    .h(px(41.))
+                                    .text_color(rgb(0xbfbfbf)),
+                            ),
+                    ),
             )
-            .when_some(self.error.clone(), |view, message| {
-                view.child(div().text_sm().text_color(rgb(0xb91c1c)).child(message))
-            })
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(0xe2e8f0))
-                    .text_sm()
-                    .text_color(rgb(0x475569))
-                    .child("↑ ↓  Select     Enter  Paste     Esc  Close"),
-            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quick_paste_number;
+
+    #[test]
+    fn numbers_the_first_ten_rows_one_through_zero() {
+        assert_eq!(
+            (0..11).map(quick_paste_number).collect::<Vec<_>>(),
+            [
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(0),
+                None
+            ]
+        );
     }
 }

@@ -2111,7 +2111,7 @@ impl Render for QuickPaste {
                         ),
                     )
                     .child(
-                        button(theme, "search-options", "Search ▾")
+                        button(theme, "search-options", "▾")
                             .border_1()
                             .border_color(rgb(theme.border))
                             .when(

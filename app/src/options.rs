@@ -13,6 +13,7 @@ use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -162,6 +163,7 @@ pub struct OptionsWindow {
     capture: CaptureInputs,
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
+    scroll: ScrollHandle,
     shortcut_focus: [FocusHandle; 3 + POSITION_COUNT + 3 * BUFFER_COUNT],
     recording: Option<ShortcutField>,
     status: Option<(String, bool)>,
@@ -339,6 +341,7 @@ impl OptionsWindow {
             capture,
             popup_position,
             popup_transparency,
+            scroll: ScrollHandle::new(),
             shortcut_focus,
             recording: None,
             status: None,
@@ -1310,18 +1313,30 @@ impl Render for OptionsWindow {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .border_1()
                     .border_color(rgb(0xa0a0a0))
                     .bg(rgb(0xffffff))
-                    .p(px(12.))
-                    .child(match self.tab {
-                        Tab::General => self.render_general(cx),
-                        Tab::Capture => self.render_capture(cx),
-                        Tab::QuickPaste => self.render_quick_paste(cx),
-                        Tab::Shortcuts => self.render_shortcuts(window, cx),
-                        Tab::CopyBuffers => self.render_copy_buffers(window, cx),
-                        Tab::Database => self.render_database(cx),
-                    }),
+                    .child(
+                        div()
+                            .id("options-tab-body")
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(12.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(match self.tab {
+                                Tab::General => self.render_general(cx),
+                                Tab::Capture => self.render_capture(cx),
+                                Tab::QuickPaste => self.render_quick_paste(cx),
+                                Tab::Shortcuts => self.render_shortcuts(window, cx),
+                                Tab::CopyBuffers => self.render_copy_buffers(window, cx),
+                                Tab::Database => self.render_database(cx),
+                            }),
+                    )
+                    .child(Scrollbar::vertical(&self.scroll)),
             )
             .child(
                 div()

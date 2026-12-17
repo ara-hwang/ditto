@@ -4,14 +4,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
+use ditto_core::keybindings::{
+    ActionInput, ActionMatcher, MatchResult, MouseAction, QuickPasteAction,
+};
 use ditto_core::paste::TextTransform;
 use ditto_core::search::SearchMode;
 use ditto_core::{
-    Clip, ClipOrder, ClipShortcut, Format, Group, History, Hotkey, ROOT_GROUP_ID, Settings,
-    StickyOrder, default_legacy_database,
+    Clip, ClipOrder, ClipShortcut, Format, Group, History, Hotkey, HotkeyModifiers, ROOT_GROUP_ID,
+    Settings, StickyOrder, default_legacy_database,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
@@ -25,8 +28,8 @@ use crate::clip_editor::{ClipEditor, Draft};
 use crate::description_window::DescriptionWindow;
 use crate::language::{Language, Languages};
 use crate::options::{
-    DatabaseAction, OptionsWindow, database_path_row, dialog_button, shortcut_field,
-    shortcut_from_key,
+    DatabaseAction, GlobalHotkeyEntry, OptionsWindow, action_input_from_key, database_path_row,
+    dialog_button, open_global_hotkeys_dialog, shortcut_field, shortcut_from_key,
 };
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
@@ -255,6 +258,12 @@ fn prune_history(history: &mut History, settings: &Settings) -> Result<usize> {
 
 fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutAction)> {
     let mut keys = vec![(settings.hotkey, ShortcutAction::Show)];
+    for key in settings.activate_hotkeys.into_iter().flatten() {
+        keys.push((key, ShortcutAction::Show));
+    }
+    if let Some(key) = settings.text_only_paste_hotkey {
+        keys.push((key, ShortcutAction::TextOnlyPaste));
+    }
     keys.extend(
         [
             (settings.capture.save_current, ShortcutAction::SaveCurrent),
@@ -282,6 +291,109 @@ fn configured_hotkeys(settings: &Settings) -> Vec<(ditto_core::Hotkey, ShortcutA
         }
     }
     keys
+}
+
+fn global_hotkey_inventory(
+    settings: &Settings,
+    history: &History,
+    listener: &Listener,
+    lang: &Language,
+) -> Vec<GlobalHotkeyEntry> {
+    let registered = listener.registered_hotkeys();
+    let is_registered = |hotkey: Hotkey, action: ShortcutAction| {
+        registered
+            .iter()
+            .any(|&(reg_key, reg_action)| reg_key == hotkey && reg_action == action)
+    };
+    let mut entries = Vec::new();
+    entries.push(GlobalHotkeyEntry {
+        description: lang.activate_ditto(),
+        hotkey: settings.hotkey,
+        registered: is_registered(settings.hotkey, ShortcutAction::Show),
+    });
+    for (index, key) in settings.activate_hotkeys.into_iter().enumerate() {
+        if let Some(hotkey) = key {
+            entries.push(GlobalHotkeyEntry {
+                description: lang.activate_ditto_extra(index),
+                hotkey,
+                registered: is_registered(hotkey, ShortcutAction::Show),
+            });
+        }
+    }
+    if let Some(hotkey) = settings.text_only_paste_hotkey {
+        entries.push(GlobalHotkeyEntry {
+            description: lang.text_only_paste(),
+            hotkey,
+            registered: is_registered(hotkey, ShortcutAction::TextOnlyPaste),
+        });
+    }
+    if let Some(hotkey) = settings.capture.save_current {
+        entries.push(GlobalHotkeyEntry {
+            description: lang.save_current_clipboard(),
+            hotkey,
+            registered: is_registered(hotkey, ShortcutAction::SaveCurrent),
+        });
+    }
+    if let Some(hotkey) = settings.capture.copy_and_save {
+        entries.push(GlobalHotkeyEntry {
+            description: lang.copy_and_save_clipboard(),
+            hotkey,
+            registered: is_registered(hotkey, ShortcutAction::CopyAndSave),
+        });
+    }
+    for (index, key) in settings.position_hotkeys.into_iter().enumerate() {
+        if let Some(hotkey) = key {
+            entries.push(GlobalHotkeyEntry {
+                description: format!("{} {}", lang.paste_position(), index + 1),
+                hotkey,
+                registered: is_registered(hotkey, ShortcutAction::Position(index)),
+            });
+        }
+    }
+    for (slot, buffer) in settings.copy_buffers.iter().enumerate() {
+        for (key, op_label, action) in [
+            (
+                buffer.copy,
+                lang.copy_buffer_copy(),
+                ShortcutAction::Copy(slot),
+            ),
+            (
+                buffer.paste,
+                lang.copy_buffer_paste(),
+                ShortcutAction::Paste(slot),
+            ),
+            (
+                buffer.cut,
+                lang.copy_buffer_cut(),
+                ShortcutAction::Cut(slot),
+            ),
+        ] {
+            if let Some(hotkey) = key {
+                entries.push(GlobalHotkeyEntry {
+                    description: format!("{} - {op_label}", lang.copy_buffer_title(slot + 1)),
+                    hotkey,
+                    registered: is_registered(hotkey, action),
+                });
+            }
+        }
+    }
+    if let Ok(clip_shortcuts) = history.clip_shortcuts(true) {
+        let prefix = lang.global_hotkeys_clip_prefix();
+        for (id, hotkey) in clip_shortcuts {
+            let clip_name = history
+                .formats(id)
+                .ok()
+                .filter(|formats| !formats.is_empty())
+                .map(|formats| preview::description(&formats))
+                .unwrap_or_else(|| format!("#{id}"));
+            entries.push(GlobalHotkeyEntry {
+                description: format!("{prefix}{clip_name}"),
+                hotkey,
+                registered: is_registered(hotkey, ShortcutAction::Clip(id)),
+            });
+        }
+    }
+    entries
 }
 
 fn paste_shortcut(
@@ -341,6 +453,14 @@ fn dispatch_shortcut(
     let settings = state.settings.borrow();
     let (clip, destination, order_scope) = match action {
         ShortcutAction::Show => return Ok(()),
+        ShortcutAction::TextOnlyPaste => {
+            if target.is_invalid() {
+                return Ok(());
+            }
+            return state
+                .listener
+                .paste_current_clipboard_plain_text(target, &lang);
+        }
         ShortcutAction::SaveCurrent => {
             state.listener.save_current();
             return Ok(());
@@ -1188,7 +1308,7 @@ fn start_with_history(
                     let import_sender = sender.clone();
                     let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(600.), px(550.)), cx);
+                        let bounds = Bounds::centered(None, size(px(740.), px(600.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -1198,6 +1318,7 @@ fn start_with_history(
                         };
                         gpui_kit::open_window(window_options, cx, move |window, cx| {
                             window.set_window_title(&state.language.borrow().options_title());
+                            let inventory_state = state.clone();
                             cx.new(|cx| {
                                 OptionsWindow::new(
                                     settings,
@@ -1223,6 +1344,14 @@ fn start_with_history(
                                                 Event::DatabaseMaintenance(action, owner),
                                             );
                                         }
+                                    },
+                                    move || {
+                                        global_hotkey_inventory(
+                                            &inventory_state.settings.borrow(),
+                                            &inventory_state.history.borrow(),
+                                            &inventory_state.listener,
+                                            &inventory_state.language.borrow(),
+                                        )
                                     },
                                     window,
                                     cx,
@@ -1363,6 +1492,8 @@ struct QuickPaste {
     panel: Panel,
     description: Option<(AnyWindowHandle, WeakEntity<DescriptionWindow>)>,
     opening_description: bool,
+    action_matcher: ActionMatcher,
+    chord_generation: u64,
     error: Option<String>,
     _input_events: Subscription,
     _keys: Subscription,
@@ -1572,6 +1703,8 @@ impl QuickPaste {
             panel: Panel::Closed,
             description: None,
             opening_description: false,
+            action_matcher: ActionMatcher::default(),
+            chord_generation: 0,
             error: None,
             _input_events: subscription,
             _keys: keys,
@@ -1709,6 +1842,278 @@ impl QuickPaste {
         self.refresh(true, cx);
     }
 
+    fn save_quick_paste_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let settings = self.settings.borrow().clone();
+        if let Err(error) = settings.save(&self.settings_path) {
+            eprintln!("Could not save Quick Paste settings: {error}");
+        }
+        if let Some(handle) = native_window(window) {
+            win32::style_quick_paste(handle, settings.quick_paste);
+        }
+        cx.notify();
+    }
+
+    fn paste_position_in_app(
+        &mut self,
+        index: usize,
+        plain_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.rows.len() {
+            return;
+        }
+        self.select(index, false, false, cx);
+        let mode = if plain_text {
+            PasteMode::Text(TextTransform::Plain)
+        } else {
+            PasteMode::Normal
+        };
+        self.transfer_selection(SelectionAction::Paste(mode), window, cx);
+    }
+
+    fn handle_action_input(
+        &mut self,
+        input: ActionInput,
+        cursor_position: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let bindings = self.settings.borrow().quick_paste_bindings.clone();
+        let description_open = self.description.is_some();
+        let list_focused = self.list_focus.is_focused(window);
+        let allow_delete = list_focused || self.input.read(cx).value().is_empty();
+        let allow_copy = list_focused || self.input.read(cx).selected_range().is_empty();
+        let now = Instant::now();
+        let result = self.action_matcher.handle(&bindings, input, now, |action| {
+            if action.is_description_only() {
+                return description_open;
+            }
+            match action {
+                QuickPasteAction::DeleteSelected => allow_delete,
+                QuickPasteAction::CopySelection => allow_copy,
+                _ => true,
+            }
+        });
+        match result {
+            MatchResult::None => false,
+            MatchResult::Matched(action) => {
+                self.chord_generation = self.chord_generation.wrapping_add(1);
+                self.dispatch_quick_paste_action(action, cursor_position, window, cx)
+            }
+            MatchResult::Pending {
+                timeout_ms,
+                fallback,
+            } => {
+                self.chord_generation = self.chord_generation.wrapping_add(1);
+                let generation = self.chord_generation;
+                if fallback.is_some() {
+                    let wait = Duration::from_millis(u64::from(timeout_ms));
+                    cx.spawn_in(window, async move |view, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = view.update_in(cx, |view, window, cx| {
+                            if view.chord_generation != generation {
+                                return;
+                            }
+                            let bindings = view.settings.borrow().quick_paste_bindings.clone();
+                            if let Some(action) = view
+                                .action_matcher
+                                .take_expired_fallback(&bindings, Instant::now())
+                            {
+                                view.dispatch_quick_paste_action(
+                                    action,
+                                    cursor_position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                true
+            }
+        }
+    }
+
+    fn dispatch_quick_paste_action(
+        &mut self,
+        action: QuickPasteAction,
+        cursor_position: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((index, plain_text)) = action.position_paste() {
+            self.paste_position_in_app(index, plain_text, window, cx);
+            return true;
+        }
+        if let Some(mode) = paste_mode_for_action(action) {
+            self.transfer_selection(SelectionAction::Paste(mode), window, cx);
+            return true;
+        }
+        match action {
+            QuickPasteAction::ShowDescription => {
+                let search = !self.input.read(cx).value().is_empty();
+                if !(search
+                    && self.with_description(cx, |view, window, cx| view.find(false, window, cx)))
+                    && !self.close_description(cx)
+                    && let Some(id) = self.selected_id()
+                {
+                    self.show_description(id, window, cx);
+                }
+            }
+            QuickPasteAction::NextDescription => {
+                if let Some(content) = self.next_description(false, cx) {
+                    self.with_description(cx, |view, window, cx| view.replace(content, window, cx));
+                }
+            }
+            QuickPasteAction::PrevDescription => {
+                if let Some(content) = self.next_description(true, cx) {
+                    self.with_description(cx, |view, window, cx| view.replace(content, window, cx));
+                }
+            }
+            QuickPasteAction::ToggleDescriptionWordWrap => {
+                self.with_description(cx, |view, window, cx| view.toggle_wrap(window, cx));
+            }
+            QuickPasteAction::ShowMenu => {
+                let pos = cursor_position.unwrap_or_else(|| point(px(24.), px(30.)));
+                self.open_context(self.selected_id(), pos, cx);
+            }
+            QuickPasteAction::NewGroup => self.edit_group(GroupEdit::Create, window, cx),
+            QuickPasteAction::CloseWindow => {
+                if let Some(group) = &self.current_group {
+                    self.browse(group.parent_id, window, cx);
+                } else {
+                    self.dismiss(window, cx, true);
+                }
+            }
+            QuickPasteAction::ForceCloseWindow => self.dismiss(window, cx, true),
+            QuickPasteAction::ShowGroups => self.toggle_groups(cx),
+            QuickPasteAction::NewClip => self.edit_clip(true, window, cx),
+            QuickPasteAction::EditClip => self.edit_clip(false, window, cx),
+            QuickPasteAction::CancelFilter => {
+                self.starred_only = false;
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.refresh(true, cx);
+            }
+            QuickPasteAction::ToggleShowPersistent => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.quick_paste.always_on_top = !settings.quick_paste.always_on_top;
+                }
+                self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::ShowInTaskbar => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.quick_paste.show_in_taskbar = !settings.quick_paste.show_in_taskbar;
+                }
+                self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::DeleteSelected => self.request_delete_entries(window, cx),
+            QuickPasteAction::ClipProperties => {
+                if let Some(id) = self.selected_id() {
+                    self.show_properties(id, false, cx);
+                }
+            }
+            QuickPasteAction::MoveClipToGroup => {
+                let ids = self.selected_clip_ids();
+                if !ids.is_empty() {
+                    self.show_groups(ids, cx);
+                }
+            }
+            QuickPasteAction::SaveCurrentClipboard => {
+                let _ = self.events.try_send(Event::SaveCurrent);
+            }
+            QuickPasteAction::MakeTopSticky => {
+                if let Some(id) = self.selected_id() {
+                    self.toggle_sticky(id, cx);
+                }
+            }
+            QuickPasteAction::RemoveSticky => {
+                if let Some(id) = self.selected_id()
+                    && self.rows.iter().any(|row| row.id == id && row.is_sticky)
+                {
+                    self.toggle_sticky(id, cx);
+                }
+            }
+            QuickPasteAction::GlobalHotKeys => {
+                let entries = global_hotkey_inventory(
+                    &self.settings.borrow(),
+                    &self.history.borrow(),
+                    &self.listener,
+                    &self.language.borrow(),
+                );
+                let lang = self.language.borrow().clone();
+                open_global_hotkeys_dialog(entries, lang, window, cx);
+            }
+            QuickPasteAction::ToggleClipboardConnection => {
+                let _ = self.events.try_send(Event::ToggleCapture);
+            }
+            QuickPasteAction::MoveSelectionUp => {
+                let cursor = self.selection.cursor;
+                self.select(cursor.saturating_sub(1), false, false, cx);
+            }
+            QuickPasteAction::MoveSelectionDown => {
+                let cursor = self.selection.cursor;
+                self.select(
+                    (cursor + 1).min(self.rows.len().saturating_sub(1)),
+                    false,
+                    false,
+                    cx,
+                );
+            }
+            QuickPasteAction::TransparencyToggle => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.quick_paste.transparency_enabled =
+                        !settings.quick_paste.transparency_enabled;
+                }
+                self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::TransparencyIncrease => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.quick_paste.transparency_enabled = true;
+                    settings.quick_paste.transparency_percent = settings
+                        .quick_paste
+                        .transparency_percent
+                        .saturating_add(5)
+                        .min(ditto_core::QuickPasteSettings::MAX_TRANSPARENCY);
+                }
+                self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::TransparencyDecrease => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.quick_paste.transparency_enabled = true;
+                    settings.quick_paste.transparency_percent =
+                        settings.quick_paste.transparency_percent.saturating_sub(5);
+                }
+                self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::CopySelection => {
+                self.transfer_selection(SelectionAction::Copy, window, cx);
+            }
+            QuickPasteAction::RefreshList => self.refresh(false, cx),
+            QuickPasteAction::DeleteAllNonUsedClips => {
+                if let Some(owner) = native_window(window) {
+                    let _ = self.events.try_send(Event::DatabaseMaintenance(
+                        DatabaseAction::DeleteUnusedClips,
+                        owner,
+                    ));
+                }
+            }
+            QuickPasteAction::ShowStarredClips => {
+                self.starred_only = !self.starred_only;
+                self.refresh(true, cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
@@ -1785,117 +2190,137 @@ impl QuickPaste {
                 return;
             }
         }
-        if key.modifiers.alt || key.modifiers.platform {
-            return;
-        }
         let editing = self.editing();
         let cursor = self.selection.cursor;
-        match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
-            (true, false, "g") if !editing => self.toggle_groups(cx),
-            (true, false, "f7") if !editing => self.edit_group(GroupEdit::Create, window, cx),
-            (false, false, "f7") if !editing && !self.selected_clip_ids().is_empty() => {
-                self.edit_group(GroupEdit::CreateWithSelection, window, cx)
+        if editing {
+            match (
+                key.modifiers.control,
+                key.modifiers.alt,
+                key.modifiers.shift,
+                key.key.as_str(),
+            ) {
+                (false, false, false, "escape") => self.close_panel(window, cx),
+                (false, false, false, "enter") => self.submit_name(window, cx),
+                _ => return,
             }
-            (false, false, "backspace")
-                if !editing
-                    && self.list_focus.is_focused(window)
-                    && self.current_group.is_some() =>
-            {
-                self.browse(self.current_group.as_ref().unwrap().parent_id, window, cx);
-            }
-            (true, false, "n") if !editing => self.edit_clip(true, window, cx),
-            (true, _, "e") if !editing => self.edit_clip(false, window, cx),
-            (false, shift, "f3") if !editing => {
-                let search = !self.input.read(cx).value().is_empty();
-                if !(search
-                    && self.with_description(cx, |view, window, cx| view.find(shift, window, cx)))
-                    && !self.close_description(cx)
-                    && let Some(id) = self.selected_id()
-                {
-                    self.show_description(id, window, cx);
-                }
-            }
-            (false, false, "n" | "p") if self.with_description(cx, |_, _, _| {}) => {
-                if let Some(content) = self.next_description(key.key == "p", cx) {
-                    self.with_description(cx, |view, window, cx| view.replace(content, window, cx));
-                }
-            }
-            (false, false, "w")
-                if self.with_description(cx, |view, window, cx| view.toggle_wrap(window, cx)) => {}
-            (true, false, "p") if !editing => {
-                if let Some(id) = self.selected_id() {
-                    self.toggle_sticky(id, cx);
-                }
-            }
-            (true, false, "a")
-                if !editing
-                    && (self.list_focus.is_focused(window)
-                        || self.input.read(cx).value().is_empty()) =>
-            {
-                self.select_all(window, cx);
-            }
-            (false, false, "delete")
-                if !editing
-                    && (self.list_focus.is_focused(window)
-                        || self.input.read(cx).value().is_empty()) =>
-            {
-                self.request_delete_entries(window, cx);
-            }
-            (true, false, "c")
-                if !editing
-                    && (self.list_focus.is_focused(window)
-                        || self.input.read(cx).selected_range().is_empty()) =>
-            {
-                self.transfer_selection(SelectionAction::Copy, window, cx);
-            }
-            (false, false, "escape") if matches!(self.panel, Panel::Context { menu, .. } if menu != ContextMenu::Main) =>
-            {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if !key.modifiers.modified()
+            && key.key.as_str() == "f7"
+            && !self.selected_clip_ids().is_empty()
+        {
+            self.edit_group(GroupEdit::CreateWithSelection, window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if !key.modifiers.modified()
+            && key.key.as_str() == "backspace"
+            && self.list_focus.is_focused(window)
+            && let Some(group) = self.current_group.as_ref()
+        {
+            self.browse(group.parent_id, window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if !key.modifiers.modified() && key.key.as_str() == "escape" {
+            self.action_matcher.clear();
+            if matches!(self.panel, Panel::Context { menu, .. } if menu != ContextMenu::Main) {
                 if let Panel::Context { menu, .. } = &mut self.panel {
                     *menu = ContextMenu::Main;
                 }
                 cx.notify();
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
             }
-            (false, false, "escape") if !matches!(self.panel, Panel::Closed) => {
-                self.close_panel(window, cx)
+            if !matches!(self.panel, Panel::Closed) {
+                self.close_panel(window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
             }
-            (false, false, "escape") if self.close_description(cx) => {}
-            (false, false, "escape") => {
-                if let Some(group) = &self.current_group {
-                    self.browse(group.parent_id, window, cx);
-                } else {
-                    self.dismiss(window, cx, true);
-                }
+            if self.close_description(cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
             }
-            (false, shift, "up") if !editing => {
-                self.select(cursor.saturating_sub(1), false, shift, cx)
-            }
-            (false, shift, "down") if !editing => self.select(
-                (cursor + 1).min(self.rows.len().saturating_sub(1)),
-                false,
-                shift,
-                cx,
-            ),
-            (false, true, "home") if !editing => self.select(0, false, true, cx),
-            (false, true, "end") if !editing => {
-                self.select(self.rows.len().saturating_sub(1), false, true, cx)
-            }
-            (false, false, "enter") if editing => self.submit_name(window, cx),
-            (false, shift, "enter") if !editing => self.transfer_selection(
-                SelectionAction::Paste(if shift {
-                    PasteMode::Text(TextTransform::Plain)
-                } else {
-                    PasteMode::Normal
-                }),
-                window,
-                cx,
-            ),
-            (false, false, "menu") | (false, true, "f10") if !editing => {
-                self.open_context(self.selected_id(), point(px(24.), px(30.)), cx);
-            }
-            _ => return,
         }
-        cx.stop_propagation();
-        window.prevent_default();
+        if !key.modifiers.alt && !key.modifiers.platform {
+            match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
+                (false, true, "f3") => {
+                    let search = !self.input.read(cx).value().is_empty();
+                    if search
+                        && self.with_description(cx, |view, window, cx| view.find(true, window, cx))
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
+                }
+                (true, false, "a")
+                    if self.list_focus.is_focused(window)
+                        || self.input.read(cx).value().is_empty() =>
+                {
+                    self.select_all(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                (false, true, "up") => {
+                    self.select(cursor.saturating_sub(1), false, true, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                (false, true, "down") => {
+                    self.select(
+                        (cursor + 1).min(self.rows.len().saturating_sub(1)),
+                        false,
+                        true,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                (false, true, "home") => {
+                    self.select(0, false, true, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                (false, true, "end") => {
+                    self.select(self.rows.len().saturating_sub(1), false, true, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                (false, false, "menu") => {
+                    self.open_context(self.selected_id(), point(px(24.), px(30.)), cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let typing_in_search = !self.list_focus.is_focused(window)
+            && self.description.is_none()
+            && !key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && key.key.chars().count() == 1;
+        if !typing_in_search
+            && let Some(input) = action_input_from_key(key)
+            && self.handle_action_input(input, None, window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+        }
     }
 
     fn editing(&self) -> bool {
@@ -3281,28 +3706,11 @@ impl QuickPaste {
                                             button.border_t_1().border_color(rgb(theme.border))
                                         },
                                     )
-                                    .when(
-                                        matches!(
-                                            action,
-                                            MenuAction::Paste(PasteMode::Text(
-                                                TextTransform::Plain
-                                            ))
-                                        ),
-                                        |button| button.justify_between().child("Shift+Enter"),
-                                    )
                                     .when_some(
-                                        match action {
-                                            MenuAction::Description(_) => Some("F3"),
-                                            MenuAction::EditClip => Some("Ctrl+E"),
-                                            MenuAction::NewClip => Some("Ctrl+N"),
-                                            MenuAction::ShowGroups => Some("Ctrl+G"),
-                                            MenuAction::Edit(GroupEdit::Create) => Some("Ctrl+F7"),
-                                            MenuAction::Edit(GroupEdit::CreateWithSelection) => {
-                                                Some("F7")
-                                            }
-                                            MenuAction::DeleteEntries => Some("Del"),
-                                            _ => None,
-                                        },
+                                        menu_action_shortcut(
+                                            action,
+                                            &self.settings.borrow().quick_paste_bindings,
+                                        ),
                                         |button, shortcut| button.justify_between().child(shortcut),
                                     )
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -3749,14 +4157,28 @@ impl Render for QuickPaste {
                         if !view.editing() {
                             window.focus(&view.list_focus, cx);
                             let mods = event.modifiers();
-                            if event.click_count() == 2 && !mods.control && !mods.shift {
-                                view.transfer_selection(
-                                    SelectionAction::Paste(PasteMode::Normal),
-                                    window,
-                                    cx,
-                                );
+                            let mouse_mods = HotkeyModifiers {
+                                ctrl: mods.control,
+                                alt: mods.alt,
+                                shift: mods.shift,
+                                win: false,
+                            };
+                            if event.click_count() == 2 {
+                                if !view.selection.contains(id) {
+                                    view.select(index, false, false, cx);
+                                }
+                                let input = ActionInput::Mouse {
+                                    modifiers: mouse_mods,
+                                    button: MouseAction::DoubleClick,
+                                };
+                                view.handle_action_input(input, Some(event.position()), window, cx);
                             } else {
                                 view.select(index, mods.control, mods.shift, cx);
+                                let input = ActionInput::Mouse {
+                                    modifiers: mouse_mods,
+                                    button: MouseAction::Click,
+                                };
+                                view.handle_action_input(input, Some(event.position()), window, cx);
                             }
                         }
                     }))
@@ -3768,7 +4190,38 @@ impl Render for QuickPaste {
                                 if !view.selection.contains(id) {
                                     view.select(index, false, false, cx);
                                 }
-                                view.open_context(Some(id), event.position, cx);
+                                let input = ActionInput::Mouse {
+                                    modifiers: HotkeyModifiers {
+                                        ctrl: event.modifiers.control,
+                                        alt: event.modifiers.alt,
+                                        shift: event.modifiers.shift,
+                                        win: false,
+                                    },
+                                    button: MouseAction::RightClick,
+                                };
+                                view.handle_action_input(input, Some(event.position), window, cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            if !view.editing() {
+                                window.focus(&view.list_focus, cx);
+                                if !view.selection.contains(id) {
+                                    view.select(index, false, false, cx);
+                                }
+                                let input = ActionInput::Mouse {
+                                    modifiers: HotkeyModifiers {
+                                        ctrl: event.modifiers.control,
+                                        alt: event.modifiers.alt,
+                                        shift: event.modifiers.shift,
+                                        win: false,
+                                    },
+                                    button: MouseAction::MiddleClick,
+                                };
+                                view.handle_action_input(input, Some(event.position), window, cx);
                                 cx.stop_propagation();
                             }
                         }),
@@ -4060,12 +4513,105 @@ impl Render for QuickPaste {
     }
 }
 
+fn paste_mode_for_action(action: QuickPasteAction) -> Option<PasteMode> {
+    use TextTransform::*;
+    Some(match action {
+        QuickPasteAction::PasteSelected => PasteMode::Normal,
+        QuickPasteAction::PasteSelectedPlainText => PasteMode::Text(Plain),
+        QuickPasteAction::PasteDontMoveClip => PasteMode::KeepOrder,
+        QuickPasteAction::PasteUpperCase => PasteMode::Text(Upper),
+        QuickPasteAction::PasteLowerCase => PasteMode::Text(Lower),
+        QuickPasteAction::PasteCapitalize => PasteMode::Text(Capitalize),
+        QuickPasteAction::PasteSentenceCase => PasteMode::Text(Sentence),
+        QuickPasteAction::PasteRemoveLineFeeds => PasteMode::Text(RemoveLineFeeds),
+        QuickPasteAction::PasteAddOneLineFeed => PasteMode::Text(AddLineFeeds(1)),
+        QuickPasteAction::PasteAddTwoLineFeeds => PasteMode::Text(AddLineFeeds(2)),
+        QuickPasteAction::PasteTypoglycemia => PasteMode::Text(Typoglycemia),
+        QuickPasteAction::PasteAddCurrentTime => PasteMode::Text(CurrentTime),
+        QuickPasteAction::PasteTrimWhiteSpace => PasteMode::Text(Trim),
+        QuickPasteAction::Slugify => PasteMode::Text(Slugify),
+        QuickPasteAction::InvertCase => PasteMode::Text(Invert),
+        QuickPasteAction::PasteCamelCase => PasteMode::Text(Camel),
+        QuickPasteAction::PasteMultiImageHorizontal => PasteMode::Images { horizontal: true },
+        QuickPasteAction::PasteMultiImageVertical => PasteMode::Images { horizontal: false },
+        QuickPasteAction::AsciiTextOnly => PasteMode::Text(Ascii),
+        QuickPasteAction::GenerateGuid => PasteMode::Guid,
+        QuickPasteAction::PastePosixifyPaths => PasteMode::Text(Posixify),
+        QuickPasteAction::PasteAsImage => PasteMode::AsImage,
+        _ => return None,
+    })
+}
+
+fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPasteAction> {
+    use TextTransform::*;
+    Some(match action {
+        MenuAction::Paste(PasteMode::Normal) => QuickPasteAction::PasteSelected,
+        MenuAction::Paste(PasteMode::Text(Plain)) => QuickPasteAction::PasteSelectedPlainText,
+        MenuAction::Paste(PasteMode::KeepOrder) => QuickPasteAction::PasteDontMoveClip,
+        MenuAction::Paste(PasteMode::Text(Upper)) => QuickPasteAction::PasteUpperCase,
+        MenuAction::Paste(PasteMode::Text(Lower)) => QuickPasteAction::PasteLowerCase,
+        MenuAction::Paste(PasteMode::Text(Capitalize)) => QuickPasteAction::PasteCapitalize,
+        MenuAction::Paste(PasteMode::Text(Sentence)) => QuickPasteAction::PasteSentenceCase,
+        MenuAction::Paste(PasteMode::Text(RemoveLineFeeds)) => {
+            QuickPasteAction::PasteRemoveLineFeeds
+        }
+        MenuAction::Paste(PasteMode::Text(AddLineFeeds(1))) => {
+            QuickPasteAction::PasteAddOneLineFeed
+        }
+        MenuAction::Paste(PasteMode::Text(AddLineFeeds(2))) => {
+            QuickPasteAction::PasteAddTwoLineFeeds
+        }
+        MenuAction::Paste(PasteMode::Text(Typoglycemia)) => QuickPasteAction::PasteTypoglycemia,
+        MenuAction::Paste(PasteMode::Text(CurrentTime)) => QuickPasteAction::PasteAddCurrentTime,
+        MenuAction::Paste(PasteMode::Text(Trim)) => QuickPasteAction::PasteTrimWhiteSpace,
+        MenuAction::Paste(PasteMode::Text(Slugify)) => QuickPasteAction::Slugify,
+        MenuAction::Paste(PasteMode::Text(Invert)) => QuickPasteAction::InvertCase,
+        MenuAction::Paste(PasteMode::Text(Camel)) => QuickPasteAction::PasteCamelCase,
+        MenuAction::Paste(PasteMode::Images { horizontal: true }) => {
+            QuickPasteAction::PasteMultiImageHorizontal
+        }
+        MenuAction::Paste(PasteMode::Images { horizontal: false }) => {
+            QuickPasteAction::PasteMultiImageVertical
+        }
+        MenuAction::Paste(PasteMode::Text(Ascii)) => QuickPasteAction::AsciiTextOnly,
+        MenuAction::Paste(PasteMode::Guid) => QuickPasteAction::GenerateGuid,
+        MenuAction::Paste(PasteMode::Text(Posixify)) => QuickPasteAction::PastePosixifyPaths,
+        MenuAction::Paste(PasteMode::AsImage) => QuickPasteAction::PasteAsImage,
+        MenuAction::CopySelection => QuickPasteAction::CopySelection,
+        MenuAction::Description(_) => QuickPasteAction::ShowDescription,
+        MenuAction::DeleteEntries => QuickPasteAction::DeleteSelected,
+        MenuAction::Sticky(_) => QuickPasteAction::MakeTopSticky,
+        MenuAction::Move => QuickPasteAction::MoveClipToGroup,
+        MenuAction::ShowGroups => QuickPasteAction::ShowGroups,
+        MenuAction::Edit(GroupEdit::Create) => QuickPasteAction::NewGroup,
+        MenuAction::EditClip => QuickPasteAction::EditClip,
+        MenuAction::Properties(_, _) => QuickPasteAction::ClipProperties,
+        MenuAction::NewClip => QuickPasteAction::NewClip,
+        MenuAction::ToggleCapture => QuickPasteAction::ToggleClipboardConnection,
+        MenuAction::SaveCurrent => QuickPasteAction::SaveCurrentClipboard,
+        _ => return None,
+    })
+}
+
+fn menu_action_shortcut(
+    action: MenuAction,
+    bindings: &ditto_core::keybindings::QuickPasteBindings,
+) -> Option<String> {
+    if matches!(action, MenuAction::Edit(GroupEdit::CreateWithSelection)) {
+        return Some("F7".into());
+    }
+    bindings.shortcut_hint(quick_paste_action_for_menu(action)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Group, PasteDestination, PasteMode, ROOT_GROUP_ID, SelectionAction, Settings, next_group,
-        quick_paste_number, search_ranges, tree_rows,
+        Group, Hotkey, HotkeyModifiers, MenuAction, PasteDestination, PasteMode, QuickPasteAction,
+        ROOT_GROUP_ID, SelectionAction, Settings, ShortcutAction, TextTransform,
+        configured_hotkeys, menu_action_shortcut, next_group, quick_paste_number, search_ranges,
+        tree_rows,
     };
+    use ditto_core::keybindings::{ActionBinding, ActionInput, QuickPasteBindings};
 
     #[test]
     fn copy_selection_and_quick_paste_use_independent_order_settings() {
@@ -4157,6 +4703,73 @@ mod tests {
                 Some(0),
                 None
             ]
+        );
+    }
+
+    #[test]
+    fn configured_hotkeys_include_extra_activation_and_text_only_paste() {
+        let mut settings = Settings::default();
+        let alt_show_1 = Hotkey {
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            },
+            vk: b'V' as u16,
+        };
+        let alt_show_2 = Hotkey {
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+            },
+            vk: b'V' as u16,
+        };
+        let plain = Hotkey {
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                win: false,
+            },
+            vk: b'V' as u16,
+        };
+        settings.activate_hotkeys = [Some(alt_show_1), Some(alt_show_2)];
+        settings.text_only_paste_hotkey = Some(plain);
+        let keys = configured_hotkeys(&settings);
+        assert!(keys.contains(&(settings.hotkey, ShortcutAction::Show)));
+        assert!(keys.contains(&(alt_show_1, ShortcutAction::Show)));
+        assert!(keys.contains(&(alt_show_2, ShortcutAction::Show)));
+        assert!(keys.contains(&(plain, ShortcutAction::TextOnlyPaste)));
+    }
+
+    #[test]
+    fn menu_shortcut_hints_reflect_configured_quick_paste_bindings() {
+        let mut bindings = QuickPasteBindings::default();
+        assert_eq!(
+            menu_action_shortcut(MenuAction::Description(1), &bindings).as_deref(),
+            Some("F3")
+        );
+        assert_eq!(
+            menu_action_shortcut(
+                MenuAction::Paste(PasteMode::Text(TextTransform::Plain)),
+                &bindings
+            )
+            .as_deref(),
+            Some("Shift+Enter")
+        );
+        bindings.set_bindings(
+            QuickPasteAction::ShowDescription,
+            vec![ActionBinding::chord(
+                ActionInput::ctrl_key(b'K' as u16),
+                ActionInput::key(b'D' as u16),
+            )],
+        );
+        assert_eq!(
+            menu_action_shortcut(MenuAction::Description(1), &bindings).as_deref(),
+            Some("Ctrl+K - D")
         );
     }
 }

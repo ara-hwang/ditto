@@ -4,6 +4,10 @@ use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
 use ditto_core::capture::{DuplicatePolicy, MAX_CAPTURE_DELAY_MS, REGEX_EXCLUSION_COUNT};
+use ditto_core::keybindings::{
+    ActionBinding, ActionInput, MAX_BINDINGS_PER_ACTION, MAX_DOUBLE_KEY_STROKE_TIMEOUT_MS,
+    MouseAction, QuickPasteAction,
+};
 use ditto_core::paste_keys::{
     ExecutableKeys, KeySequences, MAX_ACTIVATION_DELAY_MS, MAX_KEY_DOWN_DELAY_MS,
     MAX_RESTORE_DELAY_MS, PasteKeySettings, parse_sequence,
@@ -37,6 +41,7 @@ enum Tab {
     Advanced,
     Capture,
     QuickPaste,
+    QuickPasteKeyboard,
     Shortcuts,
     CopyBuffers,
     Database,
@@ -45,26 +50,34 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShortcutField {
     Activate,
+    ActivateExtra(usize),
+    TextOnlyPaste,
     Position(usize),
     Buffer(usize, usize),
     SaveCurrent,
     CopyAndSave,
 }
 
+const SHORTCUT_FIELD_COUNT: usize = 6 + POSITION_COUNT + 3 * BUFFER_COUNT;
+
 impl ShortcutField {
     fn index(self) -> usize {
         match self {
             Self::Activate => 0,
-            Self::Position(index) => 1 + index,
-            Self::Buffer(slot, operation) => 1 + POSITION_COUNT + slot * 3 + operation,
-            Self::SaveCurrent => 1 + POSITION_COUNT + 3 * BUFFER_COUNT,
-            Self::CopyAndSave => 2 + POSITION_COUNT + 3 * BUFFER_COUNT,
+            Self::ActivateExtra(index) => 1 + index,
+            Self::TextOnlyPaste => 3,
+            Self::Position(index) => 4 + index,
+            Self::Buffer(slot, operation) => 4 + POSITION_COUNT + slot * 3 + operation,
+            Self::SaveCurrent => 4 + POSITION_COUNT + 3 * BUFFER_COUNT,
+            Self::CopyAndSave => 5 + POSITION_COUNT + 3 * BUFFER_COUNT,
         }
     }
 
     fn optional(self, settings: &mut Settings) -> Option<&mut Option<Hotkey>> {
         match self {
             Self::Activate => None,
+            Self::ActivateExtra(index) => Some(&mut settings.activate_hotkeys[index]),
+            Self::TextOnlyPaste => Some(&mut settings.text_only_paste_hotkey),
             Self::Position(index) => Some(&mut settings.position_hotkeys[index]),
             Self::SaveCurrent => Some(&mut settings.capture.save_current),
             Self::CopyAndSave => Some(&mut settings.capture.copy_and_save),
@@ -78,6 +91,69 @@ impl ShortcutField {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QpkStrokeSlot {
+    First,
+    Second,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StrokeDraft {
+    is_mouse: bool,
+    keyboard: Option<(HotkeyModifiers, u16)>,
+    mouse_button: MouseAction,
+    mouse_modifiers: HotkeyModifiers,
+}
+
+impl Default for StrokeDraft {
+    fn default() -> Self {
+        Self {
+            is_mouse: false,
+            keyboard: None,
+            mouse_button: MouseAction::Click,
+            mouse_modifiers: HotkeyModifiers::default(),
+        }
+    }
+}
+
+impl StrokeDraft {
+    fn from_input(input: ActionInput) -> Self {
+        match input {
+            ActionInput::Keyboard { modifiers, vk } => Self {
+                is_mouse: false,
+                keyboard: Some((modifiers, vk)),
+                ..Self::default()
+            },
+            ActionInput::Mouse { modifiers, button } => Self {
+                is_mouse: true,
+                mouse_button: button,
+                mouse_modifiers: modifiers,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn to_input(self) -> Option<ActionInput> {
+        if self.is_mouse {
+            Some(ActionInput::Mouse {
+                modifiers: self.mouse_modifiers,
+                button: self.mouse_button,
+            })
+        } else {
+            let (modifiers, vk) = self.keyboard?;
+            let input = ActionInput::Keyboard { modifiers, vk };
+            input.is_valid().then_some(input)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalHotkeyEntry {
+    pub description: String,
+    pub hotkey: Hotkey,
+    pub registered: bool,
 }
 
 struct CaptureInputs {
@@ -207,13 +283,23 @@ pub struct OptionsWindow {
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
     scroll: ScrollHandle,
-    shortcut_focus: [FocusHandle; 3 + POSITION_COUNT + 3 * BUFFER_COUNT],
+    shortcut_focus: [FocusHandle; SHORTCUT_FIELD_COUNT],
     recording: Option<ShortcutField>,
+    qpk_action: QuickPasteAction,
+    qpk_binding_index: Option<usize>,
+    qpk_first: StrokeDraft,
+    qpk_second_enabled: bool,
+    qpk_second: StrokeDraft,
+    qpk_recording: Option<QpkStrokeSlot>,
+    qpk_focus: [FocusHandle; 2],
+    qpk_timeout: Entity<InputState>,
+    qpk_commands_scroll: ScrollHandle,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 11],
+    global_hotkeys: Box<dyn Fn() -> Vec<GlobalHotkeyEntry>>,
+    _subscriptions: [Subscription; 12],
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -229,6 +315,7 @@ impl OptionsWindow {
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
         database_action: impl Fn(DatabaseAction, &Window) + 'static,
+        global_hotkeys: impl Fn() -> Vec<GlobalHotkeyEntry> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -359,6 +446,29 @@ impl OptionsWindow {
             }
         });
         let shortcut_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let qpk_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let qpk_timeout = numeric_state(
+            settings.quick_paste_bindings.double_key_stroke_timeout_ms,
+            window,
+            cx,
+        );
+        let qpk_timeout_edits = cx.subscribe_in(&qpk_timeout, window, Self::input_changed);
+        let initial_qpk_action = QuickPasteAction::ShowDescription;
+        let initial_bindings = settings.quick_paste_bindings.bindings(initial_qpk_action);
+        let (qpk_binding_index, qpk_first, qpk_second_enabled, qpk_second) =
+            if let Some(binding) = initial_bindings.first() {
+                (
+                    Some(0),
+                    StrokeDraft::from_input(binding.first),
+                    binding.second.is_some(),
+                    binding
+                        .second
+                        .map(StrokeDraft::from_input)
+                        .unwrap_or_default(),
+                )
+            } else {
+                (None, StrokeDraft::default(), false, StrokeDraft::default())
+            };
         let window_id = window.window_handle().window_id();
         let entity = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
@@ -399,10 +509,20 @@ impl OptionsWindow {
             scroll: ScrollHandle::new(),
             shortcut_focus,
             recording: None,
+            qpk_action: initial_qpk_action,
+            qpk_binding_index,
+            qpk_first,
+            qpk_second_enabled,
+            qpk_second,
+            qpk_recording: None,
+            qpk_focus,
+            qpk_timeout,
+            qpk_commands_scroll: ScrollHandle::new(),
             status: None,
             apply_settings: Box::new(apply_settings),
             import_legacy: Box::new(import_legacy),
             database_action: Box::new(database_action),
+            global_hotkeys: Box::new(global_hotkeys),
             _subscriptions: [
                 maximum_edits,
                 expiration_edits,
@@ -414,6 +534,7 @@ impl OptionsWindow {
                 path_edits,
                 position_edits,
                 transparency_edits,
+                qpk_timeout_edits,
                 keys,
             ],
             _capture_subscriptions: capture_subscriptions,
@@ -481,11 +602,181 @@ impl OptionsWindow {
         self.edited(cx);
     }
 
+    fn qpk_recording(&self, window: &Window) -> Option<QpkStrokeSlot> {
+        self.qpk_recording.filter(|slot| {
+            let index = usize::from(*slot == QpkStrokeSlot::Second);
+            self.qpk_focus[index].is_focused(window)
+        })
+    }
+
+    fn begin_qpk_recording(
+        &mut self,
+        slot: QpkStrokeSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = usize::from(slot == QpkStrokeSlot::Second);
+        self.recording = None;
+        self.qpk_focus[index].focus(window, cx);
+        self.qpk_recording = Some(slot);
+        self.edited(cx);
+    }
+
+    fn select_qpk_action(&mut self, action: QuickPasteAction, cx: &mut Context<Self>) {
+        self.qpk_action = action;
+        self.qpk_recording = None;
+        let bindings = self.draft.quick_paste_bindings.bindings(action);
+        if !bindings.is_empty() {
+            self.select_qpk_binding(Some(0), cx);
+        } else {
+            self.select_qpk_binding(None, cx);
+        }
+    }
+
+    fn select_qpk_binding(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.qpk_recording = None;
+        let bindings = self.draft.quick_paste_bindings.bindings(self.qpk_action);
+        let binding = index.and_then(|i| bindings.get(i).copied());
+        self.qpk_binding_index = binding.and(index);
+        if let Some(binding) = binding {
+            self.qpk_first = StrokeDraft::from_input(binding.first);
+            self.qpk_second_enabled = binding.second.is_some();
+            self.qpk_second = binding
+                .second
+                .map(StrokeDraft::from_input)
+                .unwrap_or_default();
+        } else {
+            self.qpk_first = StrokeDraft::default();
+            self.qpk_second_enabled = false;
+            self.qpk_second = StrokeDraft::default();
+        }
+        self.edited(cx);
+    }
+
+    fn qpk_draft_binding(&self) -> Option<ActionBinding> {
+        let first = self.qpk_first.to_input()?;
+        let second = if self.qpk_second_enabled {
+            Some(self.qpk_second.to_input()?)
+        } else {
+            None
+        };
+        let binding = ActionBinding { first, second };
+        binding.is_valid().then_some(binding)
+    }
+
+    fn qpk_add_binding(&mut self, cx: &mut Context<Self>) {
+        let mut bindings = self.draft.quick_paste_bindings.bindings(self.qpk_action);
+        if bindings.len() >= MAX_BINDINGS_PER_ACTION {
+            return;
+        }
+        if let Some(binding) = self.qpk_draft_binding() {
+            if let Some(existing) = bindings.iter().position(|item| *item == binding) {
+                self.select_qpk_binding(Some(existing), cx);
+                return;
+            }
+            bindings.push(binding);
+            let new_index = bindings.len() - 1;
+            self.draft
+                .quick_paste_bindings
+                .set_bindings(self.qpk_action, bindings);
+            self.select_qpk_binding(Some(new_index), cx);
+        } else {
+            self.qpk_binding_index = None;
+            self.qpk_first = StrokeDraft::default();
+            self.qpk_second_enabled = false;
+            self.qpk_second = StrokeDraft::default();
+            self.edited(cx);
+        }
+    }
+
+    fn qpk_assign_binding(&mut self, cx: &mut Context<Self>) {
+        let Some(binding) = self.qpk_draft_binding() else {
+            self.status = Some((self.language.borrow().invalid_shortcut_status(), true));
+            cx.notify();
+            return;
+        };
+        let mut bindings = self.draft.quick_paste_bindings.bindings(self.qpk_action);
+        let target_index = if let Some(index) = self.qpk_binding_index
+            && index < bindings.len()
+        {
+            bindings[index] = binding;
+            index
+        } else if bindings.len() < MAX_BINDINGS_PER_ACTION {
+            bindings.push(binding);
+            bindings.len() - 1
+        } else {
+            return;
+        };
+        self.draft
+            .quick_paste_bindings
+            .set_bindings(self.qpk_action, bindings);
+        self.select_qpk_binding(Some(target_index), cx);
+    }
+
+    fn qpk_remove_binding(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.qpk_binding_index else {
+            return;
+        };
+        let mut bindings = self.draft.quick_paste_bindings.bindings(self.qpk_action);
+        if index >= bindings.len() {
+            return;
+        }
+        bindings.remove(index);
+        let next = (!bindings.is_empty()).then(|| index.min(bindings.len() - 1));
+        self.draft
+            .quick_paste_bindings
+            .set_bindings(self.qpk_action, bindings);
+        self.select_qpk_binding(next, cx);
+    }
+
+    fn qpk_reset_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft.quick_paste_bindings.reset_all();
+        let timeout = self
+            .draft
+            .quick_paste_bindings
+            .double_key_stroke_timeout_ms
+            .to_string();
+        self.qpk_timeout.update(cx, |state, cx| {
+            state.set_value(timeout, window, cx);
+        });
+        let action = self.qpk_action;
+        self.select_qpk_action(action, cx);
+    }
+
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
-        if let Some(field) = self.recording(window) {
+        if let Some(slot) = self.qpk_recording(window) {
+            match (key.key.as_str(), key.modifiers.modified()) {
+                ("escape", false) => {
+                    self.qpk_recording = None;
+                    self.edited(cx);
+                }
+                ("tab", false) => {
+                    self.qpk_recording = None;
+                    self.edited(cx);
+                    return;
+                }
+                _ => match action_input_from_key(key) {
+                    Some(ActionInput::Keyboard { modifiers, vk }) => {
+                        let target = match slot {
+                            QpkStrokeSlot::First => &mut self.qpk_first,
+                            QpkStrokeSlot::Second => &mut self.qpk_second,
+                        };
+                        target.is_mouse = false;
+                        target.keyboard = Some((modifiers, vk));
+                        self.qpk_recording = None;
+                        self.edited(cx);
+                    }
+                    _ => {
+                        self.status =
+                            Some((self.language.borrow().invalid_shortcut_status(), true));
+                        cx.notify();
+                    }
+                },
+            }
+        } else if let Some(field) = self.recording(window) {
             match (key.key.as_str(), key.modifiers.modified()) {
                 ("escape", false) => {
                     self.recording = None;
@@ -512,10 +803,17 @@ impl OptionsWindow {
             match key.key.as_str() {
                 "enter" | "space" => {
                     let fields = match self.tab {
-                        Tab::Shortcuts => std::iter::once(ShortcutField::Activate)
-                            .chain([ShortcutField::SaveCurrent, ShortcutField::CopyAndSave])
-                            .chain((0..POSITION_COUNT).map(ShortcutField::Position))
-                            .collect::<Vec<_>>(),
+                        Tab::Shortcuts => [
+                            ShortcutField::Activate,
+                            ShortcutField::ActivateExtra(0),
+                            ShortcutField::ActivateExtra(1),
+                            ShortcutField::TextOnlyPaste,
+                            ShortcutField::SaveCurrent,
+                            ShortcutField::CopyAndSave,
+                        ]
+                        .into_iter()
+                        .chain((0..POSITION_COUNT).map(ShortcutField::Position))
+                        .collect::<Vec<_>>(),
                         Tab::CopyBuffers => (0..BUFFER_COUNT)
                             .flat_map(|slot| (0..3).map(move |op| ShortcutField::Buffer(slot, op)))
                             .collect(),
@@ -607,6 +905,20 @@ impl OptionsWindow {
                 .filter(|&percent| percent <= QuickPasteSettings::MAX_TRANSPARENCY)
                 .with_context(|| lang.invalid_transparency(QuickPasteSettings::MAX_TRANSPARENCY))?;
         }
+        let timeout = whole_number(
+            &self.qpk_timeout.read(cx).value(),
+            &lang.qpk_double_stroke_timeout(),
+            &lang,
+        )?;
+        ensure!(
+            timeout <= MAX_DOUBLE_KEY_STROKE_TIMEOUT_MS,
+            "{}",
+            lang.capture_delay_error(
+                &lang.qpk_double_stroke_timeout(),
+                MAX_DOUBLE_KEY_STROKE_TIMEOUT_MS,
+            )
+        );
+        settings.quick_paste_bindings.double_key_stroke_timeout_ms = timeout;
         ensure!(
             settings.hotkey.is_valid(),
             "{}",
@@ -617,6 +929,7 @@ impl OptionsWindow {
 
     fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.recording = None;
+        self.qpk_recording = None;
         let result = self.candidate(cx).and_then(|settings| {
             (self.apply_settings)(settings.clone())?;
             Ok(settings)
@@ -1205,7 +1518,7 @@ impl OptionsWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(116.)).child(lang.activate_ditto()))
+                    .child(div().w(px(180.)).child(lang.activate_ditto()))
                     .child(self.render_shortcut(
                         ShortcutField::Activate,
                         Some(self.draft.hotkey),
@@ -1222,10 +1535,34 @@ impl OptionsWindow {
                                 )
                             }),
                         ),
+                    )
+                    .child(
+                        dialog_button("global-hotkeys", lang.global_hotkeys(), cx).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                let entries = (view.global_hotkeys)();
+                                let lang = view.language.borrow().clone();
+                                open_global_hotkeys_dialog(entries, lang, window, cx);
+                            }),
+                        ),
                     ),
             )
             .children(
                 [
+                    (
+                        ShortcutField::ActivateExtra(0),
+                        self.draft.activate_hotkeys[0],
+                        lang.activate_ditto_extra(0),
+                    ),
+                    (
+                        ShortcutField::ActivateExtra(1),
+                        self.draft.activate_hotkeys[1],
+                        lang.activate_ditto_extra(1),
+                    ),
+                    (
+                        ShortcutField::TextOnlyPaste,
+                        self.draft.text_only_paste_hotkey,
+                        lang.text_only_paste(),
+                    ),
                     (
                         ShortcutField::SaveCurrent,
                         self.draft.capture.save_current,
@@ -1300,6 +1637,418 @@ impl OptionsWindow {
                     .text_color(rgb(0x555555))
                     .child(lang.position_shortcut_hint()),
             )
+    }
+
+    fn render_quick_paste_keyboard(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let selected_bindings = self.draft.quick_paste_bindings.bindings(self.qpk_action);
+        let can_add = selected_bindings.len() < MAX_BINDINGS_PER_ACTION;
+        let can_remove = self.qpk_binding_index.is_some();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .relative()
+                    .h(px(176.))
+                    .border_1()
+                    .border_color(rgb(0xa0a0a0))
+                    .bg(rgb(0xffffff))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(22.))
+                            .px(px(6.))
+                            .bg(rgb(0xf0f0f0))
+                            .border_b_1()
+                            .border_color(rgb(0xd0d0d0))
+                            .text_size(px(12.))
+                            .child(div().flex_1().child(lang.qpk_command_column()))
+                            .child(div().w(px(220.)).child(lang.qpk_shortcut_column())),
+                    )
+                    .child(
+                        div()
+                            .id("qpk-commands")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.qpk_commands_scroll)
+                            .children(QuickPasteAction::ALL.iter().copied().enumerate().map(
+                                |(row_index, action)| {
+                                    let selected = action == self.qpk_action;
+                                    let summary =
+                                        self.draft.quick_paste_bindings.bindings_summary(action);
+                                    div()
+                                        .id(("qpk-cmd", row_index))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(21.))
+                                        .px(px(6.))
+                                        .cursor_pointer()
+                                        .bg(rgb(if selected { 0x0078d7 } else { 0xffffff }))
+                                        .text_color(rgb(if selected { 0xffffff } else { 0x000000 }))
+                                        .when(!selected, |row| row.hover(|s| s.bg(rgb(0xe8f3fc))))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.select_qpk_action(action, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(lang.qpk_action_label(action)),
+                                        )
+                                        .child(div().w(px(220.)).truncate().child(summary))
+                                },
+                            )),
+                    )
+                    .child(Scrollbar::vertical(&self.qpk_commands_scroll)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(195.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(lang.qpk_shortcuts_for_command())
+                            .child(
+                                div()
+                                    .id("qpk-assigned")
+                                    .h(px(124.))
+                                    .border_1()
+                                    .border_color(rgb(0xa0a0a0))
+                                    .bg(rgb(0xffffff))
+                                    .overflow_y_scroll()
+                                    .children(selected_bindings.iter().enumerate().map(
+                                        |(index, binding)| {
+                                            let selected = self.qpk_binding_index == Some(index);
+                                            div()
+                                                .id(("qpk-binding", index))
+                                                .h(px(21.))
+                                                .px(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .bg(rgb(if selected { 0x0078d7 } else { 0xffffff }))
+                                                .text_color(rgb(if selected {
+                                                    0xffffff
+                                                } else {
+                                                    0x000000
+                                                }))
+                                                .when(!selected, |row| {
+                                                    row.hover(|s| s.bg(rgb(0xe8f3fc)))
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.select_qpk_binding(Some(index), cx);
+                                                }))
+                                                .child(binding.to_string())
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(
+                                        dialog_button("qpk-add", lang.qpk_add(), cx)
+                                            .disabled(!can_add)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.qpk_add_binding(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        dialog_button("qpk-remove", lang.qpk_remove(), cx)
+                                            .disabled(!can_remove)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.qpk_remove_binding(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        dialog_button("qpk-reset", lang.qpk_reset(), cx).on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.qpk_reset_all(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(self.render_qpk_stroke_editor(
+                                QpkStrokeSlot::First,
+                                true,
+                                &lang,
+                                window,
+                                cx,
+                            ))
+                            .child(
+                                Checkbox::new("qpk-enable-second")
+                                    .small()
+                                    .label(lang.qpk_enable_second_keypress())
+                                    .checked(self.qpk_second_enabled)
+                                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                        view.qpk_second_enabled = *checked;
+                                        if !*checked
+                                            && view.qpk_recording == Some(QpkStrokeSlot::Second)
+                                        {
+                                            view.qpk_recording = None;
+                                        }
+                                        view.edited(cx);
+                                    })),
+                            )
+                            .child(self.render_qpk_stroke_editor(
+                                QpkStrokeSlot::Second,
+                                self.qpk_second_enabled,
+                                &lang,
+                                window,
+                                cx,
+                            ))
+                            .child(div().flex().justify_end().child(
+                                dialog_button("qpk-assign", lang.qpk_assign(), cx).on_click(
+                                    cx.listener(|view, _, _, cx| view.qpk_assign_binding(cx)),
+                                ),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pt(px(2.))
+                    .child(lang.qpk_double_stroke_timeout())
+                    .child(numeric_input(&self.qpk_timeout, true)),
+            )
+    }
+
+    fn render_qpk_stroke_editor(
+        &self,
+        slot: QpkStrokeSlot,
+        enabled: bool,
+        lang: &Language,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (draft, title, prefix, focus_index) = match slot {
+            QpkStrokeSlot::First => (self.qpk_first, lang.qpk_first_keypress(), "qpk-1", 0),
+            QpkStrokeSlot::Second => (self.qpk_second, lang.qpk_second_keypress(), "qpk-2", 1),
+        };
+        let recording = self.qpk_recording(window) == Some(slot);
+        let key_text = if recording {
+            lang.qpk_press_key()
+        } else {
+            draft
+                .keyboard
+                .map(|(modifiers, vk)| ActionInput::Keyboard { modifiers, vk }.to_string())
+                .unwrap_or_else(|| lang.unassigned_shortcut())
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(6.))
+            .border_1()
+            .border_color(rgb(0xd0d0d0))
+            .bg(rgb(if enabled { 0xfafafa } else { 0xf2f2f2 }))
+            .child(div().text_size(px(12.)).child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Checkbox::new(format!("{prefix}-kbd"))
+                            .small()
+                            .label(lang.qpk_keyboard_shortcut())
+                            .checked(!draft.is_mouse)
+                            .disabled(!enabled)
+                            .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                if *checked {
+                                    let target = match slot {
+                                        QpkStrokeSlot::First => &mut view.qpk_first,
+                                        QpkStrokeSlot::Second => &mut view.qpk_second,
+                                    };
+                                    target.is_mouse = false;
+                                    view.edited(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new(format!("{prefix}-mouse"))
+                            .small()
+                            .label(lang.qpk_mouse_click())
+                            .checked(draft.is_mouse)
+                            .disabled(!enabled)
+                            .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                if *checked {
+                                    let target = match slot {
+                                        QpkStrokeSlot::First => &mut view.qpk_first,
+                                        QpkStrokeSlot::Second => &mut view.qpk_second,
+                                    };
+                                    target.is_mouse = true;
+                                    if view.qpk_recording == Some(slot) {
+                                        view.qpk_recording = None;
+                                    }
+                                    view.edited(cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(if !draft.is_mouse {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(format!("{prefix}-key-box"))
+                            .role(Role::Button)
+                            .track_focus(&self.qpk_focus[focus_index])
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .h(px(24.))
+                            .px(px(6.))
+                            .border_1()
+                            .border_color(rgb(if recording { 0x0078d7 } else { 0xa0a0a0 }))
+                            .bg(rgb(if enabled { 0xffffff } else { 0xf0f0f0 }))
+                            .text_color(rgb(if enabled { 0x000000 } else { 0x777777 }))
+                            .when(enabled, |box_div| {
+                                box_div.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.begin_qpk_recording(slot, window, cx);
+                                    }),
+                                )
+                            })
+                            .child(key_text),
+                    )
+                    .child(
+                        dialog_button(
+                            if slot == QpkStrokeSlot::First {
+                                "qpk-1-enter"
+                            } else {
+                                "qpk-2-enter"
+                            },
+                            lang.qpk_enter_key(),
+                            cx,
+                        )
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let target = match slot {
+                                QpkStrokeSlot::First => &mut view.qpk_first,
+                                QpkStrokeSlot::Second => &mut view.qpk_second,
+                            };
+                            target.is_mouse = false;
+                            target.keyboard = Some((HotkeyModifiers::default(), 0x0D));
+                            view.qpk_recording = None;
+                            view.edited(cx);
+                        })),
+                    )
+            } else {
+                let buttons = [
+                    MouseAction::Click,
+                    MouseAction::DoubleClick,
+                    MouseAction::RightClick,
+                    MouseAction::MiddleClick,
+                ];
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().flex().flex_wrap().gap(px(4.)).children(
+                        buttons.into_iter().enumerate().map(|(index, button)| {
+                            let selected = draft.mouse_button == button;
+                            div()
+                                .id((prefix, index))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .border_1()
+                                .border_color(rgb(if selected { 0x0078d7 } else { 0xadadad }))
+                                .bg(rgb(if selected { 0xd8ecfc } else { 0xe9e9e9 }))
+                                .text_size(px(12.))
+                                .when(enabled, |chip| {
+                                    chip.cursor_pointer().on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            let target = match slot {
+                                                QpkStrokeSlot::First => &mut view.qpk_first,
+                                                QpkStrokeSlot::Second => &mut view.qpk_second,
+                                            };
+                                            target.mouse_button = button;
+                                            view.edited(cx);
+                                        },
+                                    ))
+                                })
+                                .child(lang.qpk_mouse_action(button))
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                Checkbox::new(format!("{prefix}-shift"))
+                                    .small()
+                                    .label(lang.qpk_shift())
+                                    .checked(draft.mouse_modifiers.shift)
+                                    .disabled(!enabled)
+                                    .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                        let target = match slot {
+                                            QpkStrokeSlot::First => &mut view.qpk_first,
+                                            QpkStrokeSlot::Second => &mut view.qpk_second,
+                                        };
+                                        target.mouse_modifiers.shift = *checked;
+                                        view.edited(cx);
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new(format!("{prefix}-ctrl"))
+                                    .small()
+                                    .label(lang.qpk_control())
+                                    .checked(draft.mouse_modifiers.ctrl)
+                                    .disabled(!enabled)
+                                    .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                        let target = match slot {
+                                            QpkStrokeSlot::First => &mut view.qpk_first,
+                                            QpkStrokeSlot::Second => &mut view.qpk_second,
+                                        };
+                                        target.mouse_modifiers.ctrl = *checked;
+                                        view.edited(cx);
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new(format!("{prefix}-alt"))
+                                    .small()
+                                    .label(lang.qpk_alt())
+                                    .checked(draft.mouse_modifiers.alt)
+                                    .disabled(!enabled)
+                                    .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                        let target = match slot {
+                                            QpkStrokeSlot::First => &mut view.qpk_first,
+                                            QpkStrokeSlot::Second => &mut view.qpk_second,
+                                        };
+                                        target.mouse_modifiers.alt = *checked;
+                                        view.edited(cx);
+                                    })),
+                            ),
+                    )
+            })
     }
 
     fn render_copy_buffers(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -1594,6 +2343,7 @@ impl Render for OptionsWindow {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_end()
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
@@ -1602,6 +2352,12 @@ impl Render for OptionsWindow {
                         Tab::QuickPaste,
                         "quick-paste",
                         lang.tab_quick_paste(),
+                        cx,
+                    ))
+                    .child(self.render_tab(
+                        Tab::QuickPasteKeyboard,
+                        "quick-paste-keyboard",
+                        lang.tab_quick_paste_keyboard(),
                         cx,
                     ))
                     .child(self.render_tab(Tab::Shortcuts, "shortcuts", lang.tab_shortcuts(), cx))
@@ -1636,6 +2392,9 @@ impl Render for OptionsWindow {
                                 Tab::Advanced => self.render_advanced(cx),
                                 Tab::Capture => self.render_capture(cx),
                                 Tab::QuickPaste => self.render_quick_paste(cx),
+                                Tab::QuickPasteKeyboard => {
+                                    self.render_quick_paste_keyboard(window, cx)
+                                }
                                 Tab::Shortcuts => self.render_shortcuts(window, cx),
                                 Tab::CopyBuffers => self.render_copy_buffers(window, cx),
                                 Tab::Database => self.render_database(cx),
@@ -1998,7 +2757,94 @@ fn whole_number(text: &str, label: &str, language: &Language) -> Result<u32> {
         .with_context(|| language.whole_number_error(label))
 }
 
-pub(crate) fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
+pub(crate) fn open_global_hotkeys_dialog(
+    entries: Vec<GlobalHotkeyEntry>,
+    lang: Language,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let content = div()
+            .w_full()
+            .min_w(px(340.))
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgb(0xa0a0a0))
+            .bg(rgb(0xffffff))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .bg(rgb(0xf0f0f0))
+                    .border_b_1()
+                    .border_color(rgb(0xd0d0d0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(lang.global_hotkeys_description()),
+                    )
+                    .child(div().w(px(105.)).child(lang.global_hotkeys_hotkey()))
+                    .child(div().w(px(72.)).child(lang.global_hotkeys_registered())),
+            )
+            .child(if entries.is_empty() {
+                div()
+                    .p(px(10.))
+                    .text_color(rgb(0x555555))
+                    .child(lang.global_hotkeys_empty())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("global-hotkeys-list")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                        div()
+                            .id(("global-hk", index))
+                            .flex()
+                            .items_center()
+                            .h(px(22.))
+                            .px(px(6.))
+                            .border_b_1()
+                            .border_color(rgb(0xeeeeee))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(entry.description.clone()),
+                            )
+                            .child(div().w(px(105.)).truncate().child(entry.hotkey.to_string()))
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .text_color(rgb(if entry.registered {
+                                        0x235d2c
+                                    } else {
+                                        0x9d1616
+                                    }))
+                                    .child(if entry.registered {
+                                        lang.global_hotkeys_yes()
+                                    } else {
+                                        lang.global_hotkeys_error()
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            });
+        alert
+            .centered()
+            .title(lang.global_hotkeys())
+            .ok_text(lang.editor_close())
+            .child(content)
+    });
+}
+
+pub(crate) fn vk_from_keystroke(key: &Keystroke) -> Option<(HotkeyModifiers, u16)> {
     let mut modifiers = HotkeyModifiers {
         ctrl: key.modifiers.control,
         alt: key.modifiers.alt,
@@ -2021,6 +2867,16 @@ pub(crate) fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
         "down" => 0x28,
         "insert" => 0x2D,
         "delete" => 0x2E,
+        "numpad0" => 0x60,
+        "numpad1" => 0x61,
+        "numpad2" => 0x62,
+        "numpad3" => 0x63,
+        "numpad4" => 0x64,
+        "numpad5" => 0x65,
+        "numpad6" => 0x66,
+        "numpad7" => 0x67,
+        "numpad8" => 0x68,
+        "numpad9" => 0x69,
         name => {
             if let Some(number) = name
                 .strip_prefix('f')
@@ -2043,13 +2899,24 @@ pub(crate) fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
             }
         }
     };
+    Some((modifiers, vk))
+}
+
+pub(crate) fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
+    let (modifiers, vk) = vk_from_keystroke(key)?;
     let hotkey = Hotkey { modifiers, vk };
     hotkey.is_valid().then_some(hotkey)
 }
 
+pub(crate) fn action_input_from_key(key: &Keystroke) -> Option<ActionInput> {
+    let (modifiers, vk) = vk_from_keystroke(key)?;
+    let input = ActionInput::Keyboard { modifiers, vk };
+    input.is_valid().then_some(input)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Language, shortcut_from_key, whole_number};
+    use super::{Language, action_input_from_key, shortcut_from_key, whole_number};
     use gpui_kit::Keystroke;
 
     #[test]
@@ -2075,6 +2942,20 @@ mod tests {
                     .and_then(|key| shortcut_from_key(&key))
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn action_input_accepts_unmodified_and_modified_keys() {
+        for (input, expected) in [
+            ("f3", "F3"),
+            ("enter", "Enter"),
+            ("shift-enter", "Shift+Enter"),
+            ("ctrl-1", "Ctrl+1"),
+            ("delete", "Delete"),
+        ] {
+            let key = Keystroke::parse(input).unwrap();
+            assert_eq!(action_input_from_key(&key).unwrap().to_string(), expected);
         }
     }
 }

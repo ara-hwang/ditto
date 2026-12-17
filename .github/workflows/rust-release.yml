@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify version matches Cargo.lock and tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           $cargo = (Select-String -Path app/Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $lock = (Select-String -Path Cargo.lock -Pattern '^name = "ditto"$' -Context 0,1 | Select-Object -First 1).Context.PostContext[0] -replace '.*"(.+)".*','$1'
@@ -30,10 +33,10 @@ jobs:
             Write-Error "Version mismatch: app/Cargo.toml ($cargo) != Cargo.lock ($lock)"
             exit 1
           }
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}".TrimStart("v")
+          if ($env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME.TrimStart("v")
             if ($cargo -ne $tag) {
-              Write-Error "Tag ${{ github.ref_name }} does not match app/Cargo.toml ($cargo)"
+              Write-Error "Tag $($env:REF_NAME) does not match app/Cargo.toml ($cargo)"
               exit 1
             }
           }
@@ -84,8 +87,8 @@ jobs:
       - name: Attach installer to tagged release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/Ditto-*-setup.exe --repo "${{ github.repository }}" --clobber
           else

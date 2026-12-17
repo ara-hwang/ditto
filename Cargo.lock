@@ -1247,6 +1247,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "ditto-core",
+ "embed-resource",
  "gpui-kit",
  "image",
  "raw-window-handle",

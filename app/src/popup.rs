@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use ditto_core::{Clip, History};
+use ditto_core::{Clip, Group, History, ROOT_GROUP_ID};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -17,6 +18,7 @@ use crate::win32::{self, Event, Listener};
 
 const MATCH_LIMIT: u32 = 50;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
+const FOLDER_ASSET: &str = "icons/folder.svg";
 
 struct PopupAssets;
 
@@ -150,15 +152,51 @@ struct QuickPaste {
     rows: Vec<HistoryRow>,
     selected: usize,
     scroll: ScrollHandle,
+    current_group: Option<Group>,
+    panel: Panel,
     error: Option<String>,
     _input_events: Subscription,
     _keys: Subscription,
+}
+
+enum Panel {
+    Closed,
+    Context {
+        id: i64,
+        position: Point<Pixels>,
+    },
+    Groups {
+        moving: Option<i64>,
+        groups: Vec<Group>,
+    },
+    Name {
+        edit: GroupEdit,
+        input: Entity<InputState>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum GroupEdit {
+    Create,
+    Rename(i64),
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Activate(i64),
+    Sticky(i64),
+    Move(i64),
+    Edit(GroupEdit),
+    Delete(i64),
 }
 
 struct HistoryRow {
     id: i64,
     preview: String,
     thumbnail: Option<Arc<Image>>,
+    is_group: bool,
+    parent_id: i64,
+    is_sticky: bool,
 }
 
 impl From<Clip> for HistoryRow {
@@ -169,6 +207,9 @@ impl From<Clip> for HistoryRow {
             thumbnail: clip
                 .thumbnail
                 .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+            is_group: clip.is_group,
+            parent_id: clip.parent_id,
+            is_sticky: clip.is_sticky,
         }
     }
 }
@@ -202,6 +243,8 @@ impl QuickPaste {
             rows: Vec::new(),
             selected: 0,
             scroll: ScrollHandle::new(),
+            current_group: None,
+            panel: Panel::Closed,
             error: None,
             _input_events: subscription,
             _keys: keys,
@@ -214,7 +257,11 @@ impl QuickPaste {
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {
         let selected_id = self.rows.get(self.selected).map(|row| row.id);
         let query = self.input.read(cx).value();
-        match self.history.borrow().search(&query, MATCH_LIMIT) {
+        match self
+            .history
+            .borrow()
+            .search_in_group(self.group_id(), &query, MATCH_LIMIT)
+        {
             Ok(rows) => {
                 self.selected = if reset {
                     0
@@ -231,26 +278,47 @@ impl QuickPaste {
                 self.error = Some(format!("Could not read clipboard history: {error}"));
             }
         }
-        self.scroll.scroll_to_item(self.selected);
+        if reset {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.scroll.scroll_to_item(self.selected);
+        }
         cx.notify();
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if key.modifiers.control
-            || key.modifiers.alt
-            || key.modifiers.platform
-            || key.modifiers.shift
-        {
+        if key.modifiers.alt || key.modifiers.platform || key.modifiers.shift {
             return;
         }
-        match key.key.as_str() {
-            "escape" => window.remove_window(),
-            "up" => self.select(self.selected.saturating_sub(1), cx),
-            "down" => self.select(
+        let editing = matches!(self.panel, Panel::Name { .. });
+        match (key.modifiers.control, key.key.as_str()) {
+            (true, "g") if !editing => self.toggle_groups(cx),
+            (true, "p") if !editing => {
+                if let Some(id) = self.selected_id() {
+                    self.toggle_sticky(id, cx);
+                }
+            }
+            (false, "escape") if !matches!(self.panel, Panel::Closed) => {
+                self.close_panel(window, cx)
+            }
+            (false, "escape") => {
+                if let Some(group) = &self.current_group {
+                    self.browse(group.parent_id, window, cx);
+                } else {
+                    window.remove_window();
+                }
+            }
+            (false, "up") if !editing => self.select(self.selected.saturating_sub(1), cx),
+            (false, "down") if !editing => self.select(
                 (self.selected + 1).min(self.rows.len().saturating_sub(1)),
                 cx,
             ),
-            "enter" => self.paste(window, cx),
+            (false, "enter") if editing => self.submit_name(window, cx),
+            (false, "enter") => {
+                if let Some(id) = self.selected_id() {
+                    self.activate(id, window, cx);
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -263,14 +331,29 @@ impl QuickPaste {
         cx.notify();
     }
 
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(self.selected) else {
-            return;
-        };
+    fn selected_id(&self) -> Option<i64> {
+        self.rows.get(self.selected).map(|row| row.id)
+    }
+
+    fn group_id(&self) -> i64 {
+        self.current_group
+            .as_ref()
+            .map_or(ROOT_GROUP_ID, |group| group.id)
+    }
+
+    fn activate(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rows.iter().find(|row| row.id == id) {
+            Some(row) if row.is_group => self.browse(id, window, cx),
+            Some(_) => self.paste(id, window, cx),
+            None => self.show_error("The selected item no longer exists.", cx),
+        }
+    }
+
+    fn paste(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let result = self
             .history
             .borrow()
-            .formats(row.id)
+            .formats(id)
             .context("Could not read the selected clip")
             .and_then(|formats| {
                 anyhow::ensure!(!formats.is_empty(), "The selected clip no longer exists.");
@@ -278,12 +361,470 @@ impl QuickPaste {
             });
         match result {
             Ok(()) => window.remove_window(),
-            Err(error) => {
-                self.error = Some(format!("{error:#}"));
-                cx.notify();
-            }
+            Err(error) => self.show_error(format!("{error:#}"), cx),
         }
     }
+
+    fn show_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn browse(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let group = if id == ROOT_GROUP_ID {
+            Ok(None)
+        } else {
+            self.history.borrow().group(id)
+        };
+        match group {
+            Ok(None) if id != ROOT_GROUP_ID => self.show_error("The group no longer exists.", cx),
+            Ok(group) => {
+                self.current_group = group;
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.close_panel(window, cx);
+                self.refresh(true, cx);
+            }
+            Err(error) => self.show_error(format!("Could not open group: {error}"), cx),
+        }
+    }
+
+    fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = Panel::Closed;
+        self.error = None;
+        window.focus(&self.input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn toggle_groups(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.panel, Panel::Groups { moving: None, .. }) {
+            self.panel = Panel::Closed;
+            cx.notify();
+        } else {
+            self.show_groups(None, cx);
+        }
+    }
+
+    fn show_groups(&mut self, moving: Option<i64>, cx: &mut Context<Self>) {
+        let result = self.history.borrow().list_groups();
+        match result {
+            Ok(groups) => {
+                self.panel = Panel::Groups { moving, groups };
+                self.error = None;
+                cx.notify();
+            }
+            Err(error) => self.show_error(format!("Could not list groups: {error}"), cx),
+        }
+    }
+
+    fn toggle_sticky(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !self.rows.iter().any(|row| row.id == id && !row.is_group) {
+            return;
+        }
+        let result = self.history.borrow_mut().toggle_sticky(id, self.group_id());
+        match result {
+            Ok(_) => self.refresh(false, cx),
+            Err(error) => self.show_error(format!("Could not change sticky setting: {error}"), cx),
+        }
+    }
+
+    fn choose_group(
+        &mut self,
+        target: i64,
+        moving: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = moving else {
+            self.browse(target, window, cx);
+            return;
+        };
+        let result = self.history.borrow_mut().move_to_group(id, target);
+        self.close_panel(window, cx);
+        match result {
+            Ok(true) => self.refresh(false, cx),
+            Ok(false) => self.show_error("The clip or destination group no longer exists.", cx),
+            Err(error) => self.show_error(format!("Could not move clip: {error}"), cx),
+        }
+    }
+
+    fn edit_group(&mut self, edit: GroupEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let name = match edit {
+            GroupEdit::Create => String::new(),
+            GroupEdit::Rename(id) => {
+                let result = self.history.borrow().group(id);
+                match result {
+                    Ok(Some(group)) => group.name,
+                    Ok(None) => return self.show_error("The group no longer exists.", cx),
+                    Err(error) => {
+                        return self.show_error(format!("Could not open group: {error}"), cx);
+                    }
+                }
+            }
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Group name")
+                .default_value(name)
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.panel = Panel::Name { edit, input };
+        self.error = None;
+        cx.notify();
+    }
+
+    fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Panel::Name { edit, input } = &self.panel else {
+            return;
+        };
+        let name = input.read(cx).value();
+        let name = name.trim();
+        if name.is_empty() {
+            self.show_error("Enter a group name.", cx);
+            return;
+        }
+        let edit = *edit;
+        let result = match edit {
+            GroupEdit::Create => self
+                .history
+                .borrow_mut()
+                .create_group(name, self.group_id())
+                .map(|_| true),
+            GroupEdit::Rename(id) => self.history.borrow_mut().rename_group(id, name),
+        };
+        match result {
+            Ok(true) => {
+                if let GroupEdit::Rename(id) = edit
+                    && let Some(group) = &mut self.current_group
+                    && group.id == id
+                {
+                    group.name = name.into();
+                }
+                self.close_panel(window, cx);
+                self.refresh(false, cx);
+            }
+            Ok(false) => self.show_error("The group no longer exists.", cx),
+            Err(error) => self.show_error(format!("Could not save group: {error}"), cx),
+        }
+    }
+
+    fn delete_group(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.history.borrow_mut().delete_group(id);
+        self.close_panel(window, cx);
+        match result {
+            Ok(true) => {
+                let current = self.history.borrow().group(self.group_id());
+                match current {
+                    Ok(None) if self.current_group.is_some() => {
+                        self.browse(ROOT_GROUP_ID, window, cx)
+                    }
+                    Ok(group) => {
+                        self.current_group = group;
+                        self.refresh(false, cx);
+                    }
+                    Err(error) => {
+                        self.show_error(format!("Could not read current group: {error}"), cx)
+                    }
+                }
+            }
+            Ok(false) => self.show_error("The group no longer exists.", cx),
+            Err(error) => self.show_error(format!("Could not delete group: {error}"), cx),
+        }
+    }
+
+    fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(action, MenuAction::Delete(_)) {
+            self.close_panel(window, cx);
+        }
+        match action {
+            MenuAction::Activate(id) => self.activate(id, window, cx),
+            MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
+            MenuAction::Move(id) => self.show_groups(Some(id), cx),
+            MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
+            MenuAction::Delete(id) => self.delete_group(id, window, cx),
+        }
+    }
+
+    fn context_menu(
+        &self,
+        id: i64,
+        position: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        let actions = if row.is_group {
+            vec![
+                ("Open Group", MenuAction::Activate(id)),
+                ("Rename Group...", MenuAction::Edit(GroupEdit::Rename(id))),
+                ("Delete Group", MenuAction::Delete(id)),
+            ]
+        } else {
+            vec![
+                ("Paste", MenuAction::Activate(id)),
+                (
+                    if row.is_sticky {
+                        "Remove Sticky Setting"
+                    } else {
+                        "Make Top Sticky Clip"
+                    },
+                    MenuAction::Sticky(id),
+                ),
+                ("Move to Group", MenuAction::Move(id)),
+                ("New Group...", MenuAction::Edit(GroupEdit::Create)),
+            ]
+        };
+        let width = px(174.);
+        let height = px(24. * actions.len() as f32 + 2.);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .id("dismiss-context")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("context-menu")
+                        .absolute()
+                        .left(position.x.min(viewport.width - width - px(26.)).max(px(0.)))
+                        .top(
+                            position
+                                .y
+                                .min(viewport.height - height - px(2.))
+                                .max(px(0.)),
+                        )
+                        .w(width)
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(0xaaaaaa))
+                        .shadow_sm()
+                        .occlude()
+                        .children(actions.into_iter().enumerate().map(
+                            |(index, (label, action))| {
+                                button(("context-action", index), label)
+                                    .w_full()
+                                    .justify_start()
+                                    .rounded_none()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.menu_action(action, window, cx)
+                                    }))
+                            },
+                        )),
+                ),
+        )
+    }
+
+    fn group_tree(
+        &self,
+        moving: Option<i64>,
+        groups: &[Group],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let root_available = moving.is_none()
+            || self
+                .rows
+                .iter()
+                .any(|row| Some(row.id) == moving && row.parent_id != ROOT_GROUP_ID);
+        div()
+            .id("group-tree")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom(px(33.))
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(0xaaaaaa))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .bg(rgb(0xe8e8e8))
+                    .border_b_1()
+                    .border_color(rgb(0xcccccc))
+                    .child(div().flex_1().font_weight(FontWeight::BOLD).child(
+                        if moving.is_some() {
+                            "Move to Group"
+                        } else {
+                            "Groups"
+                        },
+                    ))
+                    .when(moving.is_none(), |header| {
+                        header.child(button("tree-new", "+ New Group").on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.edit_group(GroupEdit::Create, window, cx);
+                            },
+                        )))
+                    })
+                    .child(
+                        button("tree-close", "×").on_click(
+                            cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("group-tree-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .when(root_available, |list| {
+                        list.child(
+                            button("tree-root", "-No Group-")
+                                .w_full()
+                                .justify_start()
+                                .when(moving.is_none() && self.current_group.is_none(), |row| {
+                                    row.bg(rgb(0xcccccc))
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.choose_group(ROOT_GROUP_ID, moving, window, cx)
+                                })),
+                        )
+                    })
+                    .when(!root_available && groups.is_empty(), |list| {
+                        list.child(div().p_2().child("No groups yet."))
+                    })
+                    .children(tree_rows(groups).into_iter().map(|(group, depth)| {
+                        let id = group.id;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(px((depth.min(8) * 10) as f32))
+                            .when(moving.is_none() && id == self.group_id(), |row| {
+                                row.bg(rgb(0xcccccc))
+                            })
+                            .child(
+                                button(("tree-group", id as u64), "")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_start()
+                                    .gap_1()
+                                    .child(folder_icon())
+                                    .child(div().min_w_0().truncate().child(group.name.clone()))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.choose_group(id, moving, window, cx)
+                                    })),
+                            )
+                            .when(moving.is_none(), |row| {
+                                row.child(button(("tree-rename", id as u64), "Rename").on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.edit_group(GroupEdit::Rename(id), window, cx)
+                                    }),
+                                ))
+                                .child(
+                                    button(("tree-delete", id as u64), "Delete").on_click(
+                                        cx.listener(move |view, _, window, cx| {
+                                            view.delete_group(id, window, cx)
+                                        }),
+                                    ),
+                                )
+                            })
+                    })),
+            )
+    }
+
+    fn name_bar(
+        &self,
+        input: &Entity<InputState>,
+        edit: GroupEdit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .bg(rgb(0xe8e8e8))
+            .border_b_1()
+            .border_color(rgb(0xcccccc))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(input)
+                        .w_full()
+                        .h(px(25.))
+                        .bg(rgb(0xffffff))
+                        .rounded_none()
+                        .appearance(false),
+                ),
+            )
+            .child(
+                button(
+                    "submit-group-name",
+                    match edit {
+                        GroupEdit::Create => "Create",
+                        GroupEdit::Rename(_) => "Rename",
+                    },
+                )
+                .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
+            )
+            .child(
+                button("cancel-group-name", "Cancel")
+                    .on_click(cx.listener(|view, _, window, cx| view.close_panel(window, cx))),
+            )
+    }
+}
+
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .h(px(24.))
+        .px_2()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_sm()
+        .hover(|style| style.bg(rgb(0xe0e0e0)))
+        .child(label.into())
+}
+
+fn folder_icon() -> Svg {
+    svg()
+        .path(FOLDER_ASSET)
+        .size(px(15.))
+        .flex_shrink_0()
+        .text_color(rgb(0x826322))
+}
+
+fn tree_rows(groups: &[Group]) -> Vec<(&Group, usize)> {
+    let mut children: BTreeMap<i64, Vec<&Group>> = BTreeMap::new();
+    for group in groups {
+        children.entry(group.parent_id).or_default().push(group);
+    }
+    let mut stack = Vec::new();
+    let mut rows = Vec::with_capacity(groups.len());
+    if let Some(roots) = children.remove(&ROOT_GROUP_ID) {
+        stack.extend(roots.into_iter().rev().map(|root| (root, 1)));
+    }
+    while let Some((group, depth)) = stack.pop() {
+        rows.push((group, depth));
+        if let Some(nested) = children.remove(&group.id) {
+            stack.extend(nested.into_iter().rev().map(|child| (child, depth + 1)));
+        }
+    }
+    rows
 }
 
 fn quick_paste_number(index: usize) -> Option<usize> {
@@ -291,7 +832,7 @@ fn quick_paste_number(index: usize) -> Option<usize> {
 }
 
 impl Render for QuickPaste {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let history = div()
             .id("clipboard-history")
             .flex_1()
@@ -303,16 +844,19 @@ impl Render for QuickPaste {
                 list.child(
                     div()
                         .p_2()
-                        .child(if self.input.read(cx).value().is_empty() {
-                            "Copy something to start your clipboard history."
-                        } else {
+                        .child(if !self.input.read(cx).value().is_empty() {
                             "No search results."
+                        } else if self.current_group.is_some() {
+                            "This group is empty."
+                        } else {
+                            "Copy something to start your clipboard history."
                         }),
                 )
             })
             .children(self.rows.iter().enumerate().map(|(index, clip)| {
+                let id = clip.id;
                 div()
-                    .id(("clip", clip.id as u64))
+                    .id(("clip", id as u64))
                     .flex()
                     .h(px(36.))
                     .bg(rgb(if index == self.selected {
@@ -323,11 +867,28 @@ impl Render for QuickPaste {
                         0xf3f3f3
                     }))
                     .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                        view.select(index, cx);
-                        if event.click_count() == 2 {
-                            view.paste(window, cx);
+                        if !matches!(view.panel, Panel::Name { .. }) {
+                            view.select(index, cx);
+                            if event.click_count() == 2 {
+                                view.activate(id, window, cx);
+                            }
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                            if !matches!(view.panel, Panel::Name { .. }) {
+                                view.select(index, cx);
+                                view.panel = Panel::Context {
+                                    id,
+                                    position: event.position,
+                                };
+                            }
+                        }),
+                    )
+                    .when(clip.is_sticky, |row| {
+                        row.border_l_2().border_color(rgb(0x2563eb))
+                    })
                     .when_some(quick_paste_number(index), |row, number| {
                         row.child(
                             div()
@@ -354,12 +915,16 @@ impl Render for QuickPaste {
                                 .object_fit(ObjectFit::Contain),
                         )
                     })
+                    .when(clip.is_group, |row| {
+                        row.items_center().child(div().pl_1().child(folder_icon()))
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .pt(px(1.))
                             .px(px(5.))
+                            .when(clip.is_group, |name| name.font_weight(FontWeight::BOLD))
                             .line_clamp(2)
                             .child(if clip.preview.trim().is_empty() {
                                 "(whitespace)".into()
@@ -367,27 +932,102 @@ impl Render for QuickPaste {
                                 clip.preview.clone()
                             }),
                     )
+                    .when(clip.is_sticky, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .self_center()
+                                .px_1()
+                                .text_size(px(10.))
+                                .text_color(rgb(0x2563eb))
+                                .child("[Pin]"),
+                        )
+                    })
             }));
         let body = div()
+            .relative()
             .min_w_0()
             .flex_1()
             .flex()
             .flex_col()
+            .when_some(self.current_group.as_ref(), |body, group| {
+                let parent = group.parent_id;
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .h(px(27.))
+                        .flex_shrink_0()
+                        .bg(rgb(0xe8e8e8))
+                        .border_b_1()
+                        .border_color(rgb(0xcccccc))
+                        .child(button("group-back", "← Back").on_click(
+                            cx.listener(move |view, _, window, cx| view.browse(parent, window, cx)),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::BOLD)
+                                .child(group.name.clone()),
+                        ),
+                )
+            })
+            .children(match &self.panel {
+                Panel::Name { edit, input } => Some(self.name_bar(input, *edit, cx)),
+                _ => None,
+            })
             .child(history)
             .when_some(self.error.clone(), |body, message| {
                 body.child(div().px_2().text_color(rgb(0xb91c1c)).child(message))
             })
             .child(
-                div().h(px(33.)).flex().items_center().px(px(34.)).child(
-                    Input::new(&self.input)
-                        .w_full()
-                        .h(px(25.))
-                        .bg(rgb(0xffffff))
-                        .rounded_none()
-                        .appearance(false)
-                        .cleanable(true),
-                ),
-            );
+                div()
+                    .h(px(33.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_2()
+                    .pr(px(34.))
+                    .child(
+                        button("toggle-groups", "Groups")
+                            .border_1()
+                            .border_color(rgb(0xb4b4b4))
+                            .when(
+                                matches!(self.panel, Panel::Groups { moving: None, .. }),
+                                |button| button.bg(rgb(0xcccccc)),
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if !matches!(view.panel, Panel::Name { .. }) {
+                                    view.toggle_groups(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.input)
+                                .w_full()
+                                .h(px(25.))
+                                .bg(rgb(0xffffff))
+                                .rounded_none()
+                                .appearance(false)
+                                .cleanable(true),
+                        ),
+                    ),
+            )
+            .children(match &self.panel {
+                Panel::Context { id, position } => {
+                    self.context_menu(*id, *position, window.viewport_size(), cx)
+                }
+                _ => None,
+            })
+            .children(match &self.panel {
+                Panel::Groups { moving, groups } => Some(self.group_tree(*moving, groups, cx)),
+                _ => None,
+            });
         div()
             .size_full()
             .flex()
@@ -446,7 +1086,31 @@ impl Render for QuickPaste {
 
 #[cfg(test)]
 mod tests {
-    use super::quick_paste_number;
+    use super::{Group, ROOT_GROUP_ID, quick_paste_number, tree_rows};
+
+    #[test]
+    fn group_tree_preserves_sibling_order_and_indents_descendants() {
+        let group = |id, name: &str, parent_id| Group {
+            id,
+            name: name.into(),
+            parent_id,
+        };
+        let groups = [
+            group(3, "Alpha", ROOT_GROUP_ID),
+            group(1, "Beta", ROOT_GROUP_ID),
+            group(4, "Nested in Beta", 1),
+            group(5, "Nested in Alpha", 3),
+            group(6, "Deeper", 5),
+        ];
+        assert_eq!(
+            tree_rows(&groups)
+                .into_iter()
+                .map(|(group, depth)| (group.id, depth))
+                .collect::<Vec<_>>(),
+            [(3, 1), (5, 2), (6, 3), (1, 1), (4, 2)],
+        );
+        assert!(tree_rows(&[]).is_empty());
+    }
 
     #[test]
     fn numbers_the_first_ten_rows_one_through_zero() {

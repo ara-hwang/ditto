@@ -139,6 +139,7 @@ impl OptionsState {
         }
         let enable_backups = settings.automatic_backups && !previous.automatic_backups;
         self.listener.update_capture_settings(&settings.capture);
+        self.listener.update_paste_keys(&settings.paste_keys);
         let tray = (settings.quick_paste.show_tray_icon, settings.hotkey);
         self.settings.replace(settings);
         self.palette.set(palette);
@@ -248,7 +249,7 @@ fn paste_shortcut(
     if !formats.is_empty() {
         match destination {
             PasteDestination::Buffer => listener.paste_buffer(target, &formats, lang)?,
-            PasteDestination::Window => listener.paste(target, &formats)?,
+            PasteDestination::Window => listener.paste(target, &formats, lang)?,
             PasteDestination::Clipboard => listener.copy_clip(&formats)?,
         }
         let updated = if move_to_top {
@@ -382,6 +383,7 @@ fn start(cx: &mut App) -> Result<()> {
         &settings.capture,
         &language,
     )?);
+    listener.update_paste_keys(&settings.paste_keys);
     let automatic_backups = settings.automatic_backups;
     let state = Rc::new(OptionsState {
         settings: Rc::new(RefCell::new(settings)),
@@ -1458,7 +1460,8 @@ impl QuickPaste {
                     win32::focus_window(self.target);
                 }
             } else {
-                self.listener.paste(self.target, &formats)?;
+                self.listener
+                    .paste(self.target, &formats, &self.language.borrow())?;
             }
             Ok(formats)
         })();

@@ -1150,6 +1150,118 @@ impl Language {
         self.fallback("Multi-paste in reverse order", "역순으로 다중 붙여넣기")
     }
 
+    pub fn advanced_options(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_General", 2124, "Advanced", "고급")
+    }
+
+    pub fn elevated_paste(&self) -> String {
+        self.fallback(
+            "Elevated privileges to paste into elevated apps",
+            "관리자 권한으로 실행 중인 앱에 붙여넣기",
+        )
+    }
+
+    pub fn elevated_paste_hint(&self) -> String {
+        self.fallback(
+            "Windows asks for consent before Ditto sends keys to an elevated app.",
+            "Ditto가 관리자 권한 앱에 키를 보내기 전에 Windows에서 사용자 동의를 요청합니다.",
+        )
+    }
+
+    pub fn activation_delay(&self) -> String {
+        self.fallback("Activate window delay (ms)", "창 활성화 지연 시간(ms)")
+    }
+
+    pub fn key_down_delay(&self) -> String {
+        self.fallback("Send keys delay (ms)", "키 누르기 유지 시간(ms)")
+    }
+
+    pub fn clipboard_restore_delay(&self) -> String {
+        self.fallback(
+            "Clipboard restore delay after buffer paste (ms)",
+            "버퍼 붙여넣기 후 클립보드 복원 지연 시간(ms)",
+        )
+    }
+
+    pub fn paste_key_sequences(&self) -> String {
+        self.fallback(
+            "Copy, cut and paste key sequences",
+            "복사, 잘라내기 및 붙여넣기 키 시퀀스",
+        )
+    }
+
+    pub fn paste_key_syntax(&self) -> String {
+        self.fallback(
+            "Use ^ for Ctrl, + for Shift, % for Alt and @ for Win, e.g. ^v or +{INSERT}.",
+            "Ctrl은 ^, Shift는 +, Alt는 %, Win은 @로 입력하세요. 예: ^v 또는 +{INSERT}.",
+        )
+    }
+
+    pub fn default_paste_keys(&self) -> String {
+        self.fallback("Default", "기본값")
+    }
+
+    pub fn paste_key_executable(&self) -> String {
+        self.fallback("Executable", "실행 파일")
+    }
+
+    pub fn paste_executable_hint(&self) -> String {
+        self.fallback(
+            "Enter an executable name (e.g. notepad.exe). Empty sequences use the default.",
+            "실행 파일 이름(예: notepad.exe)을 입력하세요. 키 시퀀스를 비워 두면 기본값을 사용합니다.",
+        )
+    }
+
+    pub fn add_paste_executable(&self) -> String {
+        self.fallback("Add executable", "실행 파일 추가")
+    }
+
+    pub fn remove_paste_executable(&self) -> String {
+        self.fallback("Remove", "제거")
+    }
+
+    pub fn paste_executable_error(&self, row: usize) -> String {
+        self.fallback(
+            &format!("Row {row}: enter a unique executable name ending in .exe."),
+            &format!("{row}행: .exe로 끝나는 중복되지 않은 실행 파일 이름을 입력하세요."),
+        )
+    }
+
+    pub fn paste_sequence_error(&self, label: &str, action: &str) -> String {
+        self.fallback(
+            &format!("{label} ({action}): enter a valid key sequence."),
+            &format!("{label} ({action}): 올바른 키 시퀀스를 입력하세요."),
+        )
+    }
+
+    pub fn elevated_paste_disabled(&self) -> String {
+        self.fallback(
+            "Sending keys to elevated apps is disabled in Advanced options.",
+            "고급 옵션에서 관리자 권한 앱으로 키 보내기가 꺼져 있습니다.",
+        )
+    }
+
+    pub fn elevated_paste_cancelled(&self) -> String {
+        self.fallback(
+            "The Windows elevation request was canceled.",
+            "Windows 권한 상승 요청이 취소되었습니다.",
+        )
+    }
+
+    pub fn elevated_paste_failed(&self) -> String {
+        self.fallback(
+            "Ditto could not send keys to the elevated window.",
+            "Ditto가 관리자 권한 창에 키를 보내지 못했습니다.",
+        )
+    }
+
+    pub fn paste_clip_available(&self) -> String {
+        self.fallback(
+            "The clip is on the clipboard.",
+            "클립이 클립보드에 있습니다.",
+        )
+    }
+
     pub fn send_paste_after_selection(&self) -> String {
         self.ui_id_with_ko(
             "Ditto_Options_General",
@@ -1918,6 +2030,23 @@ mod tests {
         assert!(ko.update_order_on_ctrl_c().contains("Ctrl+C"));
         assert!(ko.save_multi_paste().contains("저장"));
         assert!(ko.slugify_separator().contains("구분자"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_advanced_paste_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.advanced_options(), "Advanced");
+        assert!(ko.advanced_options().contains("고급"));
+        assert!(ko.elevated_paste().contains("관리자 권한"));
+        assert!(ko.activation_delay().contains("활성화"));
+        assert!(ko.key_down_delay().contains("유지"));
+        assert!(ko.clipboard_restore_delay().contains("복원"));
+        assert!(ko.paste_executable_hint().contains("실행 파일"));
+        assert!(ko.elevated_paste_cancelled().contains("취소"));
         Ok(())
     }
 

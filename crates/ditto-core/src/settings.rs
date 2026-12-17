@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::{CaptureSettings, MAX_CAPTURE_DELAY_MS};
 use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
+use crate::paste_keys::PasteKeySettings;
 use crate::search::SearchOptions;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -159,6 +160,7 @@ pub struct Settings {
     pub search: SearchOptions,
     pub capture: CaptureSettings,
     pub quick_paste: QuickPasteSettings,
+    pub paste_keys: PasteKeySettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -270,6 +272,7 @@ impl Default for Settings {
             search: SearchOptions::default(),
             capture: CaptureSettings::default(),
             quick_paste: QuickPasteSettings::default(),
+            paste_keys: PasteKeySettings::default(),
         }
     }
 }
@@ -310,6 +313,7 @@ impl Settings {
     }
 
     fn validate(&self) -> io::Result<()> {
+        self.paste_keys.validate()?;
         if !self.hotkey.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -453,6 +457,7 @@ mod tests {
                 show_in_taskbar: true,
                 hide_taskbar_icon_on_close: false,
             },
+            paste_keys: PasteKeySettings::default(),
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

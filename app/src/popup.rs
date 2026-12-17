@@ -268,10 +268,13 @@ fn start(cx: &mut App) -> Result<()> {
                     if state.settings.borrow().automatic_backups {
                         let path = history_path.clone();
                         let directory = state.backup_directory.clone();
-                        let result = background.spawn(async move {
-                            History::open(path)?.backup_daily(&directory, SystemTime::now())
-                                .map_err(anyhow::Error::from)
-                        }).await;
+                        let result = background
+                            .spawn(async move {
+                                History::open(path)?
+                                    .backup_daily(&directory, SystemTime::now())
+                                    .map_err(anyhow::Error::from)
+                            })
+                            .await;
                         if let Err(error) = result {
                             eprintln!("Could not back up clipboard history: {error:#}");
                         }
@@ -308,7 +311,9 @@ fn start(cx: &mut App) -> Result<()> {
                         .await;
                     match result {
                         Ok(message) => win32::report_message(Some(owner), &message, false),
-                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true)
+                        }
                     }
                 }
                 Event::ChooseLegacyDatabase(owner) => {
@@ -337,12 +342,16 @@ fn start(cx: &mut App) -> Result<()> {
                             let _ = sender.try_send(Event::ImportLegacyDatabase(path, Some(owner)));
                         }
                         Ok(None) => {}
-                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true)
+                        }
                     }
                 }
                 Event::ImportLegacyDatabase(source, owner) => {
                     let destination = history_path.clone();
-                    let result = background.spawn(async move { legacy_import::import(&destination, &source) }).await;
+                    let result = background
+                        .spawn(async move { legacy_import::import(&destination, &source) })
+                        .await;
                     match result {
                         Ok(summary) => {
                             if let Some((handle, view)) = &active {
@@ -458,12 +467,15 @@ fn start(cx: &mut App) -> Result<()> {
                                     },
                                     move |window| {
                                         if let Some(owner) = native_window(window) {
-                                            let _ = import_sender.try_send(Event::ChooseLegacyDatabase(owner));
+                                            let _ = import_sender
+                                                .try_send(Event::ChooseLegacyDatabase(owner));
                                         }
                                     },
                                     move |action, window| {
                                         if let Some(owner) = native_window(window) {
-                                            let _ = maintenance_sender.try_send(Event::DatabaseMaintenance(action, owner));
+                                            let _ = maintenance_sender.try_send(
+                                                Event::DatabaseMaintenance(action, owner),
+                                            );
                                         }
                                     },
                                     window,
@@ -710,8 +722,9 @@ impl QuickPaste {
             (lang.quick_paste_title(), lang.search_placeholder())
         };
         window.set_window_title(&title);
-        self.input
-            .update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
     }
 
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {

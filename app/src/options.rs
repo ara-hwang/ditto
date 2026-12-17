@@ -159,8 +159,11 @@ impl OptionsWindow {
             }
         });
 
-        let (choices, selected) =
-            build_theme_choices(&theme_catalog, &language.borrow(), settings.theme.as_deref());
+        let (choices, selected) = build_theme_choices(
+            &theme_catalog,
+            &language.borrow(),
+            settings.theme.as_deref(),
+        );
         let themes = cx.new(|cx| {
             SelectState::new(
                 choices,
@@ -286,10 +289,8 @@ impl OptionsWindow {
                 _ => match shortcut_from_key(key) {
                     Some(hotkey) => self.set_shortcut(hotkey, cx),
                     None => {
-                        self.status = Some((
-                            self.language.borrow().invalid_shortcut_status(),
-                            true,
-                        ));
+                        self.status =
+                            Some((self.language.borrow().invalid_shortcut_status(), true));
                         cx.notify();
                     }
                 },
@@ -334,7 +335,11 @@ impl OptionsWindow {
             &lang.max_clip_size_label(),
             &lang,
         )?;
-        ensure!(settings.hotkey.is_valid(), "{}", lang.invalid_hotkey_error());
+        ensure!(
+            settings.hotkey.is_valid(),
+            "{}",
+            lang.invalid_hotkey_error()
+        );
         Ok(settings)
     }
 
@@ -492,7 +497,12 @@ impl OptionsWindow {
                     .items_center()
                     .gap(px(8.))
                     .child(div().w(px(64.)).child(lang.language_label()))
-                    .child(Select::new(&self.languages).id("language").small().w(px(180.)))
+                    .child(
+                        Select::new(&self.languages)
+                            .id("language")
+                            .small()
+                            .w(px(180.)),
+                    )
                     .child(
                         dialog_button("about-language", lang.about_language(), cx).on_click(
                             cx.listener(|view, _, window, cx| {
@@ -641,12 +651,7 @@ impl Render for OptionsWindow {
                     .items_end()
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
-                    .child(self.render_tab(
-                        Tab::Shortcuts,
-                        "shortcuts",
-                        lang.tab_shortcuts(),
-                        cx,
-                    ))
+                    .child(self.render_tab(Tab::Shortcuts, "shortcuts", lang.tab_shortcuts(), cx))
                     .child(self.render_tab(Tab::Database, "database", lang.tab_database(), cx)),
             )
             .child(
@@ -837,15 +842,16 @@ fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{shortcut_from_key, whole_number};
+    use super::{Language, shortcut_from_key, whole_number};
     use gpui_kit::Keystroke;
 
     #[test]
     fn validates_history_limits() {
-        assert_eq!(whole_number("500", "Maximum").unwrap(), 500);
-        assert_eq!(whole_number("0", "Maximum").unwrap(), 0);
+        let language = Language::default();
+        assert_eq!(whole_number("500", "Maximum", &language).unwrap(), 500);
+        assert_eq!(whole_number("0", "Maximum", &language).unwrap(), 0);
         for input in ["", "-1", "1.5", "4294967296"] {
-            assert!(whole_number(input, "Maximum").is_err());
+            assert!(whole_number(input, "Maximum", &language).is_err());
         }
     }
 

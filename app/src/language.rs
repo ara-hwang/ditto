@@ -75,7 +75,6 @@ pub struct Language {
 
 #[derive(Clone)]
 pub struct Languages {
-    pub user_directory: PathBuf,
     directories: Vec<PathBuf>,
 }
 
@@ -86,11 +85,8 @@ impl Languages {
             .and_then(|path| path.parent().map(|parent| parent.join("Language")))
             .into_iter()
             .collect::<Vec<_>>();
-        directories.push(user_directory.clone());
-        Self {
-            user_directory,
-            directories,
-        }
+        directories.push(user_directory);
+        Self { directories }
     }
 
     fn files(&self) -> BTreeMap<String, PathBuf> {
@@ -284,7 +280,7 @@ impl Language {
 
     fn ui_string(&self, id: &str, default: &str) -> String {
         self.string_table(id)
-            .map(|value| strip_mnemonic(value))
+            .map(strip_mnemonic)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| default.to_owned())
     }
@@ -313,10 +309,7 @@ impl Language {
     }
 
     pub fn tray_import_legacy(&self) -> String {
-        self.fallback(
-            "Import Legacy Database...",
-            "기존 데이터베이스 가져오기...",
-        )
+        self.fallback("Import Legacy Database...", "기존 데이터베이스 가져오기...")
     }
 
     pub fn tray_quit(&self) -> String {
@@ -372,7 +365,11 @@ impl Language {
     }
 
     pub fn groups(&self) -> String {
-        self.ui_english("Ditto_Right_Click_Menu", "Groups", &self.ui_string("GroupsTooltip", "Groups"))
+        self.ui_english(
+            "Ditto_Right_Click_Menu",
+            "Groups",
+            &self.ui_string("GroupsTooltip", "Groups"),
+        )
     }
 
     pub fn move_to_group(&self) -> String {
@@ -680,11 +677,7 @@ impl Language {
     }
 
     pub fn max_clip_size_bytes(&self) -> String {
-        let base = self.ui_id(
-            "Ditto_Options_General",
-            2046,
-            "Maximum clip size in bytes",
-        );
+        let base = self.ui_id("Ditto_Options_General", 2046, "Maximum clip size in bytes");
         if self.is_korean() {
             format!("{base} (0 = 제한 없음)")
         } else {
@@ -746,7 +739,10 @@ impl Language {
 
     pub fn database_backup_created(&self, destination: &std::path::Path) -> String {
         if self.is_korean() {
-            format!("데이터베이스 백업이 생성되었습니다:\n\n{}", destination.display())
+            format!(
+                "데이터베이스 백업이 생성되었습니다:\n\n{}",
+                destination.display()
+            )
         } else {
             format!("Database backup created:\n\n{}", destination.display())
         }
@@ -796,10 +792,7 @@ impl Language {
     }
 
     pub fn multi_paste_reverse(&self) -> String {
-        self.fallback(
-            "Multi-paste in reverse order",
-            "역순으로 다중 붙여넣기",
-        )
+        self.fallback("Multi-paste in reverse order", "역순으로 다중 붙여넣기")
     }
 
     pub fn language_label(&self) -> String {
@@ -837,10 +830,7 @@ impl Language {
     }
 
     pub fn import_legacy_database(&self) -> String {
-        self.fallback(
-            "Import Legacy Database...",
-            "기존 데이터베이스 가져오기...",
-        )
+        self.fallback("Import Legacy Database...", "기존 데이터베이스 가져오기...")
     }
 
     pub fn activate_ditto(&self) -> String {
@@ -1171,7 +1161,10 @@ mod tests {
         assert_eq!(custom.search_placeholder(), "Line1\nLine2");
         assert!(languages.load(Some("Broken")).is_err());
         assert!(languages.load(Some("NonExistent")).is_err());
-        assert_eq!(languages.load_or_default(Some("NonExistent")).header.name, "English");
+        assert_eq!(
+            languages.load_or_default(Some("NonExistent")).header.name,
+            "English"
+        );
         Ok(())
     }
 }

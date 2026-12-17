@@ -1248,6 +1248,7 @@ dependencies = [
  "async-channel",
  "ditto-core",
  "gpui-kit",
+ "image",
  "raw-window-handle",
  "windows 0.101.0",
 ]

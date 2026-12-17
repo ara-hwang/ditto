@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod popup;
 #[cfg(windows)]
+mod preview;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use ditto_core::{Clip, History};
@@ -11,6 +12,7 @@ use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
+use crate::preview;
 use crate::win32::{self, Event, Listener};
 
 const MATCH_LIMIT: u32 = 50;
@@ -56,8 +58,14 @@ fn start(cx: &mut App) -> Result<()> {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         while let Ok(event) = receiver.recv().await {
             match event {
-                Event::Clipboard(text) => {
-                    if let Err(error) = history.borrow_mut().capture(&text) {
+                Event::Clipboard(formats) => {
+                    let description = preview::description(&formats);
+                    let thumbnail = preview::thumbnail(&formats);
+                    if let Err(error) = history.borrow_mut().capture_formats(
+                        &formats,
+                        &description,
+                        thumbnail.as_deref(),
+                    ) {
                         eprintln!("Could not save clipboard history: {error}");
                     }
                     if let Some((handle, view)) = &active {
@@ -139,12 +147,30 @@ struct QuickPaste {
     listener: Rc<Listener>,
     target: HWND,
     input: Entity<InputState>,
-    rows: Vec<Clip>,
+    rows: Vec<HistoryRow>,
     selected: usize,
     scroll: ScrollHandle,
     error: Option<String>,
     _input_events: Subscription,
     _keys: Subscription,
+}
+
+struct HistoryRow {
+    id: i64,
+    preview: String,
+    thumbnail: Option<Arc<Image>>,
+}
+
+impl From<Clip> for HistoryRow {
+    fn from(clip: Clip) -> Self {
+        Self {
+            id: clip.id,
+            preview: clip.preview,
+            thumbnail: clip
+                .thumbnail
+                .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+        }
+    }
 }
 
 impl QuickPaste {
@@ -186,7 +212,7 @@ impl QuickPaste {
     }
 
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {
-        let selected_id = self.rows.get(self.selected).map(|clip| clip.id);
+        let selected_id = self.rows.get(self.selected).map(|row| row.id);
         let query = self.input.read(cx).value();
         match self.history.borrow().search(&query, MATCH_LIMIT) {
             Ok(rows) => {
@@ -197,7 +223,7 @@ impl QuickPaste {
                         .position(|clip| Some(clip.id) == selected_id)
                         .unwrap_or(0)
                 };
-                self.rows = rows;
+                self.rows = rows.into_iter().map(HistoryRow::from).collect();
                 self.error = None;
             }
             Err(error) => {
@@ -238,17 +264,17 @@ impl QuickPaste {
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(clip) = self.rows.get(self.selected) else {
+        let Some(row) = self.rows.get(self.selected) else {
             return;
         };
         let result = self
             .history
             .borrow()
-            .text(clip.id)
+            .formats(row.id)
             .context("Could not read the selected clip")
-            .and_then(|text| {
-                let text = text.context("The selected clip no longer exists.")?;
-                self.listener.paste(self.target, &text)
+            .and_then(|formats| {
+                anyhow::ensure!(!formats.is_empty(), "The selected clip no longer exists.");
+                self.listener.paste(self.target, &formats)
             });
         match result {
             Ok(()) => window.remove_window(),
@@ -278,7 +304,7 @@ impl Render for QuickPaste {
                     div()
                         .p_2()
                         .child(if self.input.read(cx).value().is_empty() {
-                            "Copy some text to start your clipboard history."
+                            "Copy something to start your clipboard history."
                         } else {
                             "No search results."
                         }),
@@ -317,6 +343,15 @@ impl Render for QuickPaste {
                                 .line_height(px(9.))
                                 .text_color(rgb(0xb4b4b4))
                                 .child(number.to_string()),
+                        )
+                    })
+                    .when_some(clip.thumbnail.clone(), |row, thumbnail| {
+                        row.child(
+                            img(thumbnail)
+                                .w(px(68.))
+                                .h(px(34.))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
                         )
                     })
                     .child(

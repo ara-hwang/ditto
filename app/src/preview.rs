@@ -1,0 +1,168 @@
+use std::io::Cursor;
+
+use ditto_core::{Format, Formats};
+use image::codecs::{bmp::BmpDecoder, png::PngDecoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+pub fn description(formats: &Formats) -> String {
+    if let Some(text) = formats.get(&Format::UnicodeText) {
+        return String::from_utf8_lossy(text).into_owned();
+    }
+    if let Some(files) = formats.get(&Format::FileDrop)
+        && let Some(description) = describe_files(files)
+    {
+        return description;
+    }
+    formats
+        .first_key_value()
+        .map_or_else(String::new, |(format, _)| format.name().into())
+}
+
+fn describe_files(data: &[u8]) -> Option<String> {
+    let offset = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let wide = data.get(16..20)? != [0; 4];
+    if offset < 20 {
+        return None;
+    }
+    let files = data.get(offset..)?;
+    let paths: Vec<_> = if wide {
+        let units: Vec<_> = files
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        units
+            .split(|&unit| unit == 0)
+            .take_while(|path| !path.is_empty())
+            .take(5)
+            .map(String::from_utf16_lossy)
+            .collect()
+    } else {
+        files
+            .split(|&byte| byte == 0)
+            .take_while(|path| !path.is_empty())
+            .take(5)
+            .filter_map(decode_ansi_path)
+            .collect()
+    };
+    let mut paths = paths.into_iter().peekable();
+    let first = paths.next()?;
+    let mut description = if paths.peek().is_some() {
+        String::from("Copied Files - ")
+    } else {
+        String::from("Copied File - ")
+    };
+    for path in std::iter::once(first).chain(paths) {
+        let filename = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        description.push_str(filename);
+        description.push_str(" - ");
+        description.push_str(&path);
+        description.push('\n');
+    }
+    Some(description)
+}
+
+fn decode_ansi_path(bytes: &[u8]) -> Option<String> {
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS::default();
+    let count = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, None) };
+    if count <= 0 {
+        return None;
+    }
+    let mut units = vec![0; count as usize];
+    let count = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut units)) };
+    (count > 0).then(|| String::from_utf16_lossy(&units[..count as usize]))
+}
+
+pub fn thumbnail(formats: &Formats) -> Option<Vec<u8>> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    let image = formats
+        .get(&Format::Dib)
+        .and_then(|bytes| {
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes)).ok()?;
+            decoder.set_limits(limits.clone()).ok()?;
+            decode(decoder, &limits)
+        })
+        .or_else(|| {
+            let bytes = formats.get(&Format::Png)?;
+            let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits.clone()).ok()?;
+            decode(decoder, &limits)
+        })?;
+    let mut output = Cursor::new(Vec::new());
+    image
+        .thumbnail(128, 64)
+        .write_to(&mut output, ImageFormat::Png)
+        .ok()?;
+    Some(output.into_inner())
+}
+
+fn decode(decoder: impl ImageDecoder, limits: &Limits) -> Option<DynamicImage> {
+    if decoder.total_bytes() > limits.max_alloc? {
+        return None;
+    }
+    DynamicImage::from_decoder(decoder).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_text_and_formats_like_ditto() {
+        for format in [Format::Html, Format::Rtf] {
+            let mut formats = Formats::from([(format, b"raw clipboard bytes".to_vec())]);
+            assert_eq!(description(&formats), format.name());
+            formats.insert(Format::UnicodeText, b"plain description".to_vec());
+            assert_eq!(description(&formats), "plain description");
+        }
+    }
+
+    #[test]
+    fn shows_file_names_and_paths_for_unicode_and_ansi_drops() {
+        let mut data = vec![0; 20];
+        data[0] = 20;
+        data[16] = 1;
+        data.extend(
+            "C:\\one\\첫째.txt\0D:\\two\\🚀.png\0\0ignored"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert_eq!(
+            describe_files(&data).as_deref(),
+            Some("Copied Files - 첫째.txt - C:\\one\\첫째.txt\n🚀.png - D:\\two\\🚀.png\n")
+        );
+        data.truncate(20);
+        data[16] = 0;
+        data.extend_from_slice(b"C:\\abc.txt\0\0");
+        assert_eq!(
+            describe_files(&data).as_deref(),
+            Some("Copied File - abc.txt - C:\\abc.txt\n")
+        );
+        data[0] = 8;
+        assert_eq!(describe_files(&data), None);
+    }
+
+    #[test]
+    fn decodes_packed_dib_and_falls_back_to_png() {
+        let mut dib = vec![0; 40];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 24;
+        dib.extend_from_slice(&[0, 0, 255, 0]);
+        let mut formats = Formats::from([(Format::Dib, dib)]);
+        let preview = thumbnail(&formats).unwrap();
+        let decoded = image::load_from_memory(&preview).unwrap().into_rgb8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+
+        formats.insert(Format::Dib, vec![0]);
+        assert!(thumbnail(&formats).is_none());
+        formats.insert(Format::Png, preview.clone());
+        assert_eq!(thumbnail(&formats), Some(preview));
+    }
+}

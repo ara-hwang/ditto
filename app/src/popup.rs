@@ -19,11 +19,12 @@ use windows::Win32::Foundation::HWND;
 
 use crate::clip_editor::{ClipEditor, Draft};
 use crate::description_window::DescriptionWindow;
+use crate::language::{Language, Languages};
 use crate::options::{DatabaseAction, OptionsWindow};
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
-use crate::win32::{self, Event, Listener};
+use crate::win32::{self, Event, Listener, TrayLabels};
 use crate::{legacy_import, preview};
 
 const MATCH_LIMIT: u32 = 50;
@@ -61,10 +62,21 @@ struct OptionsState {
     settings: Rc<RefCell<Settings>>,
     themes: Themes,
     palette: Rc<Cell<Palette>>,
+    languages: Languages,
+    language: Rc<RefCell<Language>>,
     path: PathBuf,
     backup_directory: PathBuf,
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
+}
+
+fn tray_labels(language: &Language) -> TrayLabels {
+    TrayLabels {
+        show_quick_paste: language.tray_show_quick_paste(),
+        options: language.tray_options(),
+        import_legacy: language.tray_import_legacy(),
+        quit: language.tray_quit(),
+    }
 }
 
 impl OptionsState {
@@ -85,6 +97,7 @@ impl OptionsState {
         settings.search = previous.search;
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
+        let language = self.languages.load(settings.language.as_deref())?;
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
         self.listener.update_hotkey(settings.hotkey)?;
         if startup_changed
@@ -111,6 +124,8 @@ impl OptionsState {
         let enable_backups = settings.automatic_backups && !previous.automatic_backups;
         self.settings.replace(settings);
         self.palette.set(palette);
+        self.listener.update_tray_labels(tray_labels(&language));
+        self.language.replace(language);
         if enable_backups {
             self.history
                 .borrow()
@@ -150,17 +165,25 @@ fn start(cx: &mut App) -> Result<()> {
     let palette = themes
         .load(settings.theme.as_deref(), dark, accent)
         .unwrap_or_default();
+    let languages = Languages::new(directory.join("Language"));
+    let language = languages.load_or_default(settings.language.as_deref());
     let history_path = directory.join("history.sqlite3");
     let history = Rc::new(RefCell::new(
         History::open(&history_path).context("Could not open Ditto history")?,
     ));
     let (sender, receiver) = async_channel::unbounded();
-    let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
+    let listener = Rc::new(Listener::new(
+        sender.clone(),
+        settings.hotkey,
+        tray_labels(&language),
+    )?);
     let automatic_backups = settings.automatic_backups;
     let state = Rc::new(OptionsState {
         settings: Rc::new(RefCell::new(settings)),
         themes,
         palette: Rc::new(Cell::new(palette)),
+        languages,
+        language: Rc::new(RefCell::new(language)),
         path,
         backup_directory: directory.join("Backups"),
         history,
@@ -185,6 +208,7 @@ fn start(cx: &mut App) -> Result<()> {
         &directory,
         legacy_database,
         &state.history.borrow(),
+        state.language.clone(),
         sender.clone(),
         cx,
     ) {
@@ -244,10 +268,13 @@ fn start(cx: &mut App) -> Result<()> {
                     if state.settings.borrow().automatic_backups {
                         let path = history_path.clone();
                         let directory = state.backup_directory.clone();
-                        let result = background.spawn(async move {
-                            History::open(path)?.backup_daily(&directory, SystemTime::now())
-                                .map_err(anyhow::Error::from)
-                        }).await;
+                        let result = background
+                            .spawn(async move {
+                                History::open(path)?
+                                    .backup_daily(&directory, SystemTime::now())
+                                    .map_err(anyhow::Error::from)
+                            })
+                            .await;
                         if let Err(error) = result {
                             eprintln!("Could not back up clipboard history: {error:#}");
                         }
@@ -262,7 +289,11 @@ fn start(cx: &mut App) -> Result<()> {
                 }
                 Event::DatabaseMaintenance(action, owner) => {
                     let destination = if matches!(action, DatabaseAction::Backup) {
-                        match win32::choose_backup_destination(owner) {
+                        let (title, filter) = {
+                            let lang = state.language.borrow();
+                            (lang.backup_picker_title(), lang.file_filter_sqlite_backup())
+                        };
+                        match win32::choose_backup_destination(owner, &title, &filter) {
                             Ok(Some(path)) => Some(path),
                             Ok(None) => continue,
                             Err(error) => {
@@ -274,26 +305,53 @@ fn start(cx: &mut App) -> Result<()> {
                         None
                     };
                     let path = history_path.clone();
-                    let result = background.spawn(async move { maintain_database(&path, action, destination) }).await;
+                    let lang = state.language.borrow().clone();
+                    let result = background
+                        .spawn(async move { maintain_database(&path, action, destination, &lang) })
+                        .await;
                     match result {
                         Ok(message) => win32::report_message(Some(owner), &message, false),
-                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true)
+                        }
                     }
                 }
                 Event::ChooseLegacyDatabase(owner) => {
                     let default = (!portable).then(default_legacy_database).flatten();
-                    let folder = if portable { Some(directory.as_path()) } else { default.as_deref().and_then(Path::parent) };
-                    match win32::choose_legacy_database(owner, folder) {
+                    let folder = if portable {
+                        Some(directory.as_path())
+                    } else {
+                        default.as_deref().and_then(Path::parent)
+                    };
+                    let (title, filter_ditto, filter_all) = {
+                        let lang = state.language.borrow();
+                        (
+                            lang.import_legacy_title(),
+                            lang.file_filter_ditto_db(),
+                            lang.file_filter_all(),
+                        )
+                    };
+                    match win32::choose_legacy_database(
+                        owner,
+                        folder,
+                        &title,
+                        &filter_ditto,
+                        &filter_all,
+                    ) {
                         Ok(Some(path)) => {
                             let _ = sender.try_send(Event::ImportLegacyDatabase(path, Some(owner)));
                         }
                         Ok(None) => {}
-                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true)
+                        }
                     }
                 }
                 Event::ImportLegacyDatabase(source, owner) => {
                     let destination = history_path.clone();
-                    let result = background.spawn(async move { legacy_import::import(&destination, &source) }).await;
+                    let result = background
+                        .spawn(async move { legacy_import::import(&destination, &source) })
+                        .await;
                     match result {
                         Ok(summary) => {
                             if let Some((handle, view)) = &active {
@@ -301,18 +359,23 @@ fn start(cx: &mut App) -> Result<()> {
                                     let _ = view.update(cx, |view, cx| view.refresh(false, cx));
                                 });
                             }
-                            win32::report_message(owner, &format!(
-                                "Import complete.\n\nClips imported: {}\nGroups imported: {}\nDuplicate clips skipped: {}",
-                                summary.clips, summary.groups, summary.duplicates
-                            ), false);
+                            let message = state.language.borrow().import_complete(
+                                summary.clips,
+                                summary.groups,
+                                summary.duplicates,
+                            );
+                            win32::report_message(owner, &message, false);
                         }
                         Err(error) => win32::report_message(owner, &format!("{error:#}"), true),
                     }
                 }
                 Event::Clipboard(_) | Event::HistoryChanged => {
                     if let Some((handle, view)) = &active {
-                        let _ = handle.update(cx, |_, _, cx| {
-                            let _ = view.update(cx, |view, cx| view.refresh(false, cx));
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.sync_language(window, cx);
+                                view.refresh(false, cx);
+                            });
                         });
                     }
                 }
@@ -331,6 +394,7 @@ fn start(cx: &mut App) -> Result<()> {
 
                     let popup_state = state.clone();
                     let events = sender.clone();
+                    let language = state.language.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
@@ -342,10 +406,8 @@ fn start(cx: &mut App) -> Result<()> {
                             ..Default::default()
                         };
                         gpui_kit::open_window(options, cx, move |window, cx| {
-                            window.set_window_title("Ditto Quick Paste");
-                            cx.new(|cx| {
-                                QuickPaste::new(&popup_state, (target, events), window, cx)
-                            })
+                            window.set_window_title(&language.borrow().quick_paste_title());
+                            cx.new(|cx| QuickPaste::new(&popup_state, (target, events), window, cx))
                         })
                     });
                     match task.await {
@@ -380,7 +442,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let import_sender = sender.clone();
                     let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(460.), px(410.)), cx);
+                        let bounds = Bounds::centered(None, size(px(480.), px(440.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -389,11 +451,13 @@ fn start(cx: &mut App) -> Result<()> {
                             ..Default::default()
                         };
                         gpui_kit::open_window(window_options, cx, move |window, cx| {
-                            window.set_window_title("Ditto Options");
+                            window.set_window_title(&state.language.borrow().options_title());
                             cx.new(|cx| {
                                 OptionsWindow::new(
                                     settings,
                                     state.themes.clone(),
+                                    state.languages.clone(),
+                                    state.language.clone(),
                                     move |settings| {
                                         let result = state.apply(settings);
                                         let _ = sender.try_send(Event::HistoryChanged);
@@ -401,12 +465,15 @@ fn start(cx: &mut App) -> Result<()> {
                                     },
                                     move |window| {
                                         if let Some(owner) = native_window(window) {
-                                            let _ = import_sender.try_send(Event::ChooseLegacyDatabase(owner));
+                                            let _ = import_sender
+                                                .try_send(Event::ChooseLegacyDatabase(owner));
                                         }
                                     },
                                     move |action, window| {
                                         if let Some(owner) = native_window(window) {
-                                            let _ = maintenance_sender.try_send(Event::DatabaseMaintenance(action, owner));
+                                            let _ = maintenance_sender.try_send(
+                                                Event::DatabaseMaintenance(action, owner),
+                                            );
                                         }
                                     },
                                     window,
@@ -447,6 +514,7 @@ fn maintain_database(
     path: &Path,
     action: DatabaseAction,
     destination: Option<PathBuf>,
+    language: &Language,
 ) -> Result<String> {
     let mut history = History::open(path).context("Could not open Ditto history")?;
     match action {
@@ -455,20 +523,17 @@ fn maintain_database(
             history
                 .backup_to(&destination)
                 .context("Could not back up the database. Choose a new file name if the file already exists.")?;
-            Ok(format!(
-                "Database backup created:\n\n{}",
-                destination.display()
-            ))
+            Ok(language.database_backup_created(&destination))
         }
         DatabaseAction::Compact => {
             history
                 .compact()
                 .context("Could not compact the database")?;
-            Ok("Database compacted.".into())
+            Ok(language.database_compacted())
         }
         DatabaseAction::Repair => {
             history.repair().context("Could not repair the database")?;
-            Ok("Database indexes rebuilt and integrity checks passed.".into())
+            Ok(language.database_repaired())
         }
     }
 }
@@ -487,6 +552,7 @@ struct QuickPaste {
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
     palette: Rc<Cell<Palette>>,
+    language: Rc<RefCell<Language>>,
     target: HWND,
     events: async_channel::Sender<Event>,
     input: Entity<InputState>,
@@ -583,13 +649,15 @@ impl From<Clip> for HistoryRow {
 }
 
 impl QuickPaste {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         state: &OptionsState,
         (target, events): (HWND, async_channel::Sender<Event>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let placeholder = state.language.borrow().search_placeholder();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |view, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 view.refresh(true, cx);
@@ -620,6 +688,7 @@ impl QuickPaste {
             history: state.history.clone(),
             listener: state.listener.clone(),
             palette: state.palette.clone(),
+            language: state.language.clone(),
             target,
             events,
             input,
@@ -645,6 +714,17 @@ impl QuickPaste {
         view
     }
 
+    fn sync_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, placeholder) = {
+            let lang = self.language.borrow();
+            (lang.quick_paste_title(), lang.search_placeholder())
+        };
+        window.set_window_title(&title);
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+    }
+
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {
         if reset {
             self.all_loaded = false;
@@ -663,7 +743,7 @@ impl QuickPaste {
             }
             Err(error) => {
                 self.rows.clear();
-                self.error = Some(format!("Could not search clipboard history: {error}"));
+                self.error = Some(self.language.borrow().err_read_history(&error));
             }
         }
         self.selection.refresh(&previous, &self.row_ids(), reset);
@@ -714,7 +794,8 @@ impl QuickPaste {
                 SearchAction::Starred => unreachable!(),
             }
             if let Err(error) = settings.save(&self.settings_path) {
-                self.show_error(format!("Could not save search settings: {error}"), cx);
+                let message = self.language.borrow().err_save_search_settings(&error);
+                self.show_error(message, cx);
                 return;
             }
             self.settings.replace(settings);
@@ -832,7 +913,8 @@ impl QuickPaste {
                 cx.notify();
             }
             Err(error) => {
-                self.show_error(format!("Could not select clipboard history: {error}"), cx)
+                let message = self.language.borrow().err_select_history(&error);
+                self.show_error(message, cx);
             }
         }
     }
@@ -891,7 +973,8 @@ impl QuickPaste {
             let formats = paste::prepare(clips, mode, &self.settings.borrow())?;
             anyhow::ensure!(
                 !formats.is_empty(),
-                "The selected clips have no data for this paste mode."
+                "{}",
+                self.language.borrow().err_no_data_for_paste_mode()
             );
             self.listener.paste(self.target, &formats)
         })();
@@ -949,13 +1032,15 @@ impl QuickPaste {
                 Ok(drafts) => {
                     let drafts: Vec<_> = drafts.into_iter().flatten().collect();
                     if drafts.is_empty() {
-                        self.show_error("The selected clips do not contain editable text.", cx);
+                        let message = self.language.borrow().no_editable_text();
+                        self.show_error(message, cx);
                         return;
                     }
                     drafts
                 }
                 Err(error) => {
-                    self.show_error(format!("Could not open the selected clips: {error}"), cx);
+                    let message = self.language.borrow().open_selected_clips_error(&error);
+                    self.show_error(message, cx);
                     return;
                 }
             }
@@ -968,6 +1053,7 @@ impl QuickPaste {
             self.events.clone(),
             self.group_id(),
             self.palette.get(),
+            self.language.clone(),
             drafts,
             cx,
         );
@@ -980,7 +1066,8 @@ impl QuickPaste {
             }
             Err(error) => {
                 let _ = view.update(cx, |view, cx| {
-                    view.show_error(format!("Could not open the clip editor: {error}"), cx)
+                    let message = view.language.borrow().open_clip_editor_error(&error);
+                    view.show_error(message, cx)
                 });
             }
         })
@@ -1001,7 +1088,8 @@ impl QuickPaste {
         match result {
             Ok(content) => Some(content),
             Err(error) => {
-                self.show_error(format!("Could not read clip description: {error}"), cx);
+                let message = self.language.borrow().read_clip_description_error(&error);
+                self.show_error(message, cx);
                 None
             }
         }
@@ -1041,6 +1129,7 @@ impl QuickPaste {
         let task = DescriptionWindow::open(
             content,
             self.palette.get(),
+            self.language.clone(),
             query,
             anchor,
             navigate,
@@ -1062,10 +1151,8 @@ impl QuickPaste {
             Err(error) => {
                 let _ = view.update(cx, |view, cx| {
                     view.opening_description = false;
-                    view.show_error(
-                        format!("Could not open the description window: {error}"),
-                        cx,
-                    );
+                    let message = view.language.borrow().open_description_window_error(&error);
+                    view.show_error(message, cx);
                 });
             }
         })
@@ -1147,7 +1234,10 @@ impl QuickPaste {
             self.history.borrow().group(id)
         };
         match group {
-            Ok(None) if id != ROOT_GROUP_ID => self.show_error("The group no longer exists.", cx),
+            Ok(None) if id != ROOT_GROUP_ID => {
+                let message = self.language.borrow().err_group_not_found();
+                self.show_error(message, cx);
+            }
             Ok(group) => {
                 self.current_group = group;
                 self.starred_only = false;
@@ -1156,7 +1246,10 @@ impl QuickPaste {
                 self.close_panel(window, cx);
                 self.refresh(true, cx);
             }
-            Err(error) => self.show_error(format!("Could not open group: {error}"), cx),
+            Err(error) => {
+                let message = self.language.borrow().err_open_group(&error);
+                self.show_error(message, cx);
+            }
         }
     }
 
@@ -1186,7 +1279,10 @@ impl QuickPaste {
                 self.error = None;
                 cx.notify();
             }
-            Err(error) => self.show_error(format!("Could not list groups: {error}"), cx),
+            Err(error) => {
+                let message = self.language.borrow().err_list_groups(&error);
+                self.show_error(message, cx);
+            }
         }
     }
 
@@ -1197,7 +1293,10 @@ impl QuickPaste {
         let result = self.history.borrow_mut().toggle_sticky(id, self.group_id());
         match result {
             Ok(_) => self.refresh(false, cx),
-            Err(error) => self.show_error(format!("Could not change sticky setting: {error}"), cx),
+            Err(error) => {
+                let message = self.language.borrow().err_toggle_sticky(&error);
+                self.show_error(message, cx);
+            }
         }
     }
 
@@ -1216,8 +1315,14 @@ impl QuickPaste {
         self.close_panel(window, cx);
         match result {
             Ok(true) => self.refresh(false, cx),
-            Ok(false) => self.show_error("The clip or destination group no longer exists.", cx),
-            Err(error) => self.show_error(format!("Could not move clip: {error}"), cx),
+            Ok(false) => {
+                let message = self.language.borrow().err_move_missing();
+                self.show_error(message, cx);
+            }
+            Err(error) => {
+                let message = self.language.borrow().err_move_clip(&error);
+                self.show_error(message, cx);
+            }
         }
     }
 
@@ -1228,9 +1333,13 @@ impl QuickPaste {
                 let result = self.history.borrow().group(id);
                 match result {
                     Ok(Some(group)) => group.name,
-                    Ok(None) => return self.show_error("The group no longer exists.", cx),
+                    Ok(None) => {
+                        let message = self.language.borrow().err_group_not_found();
+                        return self.show_error(message, cx);
+                    }
                     Err(error) => {
-                        return self.show_error(format!("Could not open group: {error}"), cx);
+                        let message = self.language.borrow().err_open_group(&error);
+                        return self.show_error(message, cx);
                     }
                 }
             }
@@ -1238,21 +1347,28 @@ impl QuickPaste {
                 let result = self.history.borrow().clip_search_metadata(id);
                 match result {
                     Ok(Some((_, text))) => text.unwrap_or_default(),
-                    Ok(None) => return self.show_error("The clip no longer exists.", cx),
+                    Ok(None) => {
+                        let message = self.language.borrow().err_clip_not_found();
+                        return self.show_error(message, cx);
+                    }
                     Err(error) => {
-                        return self
-                            .show_error(format!("Could not read Quick Paste text: {error}"), cx);
+                        let message = self.language.borrow().err_read_quick_paste_text(&error);
+                        return self.show_error(message, cx);
                     }
                 }
             }
         };
+        let placeholder = {
+            let lang = self.language.borrow();
+            if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                lang.quick_paste_text()
+            } else {
+                lang.group_name_placeholder()
+            }
+        };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(if matches!(edit, GroupEdit::QuickPasteText(_)) {
-                    "Quick Paste Text"
-                } else {
-                    "Group name"
-                })
+                .placeholder(placeholder)
                 .default_value(name)
         });
         window.focus(&input.read(cx).focus_handle(cx), cx);
@@ -1268,7 +1384,8 @@ impl QuickPaste {
         let name = input.read(cx).value();
         let name = name.trim();
         if name.is_empty() && !matches!(edit, GroupEdit::QuickPasteText(_)) {
-            self.show_error("Enter a group name.", cx);
+            let message = self.language.borrow().err_enter_group_name();
+            self.show_error(message, cx);
             return;
         }
         let edit = *edit;
@@ -1296,14 +1413,20 @@ impl QuickPaste {
                 self.close_panel(window, cx);
                 self.refresh(false, cx);
             }
-            Ok(false) => self.show_error("The group no longer exists.", cx),
+            Ok(false) => {
+                let message = self.language.borrow().err_group_not_found();
+                self.show_error(message, cx);
+            }
             Err(error) => {
-                let what = if matches!(edit, GroupEdit::QuickPasteText(_)) {
-                    "Quick Paste text"
-                } else {
-                    "group"
+                let message = {
+                    let lang = self.language.borrow();
+                    if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                        lang.err_save_quick_paste_text(&error)
+                    } else {
+                        lang.err_save_group(&error)
+                    }
                 };
-                self.show_error(format!("Could not save {what}: {error}"), cx);
+                self.show_error(message, cx);
             }
         }
     }
@@ -1323,12 +1446,19 @@ impl QuickPaste {
                         self.refresh(false, cx);
                     }
                     Err(error) => {
-                        self.show_error(format!("Could not read current group: {error}"), cx)
+                        let message = self.language.borrow().err_read_current_group(&error);
+                        self.show_error(message, cx);
                     }
                 }
             }
-            Ok(false) => self.show_error("The group no longer exists.", cx),
-            Err(error) => self.show_error(format!("Could not delete group: {error}"), cx),
+            Ok(false) => {
+                let message = self.language.borrow().err_group_not_found();
+                self.show_error(message, cx);
+            }
+            Err(error) => {
+                let message = self.language.borrow().err_delete_group(&error);
+                self.show_error(message, cx);
+            }
         }
     }
 
@@ -1353,7 +1483,8 @@ impl QuickPaste {
                 match result {
                     Ok(()) => self.refresh(false, cx),
                     Err(error) => {
-                        self.show_error(format!("Could not change starred status: {error}"), cx)
+                        let message = self.language.borrow().err_change_starred(&error);
+                        self.show_error(message, cx)
                     }
                 }
             }
@@ -1377,40 +1508,41 @@ impl QuickPaste {
 
     fn search_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.palette.get();
+        let lang = self.language.borrow();
         let options = self.settings.borrow().search;
         let choices = [
             (
-                "Search Description",
+                lang.search_description(),
                 options.description,
                 SearchAction::Description,
             ),
             (
-                "Search Full Text",
+                lang.search_full_text(),
                 options.full_text,
                 SearchAction::FullText,
             ),
             (
-                "Search Quick Paste",
+                lang.search_quick_paste(),
                 options.quick_paste,
                 SearchAction::QuickPaste,
             ),
             (
-                "Contains Text Search",
+                lang.search_contains(),
                 options.mode == SearchMode::Contains,
                 SearchAction::Mode(SearchMode::Contains),
             ),
             (
-                "Regular Expression Search",
+                lang.search_regex(),
                 options.mode == SearchMode::Regex,
                 SearchAction::Mode(SearchMode::Regex),
             ),
             (
-                "Wildcard Search",
+                lang.search_wildcard(),
                 options.mode == SearchMode::Wildcard,
                 SearchAction::Mode(SearchMode::Wildcard),
             ),
             (
-                "Show Starred Clips",
+                lang.show_starred_clips(),
                 self.starred_only,
                 SearchAction::Starred,
             ),
@@ -1480,22 +1612,26 @@ impl QuickPaste {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let theme = self.palette.get();
+        let lang = self.language.borrow();
         let row = id.and_then(|id| self.rows.iter().find(|row| row.id == id));
         let actions = if special {
-            std::iter::once(("‹ Special Paste", MenuAction::BackToContext))
-                .chain(
-                    PasteMode::SPECIAL
-                        .iter()
-                        .map(|&(label, mode)| (label, MenuAction::Paste(mode))),
-                )
-                .collect()
+            std::iter::once((
+                format!("‹ {}", lang.special_paste()),
+                MenuAction::BackToContext,
+            ))
+            .chain(
+                PasteMode::SPECIAL
+                    .iter()
+                    .map(|&(_, mode)| (lang.special_paste_label(mode), MenuAction::Paste(mode))),
+            )
+            .collect()
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;
             vec![
-                ("Open Group", MenuAction::Activate(id)),
-                ("Rename Group...", MenuAction::Edit(GroupEdit::Rename(id))),
-                ("Delete Group", MenuAction::Delete(id)),
-                ("New Clip", MenuAction::NewClip),
+                (lang.open_group(), MenuAction::Activate(id)),
+                (lang.rename_group(), MenuAction::Edit(GroupEdit::Rename(id))),
+                (lang.delete_group(), MenuAction::Delete(id)),
+                (lang.new_clip(), MenuAction::NewClip),
             ]
         } else if let Some(row) = row {
             let id = row.id;
@@ -1507,32 +1643,39 @@ impl QuickPaste {
                 .flatten()
                 .is_some_and(|(starred, _)| starred);
             vec![
-                ("Paste", MenuAction::Paste(PasteMode::Normal)),
-                ("View Full Description", MenuAction::Description(id)),
-                ("Special Paste  ›", MenuAction::SpecialPaste),
+                (lang.paste(), MenuAction::Paste(PasteMode::Normal)),
+                (lang.view_full_description(), MenuAction::Description(id)),
+                (
+                    format!("{}  ›", lang.special_paste()),
+                    MenuAction::SpecialPaste,
+                ),
                 (
                     if row.is_sticky {
-                        "Remove Sticky Setting"
+                        lang.remove_sticky()
                     } else {
-                        "Make Top Sticky Clip"
+                        lang.make_top_sticky()
                     },
                     MenuAction::Sticky(id),
                 ),
                 (
-                    if starred { "Unstar Clip" } else { "Star Clip" },
+                    if starred {
+                        lang.unstar_clip()
+                    } else {
+                        lang.star_clip()
+                    },
                     MenuAction::Star(id),
                 ),
                 (
-                    "Quick Paste Text...",
+                    lang.quick_paste_text_menu(),
                     MenuAction::Edit(GroupEdit::QuickPasteText(id)),
                 ),
-                ("Move to Group", MenuAction::Move(id)),
-                ("New Group...", MenuAction::Edit(GroupEdit::Create)),
-                ("Edit Clip", MenuAction::EditClip),
-                ("New Clip", MenuAction::NewClip),
+                (lang.move_to_group(), MenuAction::Move(id)),
+                (lang.new_group_menu(), MenuAction::Edit(GroupEdit::Create)),
+                (lang.edit_clip(), MenuAction::EditClip),
+                (lang.new_clip(), MenuAction::NewClip),
             ]
         } else {
-            vec![("New Clip", MenuAction::NewClip)]
+            vec![(lang.new_clip(), MenuAction::NewClip)]
         };
         let width = px(if special { 237. } else { 205. });
         let height = px(24. * actions.len() as f32 + 2.).min(viewport.height - px(6.));
@@ -1624,6 +1767,7 @@ impl QuickPaste {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.palette.get();
+        let lang = self.language.borrow();
         let root_available = moving.is_none()
             || self
                 .rows
@@ -1656,13 +1800,13 @@ impl QuickPaste {
                     .border_color(rgb(theme.border))
                     .child(div().flex_1().font_weight(FontWeight::BOLD).child(
                         if moving.is_some() {
-                            "Move to Group"
+                            lang.move_to_group()
                         } else {
-                            "Groups"
+                            lang.groups()
                         },
                     ))
                     .when(moving.is_none(), |header| {
-                        header.child(button(theme, "tree-new", "+ New Group").on_click(
+                        header.child(button(theme, "tree-new", lang.new_group_button()).on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.edit_group(GroupEdit::Create, window, cx);
                             }),
@@ -1683,7 +1827,7 @@ impl QuickPaste {
                     .p_1()
                     .when(root_available, |list| {
                         list.child(
-                            button(theme, "tree-root", "-No Group-")
+                            button(theme, "tree-root", lang.no_group_root())
                                 .w_full()
                                 .justify_start()
                                 .when(moving.is_none() && self.current_group.is_none(), |row| {
@@ -1696,7 +1840,7 @@ impl QuickPaste {
                         )
                     })
                     .when(!root_available && groups.is_empty(), |list| {
-                        list.child(div().p_2().child("No groups yet."))
+                        list.child(div().p_2().child(lang.no_groups_yet()))
                     })
                     .children(tree_rows(groups).into_iter().map(|(group, depth)| {
                         let id = group.id;
@@ -1723,18 +1867,16 @@ impl QuickPaste {
                             )
                             .when(moving.is_none(), |row| {
                                 row.child(
-                                    button(theme, ("tree-rename", id as u64), "Rename").on_click(
-                                        cx.listener(move |view, _, window, cx| {
+                                    button(theme, ("tree-rename", id as u64), lang.rename())
+                                        .on_click(cx.listener(move |view, _, window, cx| {
                                             view.edit_group(GroupEdit::Rename(id), window, cx)
-                                        }),
-                                    ),
+                                        })),
                                 )
                                 .child(
-                                    button(theme, ("tree-delete", id as u64), "Delete").on_click(
-                                        cx.listener(move |view, _, window, cx| {
+                                    button(theme, ("tree-delete", id as u64), lang.delete())
+                                        .on_click(cx.listener(move |view, _, window, cx| {
                                             view.delete_group(id, window, cx)
-                                        }),
-                                    ),
+                                        })),
                                 )
                             })
                     })),
@@ -1748,6 +1890,7 @@ impl QuickPaste {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.palette.get();
+        let lang = self.language.borrow();
         div()
             .flex()
             .items_center()
@@ -1772,15 +1915,15 @@ impl QuickPaste {
                     theme,
                     "submit-group-name",
                     match edit {
-                        GroupEdit::Create => "Create",
-                        GroupEdit::Rename(_) => "Rename",
-                        GroupEdit::QuickPasteText(_) => "Save",
+                        GroupEdit::Create => lang.create(),
+                        GroupEdit::Rename(_) => lang.rename(),
+                        GroupEdit::QuickPasteText(_) => lang.editor_save(),
                     },
                 )
                 .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
             )
             .child(
-                button(theme, "cancel-group-name", "Cancel")
+                button(theme, "cancel-group-name", lang.cancel())
                     .on_click(cx.listener(|view, _, window, cx| view.close_panel(window, cx))),
             )
     }
@@ -1868,7 +2011,9 @@ pub(crate) fn search_ranges(text: &str, lowercase_query: &str) -> Vec<std::ops::
 impl Render for QuickPaste {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.palette.get();
-        let has_query = !self.input.read(cx).value().trim().is_empty();
+        let lang = self.language.borrow().clone();
+        let raw_query = self.input.read(cx).value();
+        let has_query = !raw_query.trim().is_empty();
         let query = self.literal_search(cx, true);
         let search_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let active = window.is_window_active()
@@ -1901,21 +2046,22 @@ impl Render for QuickPaste {
             )
             .when(self.rows.is_empty(), |list| {
                 list.child(div().p_2().child(if has_query {
-                    "No search results."
+                    lang.no_search_results(&raw_query)
                 } else if self.starred_only {
-                    "There are no starred clips."
+                    lang.no_starred_clips()
                 } else if self.current_group.is_some() {
-                    "This group is empty."
+                    lang.empty_group()
                 } else {
-                    "Copy something to start your clipboard history."
+                    lang.empty_history()
                 }))
             })
             .children(self.rows.iter().enumerate().map(|(index, clip)| {
                 let id = clip.id;
                 let (background, foreground) =
                     theme.row(index, self.selection.contains(id), active);
+                let whitespace_label = lang.whitespace_label();
                 let preview = if clip.preview.trim().is_empty() {
-                    "(whitespace)"
+                    whitespace_label.as_str()
                 } else {
                     &clip.preview
                 };
@@ -2009,7 +2155,7 @@ impl Render for QuickPaste {
                                 .px_1()
                                 .text_size(px(10.))
                                 .text_color(rgb(0x2563eb))
-                                .child("[Pin]"),
+                                .child(lang.pin_badge()),
                         )
                     })
             }));
@@ -2033,7 +2179,7 @@ impl Render for QuickPaste {
                         .text_color(rgb(theme.group_text))
                         .border_b_1()
                         .border_color(rgb(theme.border))
-                        .child(button(theme, "group-back", "← Back").on_click(
+                        .child(button(theme, "group-back", lang.back_button()).on_click(
                             cx.listener(move |view, _, window, cx| view.browse(parent, window, cx)),
                         ))
                         .child(
@@ -2078,7 +2224,7 @@ impl Render for QuickPaste {
                     .pl_2()
                     .pr(px(34.))
                     .child(
-                        button(theme, "toggle-groups", "Groups")
+                        button(theme, "toggle-groups", lang.groups())
                             .border_1()
                             .border_color(rgb(theme.border))
                             .when(
@@ -2112,6 +2258,7 @@ impl Render for QuickPaste {
                     )
                     .child(
                         button(theme, "search-options", "▾")
+                            .aria_label(lang.search_options())
                             .border_1()
                             .border_color(rgb(theme.border))
                             .when(

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ditto_core::rich_text::RichDocument;
@@ -5,6 +7,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::language::Language;
 use crate::popup::{button, search_ranges};
 use crate::preview::FullContent;
 use crate::rich_view::rich_view;
@@ -23,6 +26,7 @@ enum ViewMode {
 
 pub struct DescriptionWindow {
     theme: Palette,
+    language: Rc<RefCell<Language>>,
     text: Entity<TextareaState>,
     image: Option<(Arc<Image>, u32, u32)>,
     rtf: Option<RichDocument>,
@@ -38,9 +42,11 @@ pub struct DescriptionWindow {
 }
 
 impl DescriptionWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         content: FullContent,
         theme: Palette,
+        language: Rc<RefCell<Language>>,
         query: String,
         anchor: Point<Pixels>,
         navigate: Navigate,
@@ -75,7 +81,7 @@ impl DescriptionWindow {
             },
             cx,
             move |window, cx| {
-                window.set_window_title("Ditto Description");
+                window.set_window_title(&language.borrow().description_title());
                 cx.new(|cx: &mut Context<Self>| {
                     let id = window.window_handle().window_id();
                     let view = cx.weak_entity();
@@ -96,6 +102,7 @@ impl DescriptionWindow {
                     let focus = cx.focus_handle();
                     let mut view = Self {
                         theme,
+                        language,
                         text,
                         image: None,
                         rtf: None,
@@ -220,6 +227,7 @@ impl DescriptionWindow {
 impl Render for DescriptionWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let lang = self.language.borrow();
         let rich = match self.mode {
             ViewMode::Rtf => self.rtf.as_ref(),
             ViewMode::Html => self.html.as_ref(),
@@ -229,11 +237,7 @@ impl Render for DescriptionWindow {
         let image = self.mode == ViewMode::Image;
         let footer = match self.image.as_ref().filter(|_| image) {
             Some((_, width, height)) => format!("{width} × {height}"),
-            None => format!(
-                "Length: {}  |  Words: {}",
-                text.chars().count(),
-                text.split_whitespace().count()
-            ),
+            None => lang.description_footer(text.chars().count(), text.split_whitespace().count()),
         };
         div()
             .id("description-window")
@@ -285,7 +289,7 @@ impl Render for DescriptionWindow {
                             .when(self.mode == ViewMode::Text, |body| {
                                 body.child(
                                     Textarea::new(&self.text)
-                                        .aria_label("Full clip text")
+                                        .aria_label(lang.description_full_text_aria())
                                         .h(relative(1.))
                                         .w_full()
                                         .appearance(false)
@@ -330,24 +334,42 @@ impl Render for DescriptionWindow {
                                 .shadow_sm()
                                 .children(
                                     [
-                                        (ViewMode::Rtf, "View RTF", self.rtf.is_some()),
-                                        (ViewMode::Html, "View HTML", self.html.is_some()),
+                                        (
+                                            ViewMode::Rtf,
+                                            lang.description_view_rtf(),
+                                            self.rtf.is_some(),
+                                        ),
+                                        (
+                                            ViewMode::Html,
+                                            lang.description_view_html(),
+                                            self.html.is_some(),
+                                        ),
                                         (
                                             ViewMode::Text,
-                                            "View Text",
+                                            lang.description_view_text(),
                                             !self.text.read(cx).value().is_empty(),
                                         ),
-                                        (ViewMode::Image, "View Image", self.image.is_some()),
+                                        (
+                                            ViewMode::Image,
+                                            lang.description_view_image(),
+                                            self.image.is_some(),
+                                        ),
                                     ]
                                     .into_iter()
-                                    .filter(|(mode, _, available)| *available && *mode != self.mode)
-                                    .map(|(mode, label, _)| {
-                                        button(theme, label, label).on_click(cx.listener(
-                                            move |view, _, window, cx| {
-                                                view.set_mode(mode, window, cx)
-                                            },
-                                        ))
-                                    }),
+                                    .enumerate()
+                                    .filter(|(_, (mode, _, available))| {
+                                        *available && *mode != self.mode
+                                    })
+                                    .map(
+                                        |(index, (mode, label, _))| {
+                                            button(theme, ("description-mode", index), label)
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.set_mode(mode, window, cx)
+                                                    },
+                                                ))
+                                        },
+                                    ),
                                 )
                                 .when(image, |menu| {
                                     menu.child(
@@ -355,9 +377,9 @@ impl Render for DescriptionWindow {
                                             theme,
                                             "description-fit-image",
                                             if self.fit_image {
-                                                "Actual Size"
+                                                lang.description_actual_size()
                                             } else {
-                                                "Scale Image to Fit Window"
+                                                lang.description_fit_image()
                                             },
                                         )
                                         .on_click(
@@ -375,9 +397,9 @@ impl Render for DescriptionWindow {
                                             theme,
                                             "description-wrap",
                                             if self.wrap {
-                                                "Turn Off Text Wrap"
+                                                lang.description_wrap_off()
                                             } else {
-                                                "Wrap Text"
+                                                lang.description_wrap_on()
                                             },
                                         )
                                         .on_click(

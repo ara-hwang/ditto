@@ -9,6 +9,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::language::Language;
 use crate::popup::button;
 use crate::rich_view::rich_view;
 use crate::theme::Palette;
@@ -23,10 +24,10 @@ pub struct Draft {
 }
 
 impl Draft {
-    fn new() -> Self {
+    fn new(language: &Language) -> Self {
         Self {
             id: None,
-            label: "New Clip".into(),
+            label: language.new_clip(),
             text: String::new(),
             rtf: None,
             html: None,
@@ -58,6 +59,7 @@ pub struct ClipEditor {
     events: Sender<Event>,
     group: i64,
     theme: Palette,
+    language: Rc<RefCell<Language>>,
     tabs: Vec<Tab>,
     active: usize,
     update_description: bool,
@@ -67,12 +69,14 @@ pub struct ClipEditor {
 }
 
 impl ClipEditor {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         history: Rc<RefCell<History>>,
         listener: Rc<Listener>,
         events: Sender<Event>,
         group: i64,
         theme: Palette,
+        language: Rc<RefCell<Language>>,
         drafts: Vec<Draft>,
         cx: &mut App,
     ) -> Task<Result<(AnyWindowHandle, Entity<Self>)>> {
@@ -88,7 +92,7 @@ impl ClipEditor {
             },
             cx,
             move |window, cx| {
-                window.set_window_title("Ditto Editor");
+                window.set_window_title(&language.borrow().editor_title());
                 cx.new(|cx: &mut Context<Self>| {
                     let window_id = window.window_handle().window_id();
                     let view = cx.weak_entity();
@@ -110,6 +114,7 @@ impl ClipEditor {
                         events,
                         group,
                         theme,
+                        language,
                         tabs: drafts
                             .into_iter()
                             .map(|draft| Self::tab(draft, window, cx))
@@ -121,7 +126,8 @@ impl ClipEditor {
                         _keys: keys,
                     };
                     if editor.tabs.is_empty() {
-                        editor.tabs.push(Self::tab(Draft::new(), window, cx));
+                        let draft = Draft::new(&editor.language.borrow());
+                        editor.tabs.push(Self::tab(draft, window, cx));
                     }
                     editor.focus(window, cx);
                     editor
@@ -176,7 +182,8 @@ impl ClipEditor {
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.push(Self::tab(Draft::new(), window, cx));
+        let draft = Draft::new(&self.language.borrow());
+        self.tabs.push(Self::tab(draft, window, cx));
         self.active = self.tabs.len() - 1;
         self.status = None;
         self.focus(window, cx);
@@ -188,7 +195,7 @@ impl ClipEditor {
         let value = tab.input.read(cx).value();
         tab.doc.sync_plain_text(&value, tab.pending_style.as_ref());
         if value.is_empty() {
-            self.status = Some(("Enter some text before saving the clip.".into(), true));
+            self.status = Some((self.language.borrow().editor_enter_text(), true));
             cx.notify();
             return false;
         }
@@ -212,11 +219,11 @@ impl ClipEditor {
                 tab.id = Some(id);
                 tab.has_rich = rich;
                 tab.saved_doc = tab.doc.clone();
-                self.status = Some(("Clip saved.".into(), false));
+                self.status = Some((self.language.borrow().editor_clip_saved(), false));
                 let _ = self.events.try_send(Event::HistoryChanged);
             }
             Err(ref error) => {
-                self.status = Some((format!("Could not save the clip: {error}"), true));
+                self.status = Some((self.language.borrow().editor_save_error(error), true));
             }
         }
         cx.notify();
@@ -314,7 +321,7 @@ impl ClipEditor {
             match result {
                 Ok(()) => self.close(Close::Tab, window, cx),
                 Err(error) => {
-                    self.status = Some((format!("Could not copy the clip: {error}"), true));
+                    self.status = Some((self.language.borrow().editor_copy_error(&error), true));
                     cx.notify();
                 }
             }
@@ -385,6 +392,7 @@ const COLORS: [(&str, Option<u32>); 6] = [
 impl Render for ClipEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let lang = self.language.borrow();
         let tab = &self.tabs[self.active];
         let range = tab.input.read(cx).selected_range();
         let style = tab
@@ -399,6 +407,13 @@ impl Render for ClipEditor {
             toggle_underline,
             toggle_strikethrough,
         ];
+        let format_labels = [
+            lang.editor_bold(),
+            lang.editor_italic(),
+            lang.editor_underline(),
+            lang.editor_strikethrough(),
+        ];
+        let clip_fallback = lang.editor_clip_fallback();
         div()
             .size_full()
             .flex()
@@ -415,27 +430,29 @@ impl Render for ClipEditor {
                     .p_1()
                     .when(self.confirm.is_some(), |bar| bar.opacity(0.5).occlude())
                     .child(
-                        button(theme, "new-clip-tab", "New")
+                        button(theme, "new-clip-tab", lang.editor_new())
                             .on_click(cx.listener(|view, _, window, cx| view.new_tab(window, cx))),
                     )
-                    .child(button(theme, "save-clip", "Save").on_click(cx.listener(
-                        |view, _, _, cx| {
-                            view.save(view.active, cx);
-                        },
-                    )))
                     .child(
-                        button(theme, "save-all-clips", "Save All").on_click(cx.listener(
+                        button(theme, "save-clip", lang.editor_save()).on_click(cx.listener(
                             |view, _, _, cx| {
-                                view.save_changed(Close::Window, cx);
+                                view.save(view.active, cx);
                             },
                         )),
                     )
                     .child(
-                        button(theme, "save-copy-clip", "Save, Close and Copy").on_click(
+                        button(theme, "save-all-clips", lang.editor_save_all()).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.save_changed(Close::Window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        button(theme, "save-copy-clip", lang.editor_save_close_copy()).on_click(
                             cx.listener(|view, _, window, cx| view.save_copy_close(window, cx)),
                         ),
                     )
-                    .child(button(theme, "close-clip", "Close").on_click(
+                    .child(button(theme, "close-clip", lang.editor_close()).on_click(
                         cx.listener(|view, _, window, cx| view.request_close(window, cx)),
                     )),
             )
@@ -449,7 +466,11 @@ impl Render for ClipEditor {
                         button(
                             theme,
                             ("editor-tab", index),
-                            tab.label.lines().next().unwrap_or("Clip").to_owned(),
+                            tab.label
+                                .lines()
+                                .next()
+                                .unwrap_or(&clip_fallback)
+                                .to_owned(),
                         )
                         .rounded_none()
                         .border_1()
@@ -478,6 +499,7 @@ impl Render for ClipEditor {
                     .children(
                         ["B", "I", "U", "S"]
                             .into_iter()
+                            .zip(format_labels)
                             .zip(toggle)
                             .zip([
                                 style.bold,
@@ -485,8 +507,9 @@ impl Render for ClipEditor {
                                 style.underline,
                                 style.strikethrough,
                             ])
-                            .map(|((label, change), active)| {
+                            .map(|(((label, aria), change), active)| {
                                 button(theme, label, label)
+                                    .aria_label(aria)
                                     .when(active, |button| {
                                         button
                                             .bg(rgb(theme.selected_bg))
@@ -510,7 +533,7 @@ impl Render for ClipEditor {
                     }))
                     .children(COLORS.into_iter().map(|(name, color)| {
                         button(theme, name, "")
-                            .aria_label(name)
+                            .aria_label(lang.editor_color_name(name))
                             .when(style.color == color, |button| {
                                 button.bg(rgb(theme.selected_bg))
                             })
@@ -525,7 +548,7 @@ impl Render for ClipEditor {
                             }))
                     }))
                     .child(
-                        button(theme, "editor-preview-toggle", "Preview")
+                        button(theme, "editor-preview-toggle", lang.editor_preview())
                             .when(tab.show_preview, |button| {
                                 button
                                     .bg(rgb(theme.selected_bg))
@@ -548,7 +571,7 @@ impl Render for ClipEditor {
                     .border_color(rgb(theme.border))
                     .child(
                         Textarea::new(&tab.input)
-                            .aria_label("Clip text")
+                            .aria_label(lang.editor_clip_text_aria())
                             .h(relative(1.))
                             .w_full()
                             .appearance(false)
@@ -579,28 +602,30 @@ impl Render for ClipEditor {
                         .items_center()
                         .gap_1()
                         .p_1()
-                        .child("Save changes before closing?")
+                        .child(lang.editor_confirm_save())
                         .child(
-                            button(theme, "confirm-save-clips", "Save").on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            button(theme, "confirm-save-clips", lang.editor_save()).on_click(
+                                cx.listener(move |view, _, window, cx| {
                                     if view.save_changed(close, cx) {
                                         view.close(close, window, cx);
                                     }
-                                },
-                            )),
+                                }),
+                            ),
                         )
-                        .child(button(theme, "discard-clip-edits", "Don't Save").on_click(
-                            cx.listener(move |view, _, window, cx| view.close(close, window, cx)),
-                        ))
                         .child(
-                            button(theme, "cancel-close-clip", "Cancel").on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.confirm = None;
-                                    view.focus(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
+                            button(theme, "discard-clip-edits", lang.editor_dont_save()).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.close(close, window, cx)
+                                }),
+                            ),
+                        )
+                        .child(button(theme, "cancel-close-clip", lang.cancel()).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.confirm = None;
+                                view.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )),
                 )
             })
             .child(
@@ -611,7 +636,7 @@ impl Render for ClipEditor {
                     .p_2()
                     .child(
                         Checkbox::new("update-clip-description")
-                            .label("Update clip description on save?")
+                            .label(lang.editor_update_description())
                             .checked(self.update_description)
                             .on_click(cx.listener(|view, checked: &bool, _, cx| {
                                 view.update_description = *checked;

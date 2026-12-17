@@ -1,0 +1,1471 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use ditto_core::paste::TextTransform;
+use roxmltree::Document;
+
+use crate::paste::PasteMode;
+
+pub const DEFAULT_LANGUAGE: &str = "English";
+
+macro_rules! original_languages {
+    ($($name:literal),+ $(,)?) => {
+        const BUILT_INS: &[(&str, &[u8])] = &[
+            $(($name, include_bytes!(concat!("../../Debug/Language/", $name, ".xml"))),)+
+        ];
+    };
+}
+
+original_languages![
+    "Bulgarian",
+    "Chinese Simplified",
+    "Chinese Traditional",
+    "Croatian",
+    "Czech",
+    "Danish",
+    "Deutsch",
+    "Dutch",
+    "English",
+    "Finnish",
+    "French",
+    "Greek",
+    "Hebrew",
+    "Hungarian",
+    "Italian",
+    "Japanese",
+    "Korean",
+    "Persian",
+    "Polski",
+    "Portuguese (Brazil)",
+    "Portuguese",
+    "Romanian",
+    "Russian",
+    "Slovak",
+    "Slovenian",
+    "Spanish",
+    "Swedish",
+    "Tamil",
+    "Turkish",
+    "Ukrainian",
+];
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LanguageHeader {
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub notes: String,
+    pub language_code: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Section {
+    by_id: HashMap<i32, String>,
+    by_key: HashMap<String, String>,
+    by_english: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Language {
+    pub header: LanguageHeader,
+    sections: HashMap<String, Section>,
+}
+
+#[derive(Clone)]
+pub struct Languages {
+    directories: Vec<PathBuf>,
+}
+
+impl Languages {
+    pub fn new(user_directory: PathBuf) -> Self {
+        let mut directories = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.join("Language")))
+            .into_iter()
+            .collect::<Vec<_>>();
+        directories.push(user_directory);
+        Self { directories }
+    }
+
+    fn files(&self) -> BTreeMap<String, PathBuf> {
+        let mut files = BTreeMap::new();
+        for directory in &self.directories {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+                    && let Some(stem) = path.file_stem().and_then(|name| name.to_str())
+                    && !stem.is_empty()
+                    && path.is_file()
+                {
+                    files.insert(stem.to_ascii_lowercase(), path);
+                }
+            }
+        }
+        files
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names: BTreeMap<_, _> = BUILT_INS
+            .iter()
+            .map(|(name, _)| (name.to_ascii_lowercase(), (*name).to_owned()))
+            .collect();
+        for (key, path) in self.files() {
+            if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
+                names.insert(key, name.to_owned());
+            }
+        }
+        let mut names: Vec<_> = names.into_values().collect();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names
+    }
+
+    pub fn load(&self, name: Option<&str>) -> Result<Language> {
+        let requested = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_LANGUAGE);
+        let key = requested.to_ascii_lowercase();
+        if let Some(path) = self.files().get(&key) {
+            let bytes = fs::read(path)
+                .with_context(|| format!("Could not read language file {}", path.display()))?;
+            let stem = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or(requested);
+            return Language::parse(stem, &bytes)
+                .with_context(|| format!("Could not parse language file {}", path.display()));
+        }
+        if let Some((canonical, bytes)) = BUILT_INS
+            .iter()
+            .find(|(built_in, _)| built_in.eq_ignore_ascii_case(requested))
+        {
+            return Language::parse(canonical, bytes)
+                .with_context(|| format!("Could not parse built-in language {canonical}"));
+        }
+        Err(anyhow!("Language \"{requested}\" was not found."))
+    }
+
+    pub fn load_or_default(&self, name: Option<&str>) -> Language {
+        self.load(name)
+            .or_else(|_| self.load(Some(DEFAULT_LANGUAGE)))
+            .unwrap_or_default()
+    }
+}
+
+impl Language {
+    pub fn parse(name: &str, bytes: &[u8]) -> Result<Self> {
+        let text = decode_xml_bytes(bytes);
+        let sanitized = escape_bare_ampersands(&text);
+        let doc = Document::parse(&sanitized)?;
+        let root = doc.root_element();
+        ensure!(
+            root.tag_name().name() == "Ditto_Language_File",
+            "Missing Ditto_Language_File root"
+        );
+        let header = LanguageHeader {
+            name: name.to_owned(),
+            version: root.attribute("Version").unwrap_or_default().to_owned(),
+            author: root.attribute("Author").unwrap_or_default().to_owned(),
+            notes: root.attribute("Notes").unwrap_or_default().to_owned(),
+            language_code: root
+                .attribute("LanguageCode")
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let mut sections = HashMap::new();
+        for section_node in root.children().filter(|node| node.is_element()) {
+            let section_name = section_node.tag_name().name().to_owned();
+            let mut section = Section::default();
+            for item in section_node.children().filter(|node| node.is_element()) {
+                let Some(raw_text) = item.text() else {
+                    continue;
+                };
+                if raw_text.is_empty() {
+                    continue;
+                }
+                let value = raw_text.replace("\\n", "\n");
+                let id_attr = item.attribute("ID").unwrap_or_default().trim();
+                let english_attr = item.attribute("English_Text").unwrap_or_default();
+                if section_name == "Ditto_String_Table" {
+                    if !id_attr.is_empty() {
+                        section.by_key.insert(id_attr.to_owned(), value);
+                    }
+                    continue;
+                }
+                if let Ok(numeric_id) = id_attr.parse::<i32>() {
+                    if numeric_id > 0 {
+                        section.by_id.insert(numeric_id, value);
+                    } else if numeric_id == -1 && !english_attr.is_empty() {
+                        section
+                            .by_english
+                            .insert(english_attr.to_ascii_lowercase(), value);
+                    } else if !id_attr.is_empty() {
+                        section.by_key.insert(id_attr.to_owned(), value);
+                    }
+                } else if !id_attr.is_empty() {
+                    section.by_key.insert(id_attr.to_owned(), value);
+                } else if !english_attr.is_empty() {
+                    section
+                        .by_english
+                        .insert(english_attr.to_ascii_lowercase(), value);
+                }
+            }
+            sections.insert(section_name, section);
+        }
+        Ok(Self { header, sections })
+    }
+
+    pub fn is_korean(&self) -> bool {
+        self.header.language_code.eq_ignore_ascii_case("kor")
+            || self.header.name.eq_ignore_ascii_case("Korean")
+    }
+
+    fn section_id(&self, section: &str, id: i32) -> Option<&str> {
+        self.sections
+            .get(section)?
+            .by_id
+            .get(&id)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn section_english(&self, section: &str, english: &str) -> Option<&str> {
+        self.sections
+            .get(section)?
+            .by_english
+            .get(&english.to_ascii_lowercase())
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn string_table(&self, id: &str) -> Option<&str> {
+        self.sections
+            .get("Ditto_String_Table")?
+            .by_key
+            .get(id)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn ui_id(&self, section: &str, id: i32, default: &str) -> String {
+        self.section_id(section, id)
+            .map(|value| strip_mnemonic(strip_shortcut(value)))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    }
+
+    fn ui_id_with_ko(&self, section: &str, id: i32, english: &str, korean: &str) -> String {
+        if let Some(value) = self.section_id(section, id) {
+            let cleaned = strip_mnemonic(strip_shortcut(value));
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        self.fallback(english, korean)
+    }
+
+    fn ui_english(&self, section: &str, english: &str, default: &str) -> String {
+        self.section_english(section, english)
+            .map(|value| strip_mnemonic(strip_shortcut(value)))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    }
+
+    fn ui_string(&self, id: &str, default: &str) -> String {
+        self.string_table(id)
+            .map(strip_mnemonic)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    }
+
+    fn fallback(&self, english: &str, korean: &str) -> String {
+        if self.is_korean() {
+            korean.to_owned()
+        } else {
+            english.to_owned()
+        }
+    }
+
+    // --- Tray menu (Win32 native menu supports '&' mnemonics directly) ---
+
+    pub fn tray_show_quick_paste(&self) -> String {
+        self.section_id("Ditto_Tray_Icon_Menu", 32773)
+            .unwrap_or("Show Quick Paste")
+            .to_owned()
+    }
+
+    pub fn tray_options(&self) -> String {
+        self.section_id("Ditto_Right_Click_Menu", 32805)
+            .or_else(|| self.section_id("Ditto_Tray_Icon_Menu", 32771))
+            .unwrap_or("Options...")
+            .to_owned()
+    }
+
+    pub fn tray_import_legacy(&self) -> String {
+        self.fallback("Import Legacy Database...", "기존 데이터베이스 가져오기...")
+    }
+
+    pub fn tray_quit(&self) -> String {
+        self.section_id("Ditto_Tray_Icon_Menu", 32772)
+            .or_else(|| self.section_id("Ditto_Right_Click_Menu", 32806))
+            .unwrap_or("Quit Ditto")
+            .to_owned()
+    }
+
+    // --- Quick Paste ---
+
+    pub fn quick_paste_title(&self) -> String {
+        let qp = self.ui_string("QuickPasteTitle", "Quick Paste");
+        format!("Ditto {qp}")
+    }
+
+    pub fn search_placeholder(&self) -> String {
+        self.ui_string("Search", "Search")
+    }
+
+    pub fn no_search_results(&self, query: &str) -> String {
+        if let Some(prefix) = self.string_table("NoSearchResults") {
+            let prefix = strip_mnemonic(prefix);
+            let prefix = prefix.trim();
+            if !prefix.is_empty() {
+                return format!("{prefix} {query}");
+            }
+        }
+        self.fallback("No search results.", "검색 결과가 없습니다.")
+    }
+
+    pub fn empty_group(&self) -> String {
+        self.fallback("This group is empty.", "이 그룹이 비어 있습니다.")
+    }
+
+    pub fn empty_history(&self) -> String {
+        self.fallback(
+            "Copy something to start your clipboard history.",
+            "항목을 복사하면 클립보드 기록이 시작됩니다.",
+        )
+    }
+
+    pub fn whitespace_label(&self) -> String {
+        self.fallback("(whitespace)", "(공백)")
+    }
+
+    pub fn pin_badge(&self) -> String {
+        self.fallback("[Pin]", "[고정]")
+    }
+
+    pub fn back_button(&self) -> String {
+        self.fallback("← Back", "← 뒤로")
+    }
+
+    pub fn groups(&self) -> String {
+        self.ui_english(
+            "Ditto_Right_Click_Menu",
+            "Groups",
+            &self.ui_string("GroupsTooltip", "Groups"),
+        )
+    }
+
+    pub fn move_to_group(&self) -> String {
+        self.ui_id(
+            "Ditto_Right_Click_Menu",
+            32840,
+            &self.ui_english("Ditto_Move_To_Groups", "Move to Group", "Move to Group"),
+        )
+    }
+
+    pub fn new_group(&self) -> String {
+        self.ui_id(
+            "Ditto_Move_To_Groups",
+            1040,
+            &self.ui_id("Ditto_Right_Click_Menu", 32811, "New Group"),
+        )
+    }
+
+    pub fn new_group_menu(&self) -> String {
+        format!("{}...", self.new_group())
+    }
+
+    pub fn new_group_button(&self) -> String {
+        format!("+ {}", self.new_group())
+    }
+
+    pub fn no_group_root(&self) -> String {
+        self.fallback("-No Group-", "-그룹 없음-")
+    }
+
+    pub fn no_groups_yet(&self) -> String {
+        self.fallback("No groups yet.", "아직 그룹이 없습니다.")
+    }
+
+    pub fn rename(&self) -> String {
+        self.fallback("Rename", "이름 바꾸기")
+    }
+
+    pub fn delete(&self) -> String {
+        self.ui_id(
+            "Ditto_Clip_Properties",
+            1021,
+            &self.ui_id("Ditto_Options_Supported_Types", 1016, "Delete"),
+        )
+    }
+
+    pub fn create(&self) -> String {
+        self.fallback("Create", "만들기")
+    }
+
+    pub fn cancel(&self) -> String {
+        self.ui_id(
+            "Ditto_Options_Sheet",
+            2,
+            &self.ui_id("Ditto_Move_To_Groups", 2, "Cancel"),
+        )
+    }
+
+    pub fn ok(&self) -> String {
+        self.ui_id(
+            "Ditto_Options_Sheet",
+            1,
+            &self.ui_id("Ditto_Move_To_Groups", 1, "OK"),
+        )
+    }
+
+    pub fn apply(&self) -> String {
+        self.ui_id("Ditto_Options_Sheet", 12321, "Apply")
+    }
+
+    pub fn group_name_placeholder(&self) -> String {
+        self.fallback("Group name", "그룹 이름")
+    }
+
+    pub fn open_group(&self) -> String {
+        self.fallback("Open Group", "그룹 열기")
+    }
+
+    pub fn rename_group(&self) -> String {
+        self.fallback("Rename Group...", "그룹 이름 바꾸기...")
+    }
+
+    pub fn delete_group(&self) -> String {
+        self.ui_id("Ditto_Groups_Right_Click_Menu", 32897, "Delete Group")
+    }
+
+    pub fn paste(&self) -> String {
+        self.ui_id("Ditto_Options_CopyBuffers", 2080, "Paste")
+    }
+
+    pub fn special_paste(&self) -> String {
+        self.ui_english("Ditto_Right_Click_Menu", "Special Paste", "Special Paste")
+    }
+
+    pub fn make_top_sticky(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32878, "Make Top Sticky Clip")
+    }
+
+    pub fn remove_sticky(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32880, "Remove Sticky Setting")
+    }
+
+    pub fn special_paste_label(&self, mode: PasteMode) -> String {
+        use TextTransform::*;
+        match mode {
+            PasteMode::Normal => self.paste(),
+            PasteMode::Text(Plain) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32841, "Plain Text Only")
+            }
+            PasteMode::Text(Upper) => self.ui_id("Ditto_Right_Click_Menu", 32912, "UPPER CASE"),
+            PasteMode::Text(Lower) => self.ui_id("Ditto_Right_Click_Menu", 32913, "lower case"),
+            PasteMode::Text(Capitalize) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32914, "Capitalize Case")
+            }
+            PasteMode::Text(Sentence) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32915, "Sentence case")
+            }
+            PasteMode::Text(Invert) => self.ui_id("Ditto_Right_Click_Menu", 32958, "Invert Case"),
+            PasteMode::Text(Trim) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32946, "Trim White Space")
+            }
+            PasteMode::Text(Posixify) => self.ui_id_with_ko(
+                "Ditto_Right_Click_Menu",
+                32999,
+                "Posixify/Paths",
+                "POSIX 경로로 변환",
+            ),
+            PasteMode::Text(Camel) => self.ui_id("Ditto_Right_Click_Menu", 32971, "CamelCase"),
+            PasteMode::Text(Ascii) => self.ui_id_with_ko(
+                "Ditto_Right_Click_Menu",
+                32979,
+                "Ascii Text Only",
+                "ASCII 텍스트만",
+            ),
+            PasteMode::Text(RemoveLineFeeds) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32916, "Remove Line Feeds")
+            }
+            PasteMode::Text(AddLineFeeds(1)) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32918, "Paste + One Line Feed")
+            }
+            PasteMode::Text(AddLineFeeds(_)) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32919, "Paste + Two Line Feeds")
+            }
+            PasteMode::Text(CurrentTime) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32927, "Paste + Current Time")
+            }
+            PasteMode::Images { horizontal: true } => self.ui_id(
+                "Ditto_Right_Click_Menu",
+                32976,
+                "Multiple Images Horizontally",
+            ),
+            PasteMode::Images { horizontal: false } => self.ui_id(
+                "Ditto_Right_Click_Menu",
+                32978,
+                "Multiple Images Vertically",
+            ),
+            PasteMode::KeepOrder => self.ui_id(
+                "Ditto_Right_Click_Menu",
+                32945,
+                "Paste, Don't Change Clip Order",
+            ),
+            PasteMode::Text(Typoglycemia) => {
+                self.ui_id("Ditto_Right_Click_Menu", 32922, "Typoglycemia")
+            }
+            PasteMode::Text(Slugify) => self.ui_id("Ditto_Right_Click_Menu", 32954, "Slugify"),
+            PasteMode::Guid => self.ui_id_with_ko(
+                "Ditto_Right_Click_Menu",
+                32998,
+                "Paste new Guid",
+                "새 GUID 붙여넣기",
+            ),
+            PasteMode::AsImage => self.ui_id_with_ko(
+                "Ditto_Right_Click_Menu",
+                33001,
+                "Paste as Image",
+                "이미지로 붙여넣기",
+            ),
+        }
+    }
+
+    // --- Quick Paste error messages ---
+
+    pub fn err_read_history(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립보드 기록을 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read clipboard history: {error}")
+        }
+    }
+
+    pub fn err_select_history(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립보드 기록을 선택할 수 없습니다: {error}")
+        } else {
+            format!("Could not select clipboard history: {error}")
+        }
+    }
+
+    pub fn err_no_data_for_paste_mode(&self) -> String {
+        self.fallback(
+            "The selected clips have no data for this paste mode.",
+            "선택한 클립에 이 붙여넣기 모드에 해당하는 데이터가 없습니다.",
+        )
+    }
+
+    pub fn err_group_not_found(&self) -> String {
+        self.fallback(
+            "The group no longer exists.",
+            "그룹이 더 이상 존재하지 않습니다.",
+        )
+    }
+
+    pub fn err_open_group(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("그룹을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open group: {error}")
+        }
+    }
+
+    pub fn err_list_groups(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("그룹 목록을 불러올 수 없습니다: {error}")
+        } else {
+            format!("Could not list groups: {error}")
+        }
+    }
+
+    pub fn err_toggle_sticky(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("고정 설정을 변경할 수 없습니다: {error}")
+        } else {
+            format!("Could not change sticky setting: {error}")
+        }
+    }
+
+    pub fn err_move_missing(&self) -> String {
+        self.fallback(
+            "The clip or destination group no longer exists.",
+            "클립 또는 대상 그룹이 더 이상 존재하지 않습니다.",
+        )
+    }
+
+    pub fn err_move_clip(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 이동할 수 없습니다: {error}")
+        } else {
+            format!("Could not move clip: {error}")
+        }
+    }
+
+    pub fn err_enter_group_name(&self) -> String {
+        self.fallback("Enter a group name.", "그룹 이름을 입력하세요.")
+    }
+
+    pub fn err_save_group(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("그룹을 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save group: {error}")
+        }
+    }
+
+    pub fn err_read_current_group(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("현재 그룹을 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read current group: {error}")
+        }
+    }
+
+    pub fn err_delete_group(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("그룹을 삭제할 수 없습니다: {error}")
+        } else {
+            format!("Could not delete group: {error}")
+        }
+    }
+
+    // --- Options ---
+
+    pub fn options_title(&self) -> String {
+        let options = self.ui_id("Ditto_Tray_Icon_Menu", 32771, "Options");
+        format!("Ditto {options}")
+    }
+
+    pub fn tab_general(&self) -> String {
+        self.ui_english(
+            "Ditto_Options_General",
+            "General",
+            &self.ui_string("GeneralTitle", "General"),
+        )
+    }
+
+    pub fn tab_shortcuts(&self) -> String {
+        self.ui_english(
+            "Ditto_Options_Shortcuts",
+            "Keyboard Shortcuts",
+            &self.ui_string("KeyboardShortcutsTitle", "Keyboard Shortcuts"),
+        )
+    }
+
+    pub fn tab_database(&self) -> String {
+        self.fallback("Database", "데이터베이스")
+    }
+
+    pub fn max_clip_size_bytes(&self) -> String {
+        let base = self.ui_id("Ditto_Options_General", 2046, "Maximum clip size in bytes");
+        if self.is_korean() {
+            format!("{base} (0 = 제한 없음)")
+        } else {
+            format!("{base} (0 for no limit)")
+        }
+    }
+
+    pub fn max_clip_size_label(&self) -> String {
+        self.ui_id("Ditto_Options_General", 2046, "Maximum clip size")
+    }
+
+    pub fn automatic_backups(&self) -> String {
+        self.fallback(
+            "Back up the database automatically",
+            "데이터베이스 자동 백업",
+        )
+    }
+
+    pub fn automatic_backups_hint(&self) -> String {
+        self.fallback(
+            "Ditto keeps up to 50 daily copies in the Backups folder.",
+            "Ditto는 Backups 폴더에 최대 50개의 일일 백업을 보관합니다.",
+        )
+    }
+
+    pub fn backup_now(&self) -> String {
+        self.fallback("Backup Now...", "지금 백업...")
+    }
+
+    pub fn compact_database(&self) -> String {
+        self.fallback("Compact Database", "데이터베이스 압축")
+    }
+
+    pub fn repair_database(&self) -> String {
+        self.fallback("Repair Database", "데이터베이스 복구")
+    }
+
+    pub fn repair_database_hint(&self) -> String {
+        self.fallback(
+            "Repair rebuilds indexes and checks database integrity.",
+            "복구는 인덱스를 다시 작성하고 데이터베이스 무결성을 검사합니다.",
+        )
+    }
+
+    pub fn backup_picker_title(&self) -> String {
+        self.ui_id(
+            "Ditto_Right_Click_Menu",
+            32962,
+            &self.ui_id("Ditto_Tray_Icon_Menu", 32960, "Back Up Ditto Database"),
+        )
+    }
+
+    pub fn file_filter_sqlite_backup(&self) -> String {
+        self.fallback(
+            "SQLite database backups (*.sqlite3)",
+            "SQLite 데이터베이스 백업 (*.sqlite3)",
+        )
+    }
+
+    pub fn database_backup_created(&self, destination: &std::path::Path) -> String {
+        if self.is_korean() {
+            format!(
+                "데이터베이스 백업이 생성되었습니다:\n\n{}",
+                destination.display()
+            )
+        } else {
+            format!("Database backup created:\n\n{}", destination.display())
+        }
+    }
+
+    pub fn database_compacted(&self) -> String {
+        self.fallback("Database compacted.", "데이터베이스를 압축했습니다.")
+    }
+
+    pub fn database_repaired(&self) -> String {
+        self.fallback(
+            "Database indexes rebuilt and integrity checks passed.",
+            "데이터베이스 인덱스를 다시 작성하고 무결성 검사를 통과했습니다.",
+        )
+    }
+
+    pub fn start_with_windows(&self) -> String {
+        self.ui_id(
+            "Ditto_Options_General",
+            2004,
+            "Start Ditto on System Startup",
+        )
+    }
+
+    pub fn max_saved_copies(&self) -> String {
+        self.ui_id(
+            "Ditto_Options_General",
+            2008,
+            "Maximum Number of Saved Copies",
+        )
+    }
+
+    pub fn expire_after(&self) -> String {
+        self.ui_id("Ditto_Options_General", 2009, "Paste Entries Expire after")
+    }
+
+    pub fn days(&self) -> String {
+        self.ui_id("Ditto_Options_General", 2043, "Days")
+    }
+
+    pub fn multi_paste_separator(&self) -> String {
+        self.ui_id(
+            "Ditto_Options_General",
+            2090,
+            "Multi-Paste clip separator ([LF] = line feed)",
+        )
+    }
+
+    pub fn multi_paste_reverse(&self) -> String {
+        self.fallback("Multi-paste in reverse order", "역순으로 다중 붙여넣기")
+    }
+
+    pub fn language_label(&self) -> String {
+        format!("{}:", self.ui_id("Ditto_Options_General", 2069, "Language"))
+    }
+
+    pub fn about_language(&self) -> String {
+        self.ui_id("Ditto_Options_General", 2073, "About Language")
+    }
+
+    pub fn about_language_message(&self, header: &LanguageHeader) -> String {
+        if self.is_korean() {
+            format!(
+                "언어 - {}\n버전 - {}\n작성자 - {}\n참고 - {}",
+                header.name, header.version, header.author, header.notes
+            )
+        } else {
+            format!(
+                "Language - {}\nVersion - {}\nAuthor - {}\nNotes - {}",
+                header.name, header.version, header.author, header.notes
+            )
+        }
+    }
+
+    pub fn theme_label(&self) -> String {
+        format!("{}:", self.ui_id("Ditto_Options_General", 2092, "Theme"))
+    }
+
+    pub fn follow_windows_theme(&self) -> String {
+        self.ui_string("FollowWindowsTheme", "(Follow windows light/dark themes)")
+    }
+
+    pub fn open_themes_folder(&self) -> String {
+        self.fallback("Open Themes Folder", "테마 폴더 열기")
+    }
+
+    pub fn import_legacy_database(&self) -> String {
+        self.fallback("Import Legacy Database...", "기존 데이터베이스 가져오기...")
+    }
+
+    pub fn activate_ditto(&self) -> String {
+        self.ui_id("Ditto_Options_Shortcuts", 2048, "Activate Ditto")
+    }
+
+    pub fn press_shortcut(&self) -> String {
+        self.fallback("Press a shortcut…", "단축키를 누르세요…")
+    }
+
+    pub fn reset_default(&self) -> String {
+        self.fallback("Reset Default", "기본값 복원")
+    }
+
+    pub fn settings_saved(&self) -> String {
+        self.fallback("Settings saved.", "설정이 저장되었습니다.")
+    }
+
+    pub fn invalid_shortcut_status(&self) -> String {
+        self.fallback(
+            "Press a shortcut with Ctrl, Alt, Shift, or Win.",
+            "Ctrl, Alt, Shift 또는 Win 키와 함께 단축키를 누르세요.",
+        )
+    }
+
+    pub fn invalid_hotkey_error(&self) -> String {
+        self.fallback(
+            "Choose a modifier and a non-modifier key.",
+            "보조 키와 일반 키를 함께 선택하세요.",
+        )
+    }
+
+    pub fn whole_number_error(&self, label: &str) -> String {
+        if self.is_korean() {
+            format!("{label}: 0부터 {} 사이의 정수를 입력하세요.", u32::MAX)
+        } else {
+            format!("{label} must be a whole number from 0 to {}.", u32::MAX)
+        }
+    }
+
+    pub fn copy_xml_hint(&self) -> String {
+        self.fallback(
+            "Copy XML files here, then reopen Options.",
+            "여기에 XML 파일을 복사한 뒤 옵션을 다시 여세요.",
+        )
+    }
+
+    pub fn open_themes_folder_error(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("테마 폴더를 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open Themes folder: {error}")
+        }
+    }
+
+    // --- Legacy import prompt & file picker ---
+
+    pub fn import_legacy_title(&self) -> String {
+        self.fallback(
+            "Import Legacy Ditto Database",
+            "기존 Ditto 데이터베이스 가져오기",
+        )
+    }
+
+    pub fn import_legacy_prompt(&self) -> String {
+        self.fallback(
+            "An original Ditto database was found. Import its clipboard history into Ditto?",
+            "기존 Ditto 데이터베이스를 찾았습니다. 클립보드 기록을 Ditto로 가져올까요?",
+        )
+    }
+
+    pub fn skip(&self) -> String {
+        self.fallback("Skip", "건너뛰기")
+    }
+
+    pub fn import(&self) -> String {
+        self.ui_id("Ditto_Tray_Icon_Menu", 32854, "Import")
+    }
+
+    pub fn import_complete(&self, clips: usize, groups: usize, duplicates: usize) -> String {
+        if self.is_korean() {
+            format!(
+                "가져오기가 완료되었습니다.\n\n가져온 클립: {clips}\n가져온 그룹: {groups}\n건너뛴 중복 클립: {duplicates}"
+            )
+        } else {
+            format!(
+                "Import complete.\n\nClips imported: {clips}\nGroups imported: {groups}\nDuplicate clips skipped: {duplicates}"
+            )
+        }
+    }
+
+    pub fn file_filter_ditto_db(&self) -> String {
+        self.fallback("Ditto databases (*.db)", "Ditto 데이터베이스 (*.db)")
+    }
+
+    pub fn file_filter_all(&self) -> String {
+        self.fallback("All files (*.*)", "모든 파일 (*.*)")
+    }
+
+    pub fn view_full_description(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32793, "View Full Description")
+    }
+
+    pub fn edit_clip(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32860, "Edit Clip")
+    }
+
+    pub fn new_clip(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32867, "New Clip")
+    }
+
+    pub fn editor_title(&self) -> String {
+        self.ui_string("Ditto_Edit", "Ditto Editor")
+    }
+
+    pub fn editor_new(&self) -> String {
+        self.ui_string("New", "New")
+    }
+
+    pub fn editor_save(&self) -> String {
+        self.ui_string("Save", "Save")
+    }
+
+    pub fn editor_save_all(&self) -> String {
+        self.ui_string("Save_All", "Save All")
+    }
+
+    pub fn editor_save_close_copy(&self) -> String {
+        self.ui_string("Save_Close", "Save, Close and Copy")
+    }
+
+    pub fn editor_close(&self) -> String {
+        self.ui_id("Ditto_GlobalHotKeys", 2, "Close")
+    }
+
+    pub fn editor_clip_fallback(&self) -> String {
+        self.ui_string("Clip", "Clip")
+    }
+
+    pub fn editor_clip_text_aria(&self) -> String {
+        self.fallback("Clip text", "클립 텍스트")
+    }
+
+    pub fn editor_update_description(&self) -> String {
+        self.ui_string("Update_Desc", "Update clip description on save?")
+    }
+
+    pub fn editor_confirm_save(&self) -> String {
+        self.ui_string("SaveChanges", "Save changes before closing?")
+    }
+
+    pub fn editor_dont_save(&self) -> String {
+        self.fallback("Don't Save", "저장 안 함")
+    }
+
+    pub fn editor_enter_text(&self) -> String {
+        self.fallback(
+            "Enter some text before saving the clip.",
+            "클립을 저장하기 전에 텍스트를 입력하세요.",
+        )
+    }
+
+    pub fn editor_clip_saved(&self) -> String {
+        self.fallback("Clip saved.", "클립이 저장되었습니다.")
+    }
+
+    pub fn editor_save_error(&self, error: &dyn std::fmt::Display) -> String {
+        format!(
+            "{}: {error}",
+            self.ui_string("ErrorSaving", "Could not save the clip")
+        )
+    }
+
+    pub fn editor_copy_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 복사할 수 없습니다: {error}")
+        } else {
+            format!("Could not copy the clip: {error}")
+        }
+    }
+
+    pub fn description_title(&self) -> String {
+        let label = self.ui_id("Ditto_Options_General", 2053, "Description");
+        let label = if label == "Description" {
+            self.fallback("Description", "설명")
+        } else {
+            label
+        };
+        format!("Ditto {label}")
+    }
+
+    pub fn description_full_text_aria(&self) -> String {
+        self.fallback("Full clip text", "전체 클립 텍스트")
+    }
+
+    pub fn description_footer(&self, chars: usize, words: usize) -> String {
+        if self.is_korean() {
+            format!("길이: {chars}  |  단어: {words}")
+        } else {
+            format!("Length: {chars}  |  Words: {words}")
+        }
+    }
+
+    pub fn editor_preview(&self) -> String {
+        self.fallback("Preview", "미리 보기")
+    }
+
+    pub fn editor_bold(&self) -> String {
+        self.fallback("Bold", "굵게")
+    }
+
+    pub fn editor_italic(&self) -> String {
+        self.fallback("Italic", "기울임")
+    }
+
+    pub fn editor_underline(&self) -> String {
+        self.fallback("Underline", "밑줄")
+    }
+
+    pub fn editor_strikethrough(&self) -> String {
+        self.fallback("Strikethrough", "취소선")
+    }
+
+    pub fn editor_color_name(&self, name: &str) -> String {
+        match name {
+            "Default" => self.fallback("Default", "기본"),
+            "Red" => self.fallback("Red", "빨강"),
+            "Blue" => self.fallback("Blue", "파랑"),
+            "Green" => self.fallback("Green", "초록"),
+            "Orange" => self.fallback("Orange", "주황"),
+            "Purple" => self.fallback("Purple", "보라"),
+            other => other.to_owned(),
+        }
+    }
+
+    pub fn description_view_rtf(&self) -> String {
+        self.fallback("View RTF", "RTF 보기")
+    }
+
+    pub fn description_view_html(&self) -> String {
+        self.fallback("View HTML", "HTML 보기")
+    }
+
+    pub fn description_view_text(&self) -> String {
+        self.fallback("View Text", "텍스트 보기")
+    }
+
+    pub fn description_view_image(&self) -> String {
+        self.fallback("View Image", "이미지 보기")
+    }
+
+    pub fn description_actual_size(&self) -> String {
+        self.fallback("Actual Size", "실제 크기")
+    }
+
+    pub fn description_fit_image(&self) -> String {
+        self.fallback("Scale Image to Fit Window", "창에 맞게 이미지 크기 조정")
+    }
+
+    pub fn description_wrap_off(&self) -> String {
+        self.fallback("Turn Off Text Wrap", "자동 줄 바꿈 끄기")
+    }
+
+    pub fn description_wrap_on(&self) -> String {
+        self.fallback("Wrap Text", "자동 줄 바꿈")
+    }
+
+    pub fn search_options(&self) -> String {
+        self.ui_string("SearchOptionsTooltip", "Search Options")
+    }
+
+    pub fn search_description(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32873, "Search Description")
+    }
+
+    pub fn search_full_text(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32874, "Search Full Text")
+    }
+
+    pub fn search_quick_paste(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32875, "Search Quick Paste")
+    }
+
+    pub fn search_contains(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32876, "Contains Text Search")
+    }
+
+    pub fn search_regex(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32899, "Regular Expression Search")
+    }
+
+    pub fn search_wildcard(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32903, "Wildcard Search")
+    }
+
+    pub fn show_starred_clips(&self) -> String {
+        self.fallback("Show Starred Clips", "별표 표시된 클립 보기")
+    }
+
+    pub fn star_clip(&self) -> String {
+        self.fallback("Star Clip", "클립에 별표 표시")
+    }
+
+    pub fn unstar_clip(&self) -> String {
+        self.fallback("Unstar Clip", "클립 별표 해제")
+    }
+
+    pub fn quick_paste_text(&self) -> String {
+        self.ui_id("Ditto_Clip_Properties", 2125, "Quick Paste Text")
+    }
+
+    pub fn quick_paste_text_menu(&self) -> String {
+        format!("{}...", self.quick_paste_text())
+    }
+
+    pub fn no_starred_clips(&self) -> String {
+        self.fallback(
+            "There are no starred clips.",
+            "별표 표시된 클립이 없습니다.",
+        )
+    }
+
+    pub fn err_save_search_settings(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("검색 설정을 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save search settings: {error}")
+        }
+    }
+
+    pub fn err_clip_not_found(&self) -> String {
+        self.fallback(
+            "The clip no longer exists.",
+            "클립이 더 이상 존재하지 않습니다.",
+        )
+    }
+
+    pub fn err_read_quick_paste_text(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("빠른 붙여넣기 텍스트를 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read Quick Paste text: {error}")
+        }
+    }
+
+    pub fn err_save_quick_paste_text(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("빠른 붙여넣기 텍스트를 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save Quick Paste text: {error}")
+        }
+    }
+
+    pub fn err_change_starred(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("별표 상태를 변경할 수 없습니다: {error}")
+        } else {
+            format!("Could not change starred status: {error}")
+        }
+    }
+
+    pub fn no_editable_text(&self) -> String {
+        self.fallback(
+            "The selected clips do not contain editable text.",
+            "선택한 클립에 편집 가능한 텍스트가 없습니다.",
+        )
+    }
+
+    pub fn open_selected_clips_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("선택한 클립을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the selected clips: {error}")
+        }
+    }
+
+    pub fn open_clip_editor_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 편집기를 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the clip editor: {error}")
+        }
+    }
+
+    pub fn read_clip_description_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 설명을 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read clip description: {error}")
+        }
+    }
+
+    pub fn open_description_window_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("설명 창을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the description window: {error}")
+        }
+    }
+}
+
+fn decode_xml_bytes(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let (valid, tail) = rest.split_at(error.valid_up_to());
+                if let Ok(valid) = std::str::from_utf8(valid) {
+                    output.push_str(valid);
+                }
+                output.push(char::from(tail[0]));
+                rest = &tail[1..];
+            }
+        }
+    }
+    output
+}
+
+fn escape_bare_ampersands(xml: &str) -> String {
+    if !xml.contains('&') {
+        return xml.to_owned();
+    }
+    let mut output = String::with_capacity(xml.len() + 32);
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if is_xml_entity(&xml[i + 1..]) {
+                output.push('&');
+            } else {
+                output.push_str("&amp;");
+            }
+            i += 1;
+        } else {
+            let ch = xml[i..].chars().next().unwrap();
+            output.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    output
+}
+
+fn is_xml_entity(after_amp: &str) -> bool {
+    if after_amp.starts_with("amp;")
+        || after_amp.starts_with("lt;")
+        || after_amp.starts_with("gt;")
+        || after_amp.starts_with("quot;")
+        || after_amp.starts_with("apos;")
+    {
+        return true;
+    }
+    if let Some(rest) = after_amp.strip_prefix("#x")
+        && let Some(end) = rest.find(';')
+    {
+        return end > 0 && rest[..end].bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    if let Some(rest) = after_amp.strip_prefix('#')
+        && let Some(end) = rest.find(';')
+    {
+        return end > 0 && rest[..end].bytes().all(|byte| byte.is_ascii_digit());
+    }
+    false
+}
+
+fn strip_shortcut(text: &str) -> &str {
+    text.split('\t').next().unwrap_or(text)
+}
+
+fn strip_mnemonic(text: &str) -> String {
+    let mut text = text.to_owned();
+    // Strip trailing CJK-style accelerator suffixes like "(&A)" or "(&O)"
+    if text.len() >= 4 {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        if bytes[len - 4] == b'('
+            && bytes[len - 3] == b'&'
+            && bytes[len - 2].is_ascii_alphanumeric()
+            && bytes[len - 1] == b')'
+        {
+            text.truncate(len - 4);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            match chars.peek() {
+                Some('&') => {
+                    out.push('&');
+                    chars.next();
+                }
+                Some(next) if !next.is_whitespace() => {
+                    // Mnemonic marker before an accelerator character; skip the '&'.
+                }
+                _ => out.push('&'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ships_and_parses_every_original_ditto_language_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let names = languages.names();
+        assert_eq!(names.len(), BUILT_INS.len());
+        assert!(names.iter().any(|name| name == "English"));
+        assert!(names.iter().any(|name| name == "Korean"));
+        for name in &names {
+            let lang = languages.load(Some(name))?;
+            assert_eq!(lang.header.name, *name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_korean_and_english_strings_from_original_xml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+
+        let en = languages.load(Some("English"))?;
+        assert!(!en.is_korean());
+        assert_eq!(en.header.language_code, "eng");
+        assert_eq!(en.tab_general(), "General");
+        assert_eq!(en.tab_shortcuts(), "Keyboard Shortcuts");
+        assert_eq!(en.start_with_windows(), "Start Ditto on System Startup");
+        assert_eq!(en.search_placeholder(), "Search");
+        assert_eq!(en.special_paste(), "Special Paste");
+        assert_eq!(en.ok(), "OK");
+        assert_eq!(en.cancel(), "Cancel");
+        assert_eq!(en.apply(), "Apply");
+        assert_eq!(en.tray_show_quick_paste(), "Show Quick Paste");
+
+        let ko = languages.load(Some("Korean"))?;
+        assert!(ko.is_korean());
+        assert_eq!(ko.header.language_code, "kor");
+        assert_eq!(ko.header.author, "coreVoid");
+        assert_eq!(ko.tab_general(), "일반");
+        assert_eq!(ko.tab_shortcuts(), "키보드 단축키");
+        assert_eq!(ko.start_with_windows(), "시스템 시작 시 Ditto 실행");
+        assert_eq!(ko.max_saved_copies(), "저장된 복사본 최대 수");
+        assert_eq!(ko.expire_after(), "붙여넣기 항목 만료 기간");
+        assert_eq!(ko.days(), "일");
+        assert_eq!(ko.language_label(), "언어:");
+        assert_eq!(ko.about_language(), "언어 정보");
+        assert_eq!(ko.theme_label(), "테마:");
+        assert_eq!(
+            ko.follow_windows_theme(),
+            "(Windows 라이트/다크 테마 따르기)"
+        );
+        assert_eq!(ko.activate_ditto(), "Ditto 활성화");
+        assert_eq!(ko.ok(), "확인");
+        assert_eq!(ko.cancel(), "취소");
+        assert_eq!(ko.apply(), "적용");
+        assert_eq!(ko.search_placeholder(), "검색");
+        assert_eq!(ko.groups(), "그룹");
+        assert_eq!(ko.move_to_group(), "그룹으로 이동");
+        assert_eq!(ko.new_group(), "새 그룹");
+        assert_eq!(ko.delete_group(), "그룹 삭제");
+        assert_eq!(ko.paste(), "붙여넣기");
+        assert_eq!(ko.special_paste(), "특수 붙여넣기");
+        assert_eq!(ko.make_top_sticky(), "상단 고정 클립 설정");
+        assert_eq!(ko.remove_sticky(), "고정 설정 제거");
+        assert_eq!(ko.tray_show_quick_paste(), "빠른 붙여넣기 표시");
+        assert_eq!(ko.tray_options(), "옵션...");
+        assert_eq!(ko.tray_quit(), "종료");
+        assert_eq!(ko.import(), "가져오기");
+
+        // Every Special Paste mode has a distinct, non-empty label in Korean.
+        for &(_, mode) in PasteMode::SPECIAL {
+            let en_label = en.special_paste_label(mode);
+            let ko_label = ko.special_paste_label(mode);
+            assert!(!en_label.is_empty());
+            assert!(!ko_label.is_empty());
+            assert_ne!(en_label, ko_label);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strips_mnemonics_shortcuts_and_handles_latin1_and_custom_xml() -> Result<()> {
+        assert_eq!(strip_mnemonic("&Options"), "Options");
+        assert_eq!(strip_mnemonic("Copy && Paste"), "Copy & Paste");
+        assert_eq!(strip_mnemonic("A & B"), "A & B");
+        assert_eq!(strip_mnemonic("変換して貼り付け(&C)"), "変換して貼り付け");
+        assert_eq!(
+            strip_shortcut("Paste Plain Text Only\tShift-Enter"),
+            "Paste Plain Text Only"
+        );
+
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("Custom.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Ditto_Language_File Version="2" Author="Tester" Notes="Note" LanguageCode="tst">
+  <Ditto_Options_General>
+    <Item English_Text="General" ID="-1">Custom General</Item>
+    <Item English_Text="Start Ditto on System Startup" ID="2004">&amp;Custom Startup</Item>
+  </Ditto_Options_General>
+  <Ditto_String_Table>
+    <Item English_Text="Search" ID="Search">Line1\nLine2</Item>
+  </Ditto_String_Table>
+</Ditto_Language_File>"#,
+        )?;
+        fs::write(dir.path().join("Broken.xml"), "<not-valid")?;
+
+        let languages = Languages::new(dir.path().to_path_buf());
+        assert!(languages.names().iter().any(|name| name == "Custom"));
+        let custom = languages.load(Some("custom"))?;
+        assert_eq!(custom.header.author, "Tester");
+        assert_eq!(custom.tab_general(), "Custom General");
+        assert_eq!(custom.start_with_windows(), "Custom Startup");
+        assert_eq!(custom.search_placeholder(), "Line1\nLine2");
+        assert!(languages.load(Some("Broken")).is_err());
+        assert!(languages.load(Some("NonExistent")).is_err());
+        assert_eq!(
+            languages.load_or_default(Some("NonExistent")).header.name,
+            "English"
+        );
+        Ok(())
+    }
+}

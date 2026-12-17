@@ -53,6 +53,25 @@ pub enum Event {
     Quit,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrayLabels {
+    pub show_quick_paste: String,
+    pub options: String,
+    pub import_legacy: String,
+    pub quit: String,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            show_quick_paste: "Show Quick Paste".into(),
+            options: "Options...".into(),
+            import_legacy: "Import Legacy Database...".into(),
+            quit: "Quit Ditto".into(),
+        }
+    }
+}
+
 thread_local! {
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static FORMATS: Cell<Option<ClipboardFormats>> = const { Cell::new(None) };
@@ -61,6 +80,7 @@ thread_local! {
     static RETRIES: Cell<u8> = const { Cell::new(0) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static REGISTERED_HOTKEY: Cell<Option<(i32, Hotkey)>> = const { Cell::new(None) };
+    static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
 }
 
 pub struct Listener {
@@ -69,7 +89,7 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn new(sender: Sender<Event>, hotkey: Hotkey) -> Result<Self> {
+    pub fn new(sender: Sender<Event>, hotkey: Hotkey, tray_labels: TrayLabels) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
@@ -103,6 +123,7 @@ impl Listener {
             };
             let listener = Self { window, instance };
             EVENTS.replace(Some(sender));
+            TRAY_LABELS.replace(tray_labels);
             FORMATS.set(Some(ClipboardFormats::register()?));
             LAST_CAPTURE.set(None);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
@@ -112,6 +133,10 @@ impl Listener {
             add_tray(window, hotkey).context("Could not add the Ditto system tray icon")?;
             Ok(listener)
         }
+    }
+
+    pub fn update_tray_labels(&self, labels: TrayLabels) {
+        TRAY_LABELS.replace(labels);
     }
 
     pub fn update_hotkey(&self, hotkey: Hotkey) -> Result<()> {
@@ -379,21 +404,28 @@ pub fn report_message(owner: Option<HWND>, message: &str, error: bool) {
 pub fn choose_legacy_database(
     owner: HWND,
     initial_folder: Option<&Path>,
+    title: &str,
+    filter_ditto: &str,
+    filter_all: &str,
 ) -> Result<Option<PathBuf>> {
     let initial_folder: Option<Vec<u16>> =
         initial_folder.map(|path| path.as_os_str().encode_wide().chain([0]).collect());
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let filter: Vec<u16> = format!("{filter_ditto}\0*.db\0{filter_all}\0*.*\0\0")
+        .encode_utf16()
+        .collect();
     let mut file = vec![0u16; 32_768];
     let mut picker = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: w!("Ditto databases (*.db)\0*.db\0All files (*.*)\0*.*\0"),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         lpstrInitialDir: initial_folder
             .as_ref()
             .map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
-        lpstrTitle: w!("Import Legacy Ditto Database"),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -413,16 +445,24 @@ pub fn choose_legacy_database(
     Ok(None)
 }
 
-pub fn choose_backup_destination(owner: HWND) -> Result<Option<PathBuf>> {
+pub fn choose_backup_destination(
+    owner: HWND,
+    title: &str,
+    filter_sqlite: &str,
+) -> Result<Option<PathBuf>> {
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let filter: Vec<u16> = format!("{filter_sqlite}\0*.sqlite3\0\0")
+        .encode_utf16()
+        .collect();
     let mut file = vec![0u16; 32_768];
     let mut picker = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: w!("SQLite database backups (*.sqlite3)\0*.sqlite3\0\0"),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
-        lpstrTitle: w!("Back Up Ditto Database"),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         lpstrDefExt: w!("sqlite3"),
         Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
@@ -792,21 +832,26 @@ fn add_tray(window: HWND, hotkey: Hotkey) -> Result<()> {
 }
 
 fn tray_menu(window: HWND, target: HWND) {
+    let labels = TRAY_LABELS.with_borrow(Clone::clone);
+    let show: Vec<u16> = labels.show_quick_paste.encode_utf16().chain([0]).collect();
+    let options: Vec<u16> = labels.options.encode_utf16().chain([0]).collect();
+    let import_legacy: Vec<u16> = labels.import_legacy.encode_utf16().chain([0]).collect();
+    let quit: Vec<u16> = labels.quit.encode_utf16().chain([0]).collect();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let mut cursor = POINT::default();
-        if AppendMenuW(menu, MF_STRING, SHOW as usize, w!("Show Quick Paste")).is_ok()
-            && AppendMenuW(menu, MF_STRING, OPTIONS as usize, w!("Options...")).is_ok()
+        if AppendMenuW(menu, MF_STRING, SHOW as usize, PCWSTR(show.as_ptr())).is_ok()
+            && AppendMenuW(menu, MF_STRING, OPTIONS as usize, PCWSTR(options.as_ptr())).is_ok()
             && AppendMenuW(
                 menu,
                 MF_STRING,
                 IMPORT_LEGACY as usize,
-                w!("Import Legacy Database..."),
+                PCWSTR(import_legacy.as_ptr()),
             )
             .is_ok()
-            && AppendMenuW(menu, MF_STRING, QUIT as usize, w!("Quit Ditto")).is_ok()
+            && AppendMenuW(menu, MF_STRING, QUIT as usize, PCWSTR(quit.as_ptr())).is_ok()
             && GetCursorPos(&mut cursor).is_ok()
         {
             let _ = SetForegroundWindow(window);

@@ -29,17 +29,18 @@ Ditto is an extension to the standard windows clipboard. It saves each item plac
 - No cloud
 - No telemetry
 
-## Rust + GPUI preview (Phase 1)
+## Rust + GPUI preview
 
 Build with stable Rust and the MSVC C++ build tools on Windows: `cargo build --release --locked`.
 Run `target\release\ditto.exe`. The app starts in the system tray.
 
-1. Copy plain text in another application.
+1. Copy text, rich text (HTML or RTF), an image (DIB or PNG), or files from Explorer.
 2. Press **Ctrl + backtick** (the key below Esc on a US keyboard), or choose **Show Quick Paste** from the tray icon.
 3. Type to search recent clips, use **↑ / ↓** to select one, then press **Enter** to paste into the previous window. **Esc** closes the popup without pasting.
 4. To stop recording clipboard changes, choose **Quit Ditto** from the tray icon.
 
-Phase 1 records Unicode plain text only. Clipboard history is stored unencrypted in
+Quick Paste keeps all supported formats from each copy and restores them together, so the
+destination application can choose the format it supports. Clipboard history is stored unencrypted in
 `%LOCALAPPDATA%\DittoRust\history.sqlite3`; it is separate from the C++ Ditto database.
 Quit the Rust app before deleting that file to clear its history. Windows can block
 automatic paste into a more privileged app; in that case, paste manually from the clipboard.

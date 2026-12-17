@@ -4,6 +4,7 @@ use std::slice;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
+use ditto_core::{Format, Formats};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -18,6 +19,8 @@ use windows::core::{Error, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
+const DIB: u32 = 8; // CF_DIB
+const FILE_DROP: u32 = 15; // CF_HDROP
 const HOTKEY: i32 = 1;
 const TRAY_ID: u32 = 1;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -27,7 +30,7 @@ const SHOW: u32 = 1;
 const QUIT: u32 = 2;
 
 pub enum Event {
-    Clipboard(String),
+    Clipboard(Formats),
     Show(HWND),
     Quit,
 }
@@ -99,7 +102,7 @@ impl Listener {
         }
     }
 
-    pub fn paste(&self, target: HWND, text: &str) -> Result<()> {
+    pub fn paste(&self, target: HWND, clip: &Formats) -> Result<()> {
         unsafe {
             ensure!(
                 !target.is_invalid() && IsWindow(Some(target)).as_bool(),
@@ -109,7 +112,7 @@ impl Listener {
                 .get()
                 .context("Clipboard formats are not registered.")?;
             let clipboard = Clipboard::open(self.window).context("The clipboard is busy.")?;
-            clipboard.write(text, formats)?;
+            clipboard.write(clip, formats)?;
             drop(clipboard);
 
             ensure!(
@@ -244,8 +247,8 @@ fn capture(window: HWND) {
             SetTimer(Some(window), CAPTURE_TIMER, 35, None);
         }
     }
-    if let Ok(Some(text)) = result {
-        send(Event::Clipboard(text));
+    if let Ok(Some(formats)) = result {
+        send(Event::Clipboard(formats));
     }
 }
 
@@ -257,9 +260,21 @@ struct ClipboardFormats {
     exclude_from_monitoring: u32,
     include_in_history: u32,
     upload_to_cloud: u32,
+    html: u32,
+    rtf: u32,
+    png: u32,
 }
 
 impl ClipboardFormats {
+    const PASTE_ORDER: [Format; 6] = [
+        Format::Html,
+        Format::Rtf,
+        Format::Png,
+        Format::Dib,
+        Format::FileDrop,
+        Format::UnicodeText,
+    ];
+
     fn register() -> Result<Self> {
         fn register(name: PCWSTR) -> Result<u32> {
             let format = unsafe { RegisterClipboardFormatW(name) };
@@ -273,7 +288,21 @@ impl ClipboardFormats {
             exclude_from_monitoring: register(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
             include_in_history: register(w!("CanIncludeInClipboardHistory"))?,
             upload_to_cloud: register(w!("CanUploadToCloudClipboard"))?,
+            html: register(w!("HTML Format"))?,
+            rtf: register(w!("Rich Text Format"))?,
+            png: register(w!("PNG"))?,
         })
+    }
+
+    fn id(self, format: Format) -> u32 {
+        match format {
+            Format::UnicodeText => UNICODE_TEXT,
+            Format::Rtf => self.rtf,
+            Format::FileDrop => FILE_DROP,
+            Format::Dib => DIB,
+            Format::Html => self.html,
+            Format::Png => self.png,
+        }
     }
 
     fn should_ignore(self) -> bool {
@@ -292,20 +321,51 @@ impl ClipboardFormats {
         }
     }
 
-    fn publish_text(
+    fn collect(self, mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Formats {
+        Format::ALL
+            .into_iter()
+            .filter_map(|format| {
+                let data = read(self.id(format))?;
+                if format == Format::UnicodeText {
+                    let units: Vec<u16> = data
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
+                        .collect();
+                    return decode_text(&units).map(|text| (format, text.into_bytes()));
+                }
+                (!data.is_empty()).then_some((format, data))
+            })
+            .collect()
+    }
+
+    fn publish(
         self,
-        text: &str,
+        clip: &Formats,
         mut publish: impl FnMut(u32, &[u8]) -> windows::core::Result<()>,
     ) -> windows::core::Result<()> {
         let opt_out = 0u32.to_le_bytes();
         publish(self.upload_to_cloud, &opt_out)?;
         publish(self.include_in_history, &opt_out)?;
-        let utf16: Vec<u8> = text
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        publish(UNICODE_TEXT, &utf16)
+        for format in Self::PASTE_ORDER {
+            let Some(data) = clip.get(&format) else {
+                continue;
+            };
+            if format == Format::UnicodeText {
+                let text = String::from_utf8_lossy(data);
+                let utf16: Vec<u8> = text
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                publish(self.id(format), &utf16)?;
+            } else {
+                publish(self.id(format), data)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -315,28 +375,32 @@ impl Clipboard {
         Ok(Self)
     }
 
-    fn read(&self, listener: HWND) -> Option<String> {
+    fn read(&self, listener: HWND) -> Option<Formats> {
         unsafe {
             let sequence = GetClipboardSequenceNumber();
             if LAST_CAPTURE.get() == Some(sequence) {
                 return None;
             }
-            let text = if GetClipboardOwner().ok() == Some(listener)
-                || IsClipboardFormatAvailable(UNICODE_TEXT).is_err()
-                || FORMATS.get().is_some_and(ClipboardFormats::should_ignore)
-            {
-                None
+            let formats = FORMATS.get()?;
+            let clip = if GetClipboardOwner().ok() == Some(listener) || formats.should_ignore() {
+                Formats::new()
             } else {
-                GetClipboardData(UNICODE_TEXT).ok().and_then(read_text)
+                formats.collect(|id| {
+                    IsClipboardFormatAvailable(id).ok()?;
+                    let handle = GetClipboardData(id).ok()?;
+                    with_clipboard_buffer(handle, |source, bytes| {
+                        slice::from_raw_parts(source, bytes).to_vec()
+                    })
+                })
             };
             LAST_CAPTURE.set(Some(GetClipboardSequenceNumber()));
-            text
+            (!clip.is_empty()).then_some(clip)
         }
     }
 
-    fn write(&self, text: &str, formats: ClipboardFormats) -> windows::core::Result<()> {
+    fn write(&self, clip: &Formats, formats: ClipboardFormats) -> windows::core::Result<()> {
         unsafe { EmptyClipboard()? };
-        formats.publish_text(text, Self::set_data)
+        formats.publish(clip, Self::set_data)
     }
 
     fn set_data(format: u32, data: &[u8]) -> windows::core::Result<()> {
@@ -366,15 +430,6 @@ impl Drop for Clipboard {
             let _ = CloseClipboard();
         }
     }
-}
-
-fn read_text(handle: HANDLE) -> Option<String> {
-    with_clipboard_buffer(handle, |source, bytes| unsafe {
-        decode_text(slice::from_raw_parts(
-            source.cast::<u16>(),
-            bytes / size_of::<u16>(),
-        ))
-    })?
 }
 
 fn with_clipboard_buffer<T>(handle: HANDLE, read: impl FnOnce(*const u8, usize) -> T) -> Option<T> {
@@ -452,7 +507,19 @@ fn tray_menu(window: HWND, target: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipboardFormats, UNICODE_TEXT, decode_text};
+    use super::*;
+
+    fn registered_formats() -> ClipboardFormats {
+        ClipboardFormats {
+            ditto: 1,
+            exclude_from_monitoring: 2,
+            include_in_history: 3,
+            upload_to_cloud: 4,
+            html: 0xc000,
+            rtf: 0xc001,
+            png: 0xc002,
+        }
+    }
 
     #[test]
     fn unicode_text_uses_first_terminator_and_ignores_buffer_padding() {
@@ -465,15 +532,11 @@ mod tests {
 
     #[test]
     fn paste_sets_both_dword_opt_outs_before_the_text() {
-        let formats = ClipboardFormats {
-            ditto: 1,
-            exclude_from_monitoring: 2,
-            include_in_history: 3,
-            upload_to_cloud: 4,
-        };
+        let formats = registered_formats();
+        let clip = Formats::from([(Format::UnicodeText, "é".as_bytes().to_vec())]);
         let mut published = Vec::new();
         formats
-            .publish_text("é", |format, data| {
+            .publish(&clip, |format, data| {
                 published.push((format, data.to_vec()));
                 Ok(())
             })
@@ -488,7 +551,7 @@ mod tests {
         );
 
         published.clear();
-        let result = formats.publish_text("é", |format, data| {
+        let result = formats.publish(&clip, |format, data| {
             published.push((format, data.to_vec()));
             if format == formats.include_in_history {
                 Err(windows::Win32::Foundation::E_FAIL.into())
@@ -498,5 +561,44 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(published, [(4, vec![0; 4]), (3, vec![0; 4])]);
+    }
+
+    #[test]
+    fn collects_and_republishes_every_native_format() {
+        let formats = registered_formats();
+        let native = [
+            (formats.html, b"HTML\0".as_slice()),
+            (formats.rtf, b"RTF\0".as_slice()),
+            (formats.png, b"png".as_slice()),
+            (DIB, b"dib".as_slice()),
+            (FILE_DROP, b"drop".as_slice()),
+            (UNICODE_TEXT, b"x\0\0\0".as_slice()),
+        ];
+        let clip = formats.collect(|id| {
+            native
+                .iter()
+                .find(|(format, _)| *format == id)
+                .map(|(_, data)| data.to_vec())
+        });
+        assert_eq!(clip.len(), native.len());
+        assert_eq!(clip[&Format::UnicodeText], b"x");
+        let mut published = Vec::new();
+        formats
+            .publish(&clip, |id, data| {
+                published.push((id, data.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            &published[2..],
+            &native.map(|(id, data)| (id, data.to_vec()))
+        );
+    }
+
+    #[test]
+    fn captures_rich_data_without_unicode_text() {
+        let formats = registered_formats();
+        let clip = formats.collect(|id| (id == formats.html).then(|| b"HTML\0".to_vec()));
+        assert_eq!(clip, Formats::from([(Format::Html, b"HTML\0".to_vec())]));
     }
 }

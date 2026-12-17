@@ -3033,8 +3033,10 @@ impl QuickPaste {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
+                    .gap_x_2()
+                    .gap_y_1()
                     .child(if move_to_group {
                         lang.move_to_group_shortcut()
                     } else if group {
@@ -3043,32 +3045,42 @@ impl QuickPaste {
                         lang.clip_shortcut()
                     })
                     .child(
-                        shortcut_field(
-                            "clip-shortcut",
-                            &self.shortcut_focus,
-                            hotkey,
-                            recording,
-                            &lang,
-                        )
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.begin_clip_shortcut(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Checkbox::new("clip-shortcut-global")
-                            .small()
-                            .label(lang.global_clip_shortcut())
-                            .checked(global)
-                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                                if let Panel::Properties {
-                                    global, recording, ..
-                                } = &mut view.panel
-                                {
-                                    *global = *checked;
-                                    *recording = false;
-                                    cx.notify();
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .max_w_full()
+                            .child(
+                                shortcut_field(
+                                    "clip-shortcut",
+                                    &self.shortcut_focus,
+                                    hotkey,
+                                    recording,
+                                    &lang,
+                                )
+                                .w_auto()
+                                .min_w(px(106.))
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| view.begin_clip_shortcut(window, cx),
+                                )),
+                            )
+                            .child(
+                                Checkbox::new("clip-shortcut-global")
+                                    .small()
+                                    .label(lang.global_clip_shortcut())
+                                    .checked(global)
+                                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                        if let Panel::Properties {
+                                            global, recording, ..
+                                        } = &mut view.panel
+                                        {
+                                            *global = *checked;
+                                            *recording = false;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                     ),
             )
             .child(div().text_size(px(12.)).child(lang.shortcut_hint()))

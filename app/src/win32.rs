@@ -24,6 +24,8 @@ use windows::Win32::UI::{
 };
 use windows::core::{Error, PCWSTR, PWSTR, w};
 
+use crate::options::DatabaseAction;
+
 const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8; // CF_DIB
@@ -46,6 +48,8 @@ pub enum Event {
     HistoryChanged,
     ChooseLegacyDatabase(HWND),
     ImportLegacyDatabase(PathBuf, Option<HWND>),
+    DatabaseMaintenance(DatabaseAction, HWND),
+    AutomaticMaintenance,
     Quit,
 }
 
@@ -401,6 +405,36 @@ pub fn choose_legacy_database(
     ensure!(
         error.0 == 0,
         "Could not open the database picker (error {:#x})",
+        error.0
+    );
+    Ok(None)
+}
+
+pub fn choose_backup_destination(owner: HWND) -> Result<Option<PathBuf>> {
+    let mut file = vec![0u16; 32_768];
+    let mut picker = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: w!("SQLite database backups (*.sqlite3)\0*.sqlite3\0\0"),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: w!("Back Up Ditto Database"),
+        lpstrDefExt: w!("sqlite3"),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut picker) }.as_bool() {
+        let end = file
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(file.len());
+        return Ok(Some(OsString::from_wide(&file[..end]).into()));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    ensure!(
+        error.0 == 0,
+        "Could not choose the backup destination (error {:#x})",
         error.0
     );
     Ok(None)

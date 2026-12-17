@@ -6,6 +6,8 @@ use rusqlite::{Connection, Error, OptionalExtension, Result, Row, TransactionBeh
 mod legacy;
 pub use legacy::{ImportError, ImportSummary, default_legacy_database};
 
+mod maintenance;
+
 pub const ROOT_GROUP_ID: i64 = -1;
 
 const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
@@ -14,8 +16,8 @@ const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
     SELECT Main.lID FROM Main JOIN subtree ON Main.lParentID = subtree.id
     WHERE Main.bIsGroup = 1
 )";
-const PRUNABLE_CLIP: &str =
-    "bIsGroup = 0 AND lParentID <= 0 AND stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL";
+const PRUNABLE_CLIP: &str = "bIsGroup = 0 AND lParentID <= 0 AND
+    stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL AND retentionProtected = 0";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
@@ -179,6 +181,12 @@ impl History {
                 [],
             )?;
         }
+        if !has_main_column("retentionProtected")? {
+            transaction.execute(
+                "ALTER TABLE Main ADD COLUMN retentionProtected INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         if version < 2 {
             transaction.pragma_update(None, "user_version", 2)?;
         }
@@ -257,12 +265,6 @@ impl History {
     ) -> Result<usize> {
         let transaction = self.0.transaction()?;
         let mut removed = 0;
-        if let Some(days) = expire_after_days {
-            removed += transaction.execute(
-                &format!("DELETE FROM Main WHERE {PRUNABLE_CLIP} AND lDate > 0 AND lDate < ?1"),
-                [now_secs.saturating_sub(i64::from(days) * 86_400)],
-            )?;
-        }
         if let Some(max_copies) = max_copies {
             removed += transaction.execute(
                 &format!(
@@ -273,8 +275,25 @@ impl History {
                 [max_copies],
             )?;
         }
+        if let Some(days) = expire_after_days.filter(|&days| days > 0) {
+            removed += transaction.execute(
+                &format!("DELETE FROM Main WHERE {PRUNABLE_CLIP} AND lDate > 0 AND lDate < ?1"),
+                [now_secs.saturating_sub(i64::from(days) * 86_400)],
+            )?;
+        }
         transaction.commit()?;
         Ok(removed)
+    }
+
+    pub fn record_paste(&mut self, ids: &[i64]) -> Result<()> {
+        let transaction = self.0.transaction()?;
+        for id in ids {
+            transaction.execute(
+                "UPDATE Main SET lDate = unixepoch() WHERE lID = ?1 AND bIsGroup = 0",
+                [id],
+            )?;
+        }
+        transaction.commit()
     }
 
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Clip>> {
@@ -453,7 +472,8 @@ impl History {
         let transaction = self.0.transaction()?;
         for id in ids {
             transaction.execute(
-                "UPDATE Main SET clipOrder = (SELECT MAX(clipOrder) + 1 FROM Main)
+                "UPDATE Main SET clipOrder = (SELECT MAX(clipOrder) + 1 FROM Main),
+                                 lDate = unixepoch()
                  WHERE lID = ?1 AND bIsGroup = 0",
                 [id],
             )?;
@@ -548,11 +568,21 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(ids.len(), 3);
+        history.0.execute("UPDATE Main SET lDate = 1", [])?;
         history.bump_pasted_clips(&[ids[1], group, ids[2]])?;
         let rows = history.search("", 10)?;
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [ids[2], ids[1], ids[0], group]
+        );
+        assert_eq!(history.prune_at(None, Some(1), 86_402)?, 1);
+        assert_eq!(
+            history
+                .search("", 10)?
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [ids[2], ids[1], group]
         );
         Ok(())
     }

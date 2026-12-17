@@ -71,6 +71,7 @@ struct Entry {
     root_sticky: Option<f64>,
     group_sticky: Option<f64>,
     date: i64,
+    retention_protected: bool,
 }
 
 impl History {
@@ -135,8 +136,8 @@ impl History {
                 .to_lowercase();
             destination.execute(
                 "INSERT INTO Main(mText, searchText, CRC, clipOrder, thumbnail, lParentID,
-                                  stickyClipOrder, stickyClipGroupOrder, lDate)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                  stickyClipOrder, stickyClipGroupOrder, lDate, retentionProtected)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     clip.name,
                     search_text,
@@ -147,6 +148,7 @@ impl History {
                     clip.root_sticky,
                     clip.group_sticky,
                     clip.date,
+                    clip.retention_protected,
                 ],
             )?;
             save_formats(&destination, destination.last_insert_rowid(), &formats)?;
@@ -177,10 +179,26 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
     } else {
         "NULL"
     };
+    let date = if columns.contains("lastpastedate") {
+        "COALESCE(NULLIF(lastPasteDate, 0), lDate, 0)"
+    } else {
+        "COALESCE(lDate, 0)"
+    };
+    let shortcut = if columns.contains("lshortcut") {
+        "COALESCE(lShortCut, 0)"
+    } else {
+        "0"
+    };
+    let dont_delete = if columns.contains("ldontautodelete") {
+        "COALESCE(lDontAutoDelete, 0)"
+    } else {
+        "0"
+    };
     source
         .prepare(&format!(
             "SELECT lID, COALESCE(lParentID, -1), COALESCE(mText, ''), COALESCE(bIsGroup, 0),
-                    {order}, {root_sticky}, {group_sticky}, COALESCE(lDate, 0)
+                    {order}, {root_sticky}, {group_sticky}, {date},
+                    ({shortcut} != 0 OR {dont_delete} != 0)
              FROM Main ORDER BY lID"
         ))?
         .query_map([], |row| {
@@ -193,6 +211,7 @@ fn read_entries(source: &Connection) -> Result<Vec<Entry>> {
                 root_sticky: sticky(row.get(5)?),
                 group_sticky: sticky(row.get(6)?),
                 date: row.get(7)?,
+                retention_protected: row.get(8)?,
             })
         })?
         .collect()
@@ -427,6 +446,34 @@ mod tests {
         );
         assert_eq!(history.list_groups()?, groups);
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_paste_dates_shortcuts_and_do_not_delete_flags_affect_retention() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("Ditto.db");
+        let legacy = legacy_database(&path)?;
+        legacy.execute_batch(
+            "INSERT INTO Main(lID, lDate, mText, bIsGroup, lParentID, lShortCut,
+                              lDontAutoDelete, lastPasteDate)
+             VALUES (1, 1, 'shortcut', 0, -1, 1, 0, 1),
+                    (2, 1, 'keep', 0, -1, 0, 1, 1),
+                    (3, 1, 'pasted recently', 0, -1, 0, 0, 2),
+                    (4, 1, 'expired', 0, -1, 0, 0, 1);",
+        )?;
+        let mut history = History::open(":memory:")?;
+        assert_eq!(
+            history
+                .import_legacy(&path, |_, _| unreachable!(), |_| None)?
+                .clips,
+            4
+        );
+        assert_eq!(history.prune_at(None, Some(1), 86_402)?, 1);
+        assert!(history.search("expired", 10)?.is_empty());
+        assert_eq!(history.prune(Some(0), None)?, 1);
+        assert!(history.search("pasted recently", 10)?.is_empty());
+        assert_eq!(history.search("", 10)?.len(), 2);
         Ok(())
     }
 

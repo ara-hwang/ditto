@@ -19,6 +19,7 @@ use crate::theme::{Themes, is_default_name};
 enum Tab {
     General,
     Shortcuts,
+    Database,
 }
 
 #[derive(Clone)]
@@ -39,6 +40,15 @@ impl SelectItem for ThemeChoice {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum DatabaseAction {
+    Backup,
+    Compact,
+    Repair,
+}
+
+type DatabaseActionHandler = dyn Fn(DatabaseAction, &Window);
+
 pub struct OptionsWindow {
     draft: Settings,
     tab: Tab,
@@ -47,12 +57,14 @@ pub struct OptionsWindow {
     separator: Entity<InputState>,
     themes: Entity<SelectState<Vec<ThemeChoice>>>,
     theme_directory: PathBuf,
+    clip_size: Entity<InputState>,
     shortcut_focus: FocusHandle,
     recording: bool,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
-    _subscriptions: [Subscription; 6],
+    database_action: Box<DatabaseActionHandler>,
+    _subscriptions: [Subscription; 7],
 }
 
 impl OptionsWindow {
@@ -61,6 +73,7 @@ impl OptionsWindow {
         theme_catalog: Themes,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
+        database_action: impl Fn(DatabaseAction, &Window) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -69,9 +82,11 @@ impl OptionsWindow {
         let separator = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.multi_paste_separator.clone())
         });
+        let clip_size = numeric_state(settings.max_clip_size_bytes, window, cx);
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
+        let size_edits = cx.subscribe_in(&clip_size, window, Self::input_changed);
         let mut names = vec!["(Ditto)".to_owned()];
         names.extend(theme_catalog.names());
         let mut choices = vec![ThemeChoice {
@@ -135,16 +150,19 @@ impl OptionsWindow {
             separator,
             themes,
             theme_directory: theme_catalog.user_directory,
+            clip_size,
             shortcut_focus,
             recording: false,
             status: None,
             apply_settings: Box::new(apply_settings),
             import_legacy: Box::new(import_legacy),
+            database_action: Box::new(database_action),
             _subscriptions: [
                 maximum_edits,
                 expiration_edits,
                 separator_edits,
                 theme_edits,
+                size_edits,
                 shortcut_blur,
                 keys,
             ],
@@ -245,6 +263,8 @@ impl OptionsWindow {
             settings.expire_after_days =
                 whole_number(&self.expiration.read(cx).value(), "Expiration days")?;
         }
+        settings.max_clip_size_bytes =
+            whole_number(&self.clip_size.read(cx).value(), "Maximum clip size")?;
         ensure!(
             settings.hotkey.is_valid(),
             "Choose a modifier and a non-modifier key."
@@ -442,6 +462,55 @@ impl OptionsWindow {
                 ),
             )
     }
+
+    fn render_database(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(236.))
+                            .child("Maximum clip size in bytes (0 for no limit)"),
+                    )
+                    .child(numeric_input(&self.clip_size, true)),
+            )
+            .child(
+                Checkbox::new("automatic-backups")
+                    .small()
+                    .label("Back up the database automatically")
+                    .checked(self.draft.automatic_backups)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.automatic_backups = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child("Ditto keeps up to 50 daily copies in the Backups folder.")
+            .child(
+                div().flex().gap(px(8.)).children(
+                    [
+                        ("backup-database", "Backup Now...", DatabaseAction::Backup),
+                        (
+                            "compact-database",
+                            "Compact Database",
+                            DatabaseAction::Compact,
+                        ),
+                        ("repair-database", "Repair Database", DatabaseAction::Repair),
+                    ]
+                    .map(|(id, title, action)| {
+                        dialog_button(id, title, cx).on_click(cx.listener(
+                            move |view, _, window, _| (view.database_action)(action, window),
+                        ))
+                    }),
+                ),
+            )
+            .child("Repair rebuilds indexes and checks database integrity.")
+    }
 }
 
 impl Render for OptionsWindow {
@@ -462,7 +531,8 @@ impl Render for OptionsWindow {
                     .items_end()
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", "General", cx))
-                    .child(self.render_tab(Tab::Shortcuts, "shortcuts", "Keyboard Shortcuts", cx)),
+                    .child(self.render_tab(Tab::Shortcuts, "shortcuts", "Keyboard Shortcuts", cx))
+                    .child(self.render_tab(Tab::Database, "database", "Database", cx)),
             )
             .child(
                 div()
@@ -474,6 +544,7 @@ impl Render for OptionsWindow {
                     .child(match self.tab {
                         Tab::General => self.render_general(cx),
                         Tab::Shortcuts => self.render_shortcuts(window, cx),
+                        Tab::Database => self.render_database(cx),
                     }),
             )
             .child(

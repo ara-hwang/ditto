@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 
+use crate::Formats;
+
 use serde::{Deserialize, Serialize};
 
 use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
@@ -116,6 +118,8 @@ pub struct Settings {
     pub multi_paste_separator: String,
     pub multi_paste_reverse: bool,
     pub theme: Option<String>,
+    pub max_clip_size_bytes: u32,
+    pub automatic_backups: bool,
 }
 
 impl Default for Settings {
@@ -130,11 +134,20 @@ impl Default for Settings {
             multi_paste_separator: DEFAULT_SEPARATOR.into(),
             multi_paste_reverse: DEFAULT_REVERSE,
             theme: None,
+            max_clip_size_bytes: 0,
+            automatic_backups: true,
         }
     }
 }
 
 impl Settings {
+    pub fn allows_clip(&self, formats: &Formats) -> bool {
+        self.max_clip_size_bytes == 0
+            || formats
+                .values()
+                .all(|bytes| bytes.len() <= self.max_clip_size_bytes as usize)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let data = match fs::read(path) {
             Ok(data) => data,
@@ -190,7 +203,25 @@ mod tests {
         assert_eq!(settings.expire_after_days, 5);
         assert_eq!(settings.multi_paste_separator, "[LF]");
         assert!(settings.multi_paste_reverse);
+        assert_eq!(settings.max_clip_size_bytes, 0);
+        assert!(settings.automatic_backups);
         Ok(())
+    }
+
+    #[test]
+    fn clip_size_limit_checks_each_format_and_zero_is_unlimited() {
+        use crate::Format;
+
+        let mut formats =
+            Formats::from([(Format::UnicodeText, vec![0; 4]), (Format::Rtf, vec![0; 4])]);
+        let limit = Settings {
+            max_clip_size_bytes: 4,
+            ..Settings::default()
+        };
+        assert!(limit.allows_clip(&formats));
+        formats.insert(Format::Dib, vec![0; 5]);
+        assert!(!limit.allows_clip(&formats));
+        assert!(Settings::default().allows_clip(&formats));
     }
 
     #[test]
@@ -215,6 +246,8 @@ mod tests {
             multi_paste_separator: " | [lf] ".into(),
             multi_paste_reverse: false,
             theme: Some("Nord".into()),
+            max_clip_size_bytes: 128,
+            automatic_backups: false,
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

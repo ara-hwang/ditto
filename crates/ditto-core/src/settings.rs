@@ -7,6 +7,7 @@ use crate::Formats;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capture::{CaptureSettings, MAX_CAPTURE_DELAY_MS};
 use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
 use crate::search::SearchOptions;
 
@@ -149,6 +150,7 @@ pub struct Settings {
     pub max_clip_size_bytes: u32,
     pub automatic_backups: bool,
     pub search: SearchOptions,
+    pub capture: CaptureSettings,
 }
 
 pub const POSITION_COUNT: usize = 10;
@@ -183,6 +185,7 @@ impl Default for Settings {
             max_clip_size_bytes: 0,
             automatic_backups: true,
             search: SearchOptions::default(),
+            capture: CaptureSettings::default(),
         }
     }
 }
@@ -238,12 +241,21 @@ impl Settings {
                     .iter()
                     .flat_map(|buffer| [buffer.copy, buffer.paste, buffer.cut]),
             )
+            .chain([self.capture.save_current, self.capture.copy_and_save])
             .flatten()
             .any(|hotkey| !hotkey.is_valid())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid position or copy buffer shortcut.",
+                "Invalid position, copy buffer, or capture shortcut.",
+            ));
+        }
+        if self.capture.delay_ms > MAX_CAPTURE_DELAY_MS
+            || self.capture.copy_and_save_delay_ms > MAX_CAPTURE_DELAY_MS
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid capture delay.",
             ));
         }
         Ok(())
@@ -327,6 +339,12 @@ mod tests {
                 cut: Some(Hotkey::default()),
                 ..Default::default()
             }; BUFFER_COUNT],
+            capture: CaptureSettings {
+                connected: false,
+                delay_ms: 400,
+                save_current: Some(Hotkey::default()),
+                ..Default::default()
+            },
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);
@@ -345,6 +363,7 @@ mod tests {
         assert!(settings.multi_paste_reverse);
         assert_eq!(settings.language, None);
         assert_eq!(settings.theme, None);
+        assert_eq!(settings.capture, CaptureSettings::default());
         Ok(())
     }
 

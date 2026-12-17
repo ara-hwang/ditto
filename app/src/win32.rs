@@ -4,13 +4,15 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
+use ditto_core::capture::{CaptureFilters, CaptureSettings};
 use ditto_core::{Format, Formats, Hotkey};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    WPARAM,
+    CloseHandle, ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::{
     DataExchange::*,
@@ -18,7 +20,10 @@ use windows::Win32::System::{
     LibraryLoader::GetModuleHandleW,
     Memory::*,
     Registry::*,
-    Threading::{AttachThreadInput, GetCurrentThreadId},
+    Threading::{
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    },
 };
 use windows::Win32::UI::{
     Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
@@ -39,10 +44,14 @@ const CAPTURE_ATTEMPTS: u8 = 10;
 const BUFFER_TIMER: usize = 2;
 const BUFFER_CAPTURE_TIMEOUT: u32 = 1500;
 const BUFFER_RESTORE_DELAY: u32 = 750;
+const COPY_SAVE_TIMER: usize = 3;
+const MANUAL_SAVE_TIMER: usize = 4;
 const SHOW: u32 = 1;
 const QUIT: u32 = 2;
 const OPTIONS: u32 = 3;
 const IMPORT_LEGACY: u32 = 4;
+const TOGGLE_CAPTURE: u32 = 5;
+const SAVE_CURRENT: u32 = 6;
 
 pub enum Event {
     Clipboard(Formats),
@@ -50,6 +59,9 @@ pub enum Event {
     Show(HWND),
     Hotkey(HWND, Hotkey, ShortcutAction),
     OpenOptions,
+    ToggleCapture,
+    SaveCurrent,
+    ManualSaveFailed,
     HistoryChanged,
     ChooseLegacyDatabase(HWND),
     ImportLegacyDatabase(PathBuf, Option<HWND>),
@@ -64,6 +76,10 @@ pub struct TrayLabels {
     pub options: String,
     pub import_legacy: String,
     pub quit: String,
+    pub connect: String,
+    pub disconnect: String,
+    pub disconnected: String,
+    pub save_current: String,
 }
 
 impl Default for TrayLabels {
@@ -73,6 +89,10 @@ impl Default for TrayLabels {
             options: "Options...".into(),
             import_legacy: "Import Legacy Database...".into(),
             quit: "Quit Ditto".into(),
+            connect: "Connect to Clipboard".into(),
+            disconnect: "Disconnect from Clipboard".into(),
+            disconnected: "[Disconnected]".into(),
+            save_current: "Save Current Clipboard".into(),
         }
     }
 }
@@ -85,6 +105,47 @@ pub enum ShortcutAction {
     Copy(usize),
     Paste(usize),
     Cut(usize),
+    SaveCurrent,
+    CopyAndSave,
+}
+
+#[derive(Default)]
+struct CaptureQueue {
+    automatic: Option<(u32, String, Instant)>,
+    connected: bool,
+}
+
+impl CaptureQueue {
+    fn set_connected(&mut self, connected: bool) {
+        if !connected {
+            self.automatic = None;
+        }
+        self.connected = connected;
+    }
+
+    fn schedule(&mut self, sequence: u32, source: String, now: Instant, delay_ms: u32) {
+        if self.connected {
+            self.automatic = Some((
+                sequence,
+                source,
+                now + Duration::from_millis(delay_ms.into()),
+            ));
+        }
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<(u32, String)> {
+        if self
+            .automatic
+            .as_ref()
+            .is_some_and(|(_, _, due)| now >= *due)
+        {
+            self.automatic
+                .take()
+                .map(|(sequence, source, _)| (sequence, source))
+        } else {
+            None
+        }
+    }
 }
 
 type Snapshot = Vec<(u32, Vec<u8>)>;
@@ -107,6 +168,12 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static LAST_CAPTURE: Cell<Option<u32>> = const { Cell::new(None) };
     static RETRIES: Cell<u8> = const { Cell::new(0) };
+    static BUFFER_RETRIES: Cell<u8> = const { Cell::new(0) };
+    static CAPTURE_QUEUE: RefCell<CaptureQueue> = RefCell::new(CaptureQueue::default());
+    static CAPTURE_OPTIONS: RefCell<CaptureSettings> = RefCell::new(CaptureSettings::default());
+    static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
+    static COPY_SAVE: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
+    static MANUAL_SAVE: Cell<Option<(u32, u8)>> = const { Cell::new(None) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
     static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
@@ -123,6 +190,7 @@ impl Listener {
         sender: Sender<Event>,
         hotkey: Hotkey,
         tray_labels: TrayLabels,
+        capture_settings: &CaptureSettings,
         lang: &Language,
     ) -> Result<Self> {
         unsafe {
@@ -160,7 +228,8 @@ impl Listener {
             EVENTS.replace(Some(sender));
             TRAY_LABELS.replace(tray_labels);
             FORMATS.set(Some(ClipboardFormats::register()?));
-            LAST_CAPTURE.set(None);
+            LAST_CAPTURE.set(Some(GetClipboardSequenceNumber()));
+            listener.update_capture_settings(capture_settings);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             listener.update_hotkeys(&[(hotkey, ShortcutAction::Show)], lang)?;
             AddClipboardFormatListener(window).context("Could not monitor the clipboard")?;
@@ -171,6 +240,34 @@ impl Listener {
 
     pub fn update_tray_labels(&self, labels: TrayLabels) {
         TRAY_LABELS.replace(labels);
+        self.update_tray_state();
+    }
+
+    pub fn update_capture_settings(&self, settings: &CaptureSettings) {
+        CAPTURE_OPTIONS.replace(settings.clone());
+        CAPTURE_FILTERS.replace(CaptureFilters::new(settings));
+        let changed = CAPTURE_QUEUE.with_borrow_mut(|queue| {
+            let changed = queue.connected != settings.connected;
+            queue.set_connected(settings.connected);
+            changed
+        });
+        if changed {
+            let _ = unsafe { KillTimer(Some(self.window), CAPTURE_TIMER) };
+            LAST_CAPTURE.set(Some(unsafe { GetClipboardSequenceNumber() }));
+        }
+        self.update_tray_state();
+    }
+
+    fn update_tray_state(&self) {
+        if let Some(hotkey) = REGISTERED_HOTKEYS.with_borrow(|keys| {
+            keys.iter().find_map(|(_, hotkey, action)| {
+                (*action == ShortcutAction::Show).then_some(*hotkey)
+            })
+        }) {
+            let mut data = tray_data(self.window);
+            set_tray_appearance(&mut data, hotkey);
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
     }
 
     pub fn update_hotkeys(
@@ -226,14 +323,31 @@ impl Listener {
             *previous = next;
             Ok(())
         })?;
-        if let Some(&(hotkey, _)) = shortcuts
-            .iter()
-            .find(|(_, action)| *action == ShortcutAction::Show)
-        {
-            let mut data = tray_data(self.window);
-            set_tray_tip(&mut data, hotkey);
-            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        self.update_tray_state();
+        Ok(())
+    }
+
+    pub fn save_current(&self) {
+        request_manual_save(self.window);
+    }
+
+    pub fn copy_and_save(&self, target: HWND, lang: &Language) -> Result<()> {
+        ensure!(
+            focus_external(target),
+            "{}",
+            lang.shortcut_target_unavailable()
+        );
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let delay = CAPTURE_OPTIONS.with_borrow(|options| options.copy_and_save_delay_ms);
+        let due = Instant::now() + Duration::from_millis(delay.into());
+        COPY_SAVE.set(Some((sequence, due)));
+        unsafe { SetTimer(Some(self.window), COPY_SAVE_TIMER, delay, None) };
+        if !send_control_key(b'C') {
+            COPY_SAVE.set(None);
+            let _ = unsafe { KillTimer(Some(self.window), COPY_SAVE_TIMER) };
+            bail!("{}", lang.shortcut_input_blocked());
         }
+        cancel_automatic(self.window);
         Ok(())
     }
 
@@ -376,6 +490,11 @@ impl Drop for Listener {
             EVENTS.replace(None);
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.window));
             let _ = KillTimer(Some(self.window), CAPTURE_TIMER);
+            let _ = KillTimer(Some(self.window), COPY_SAVE_TIMER);
+            let _ = KillTimer(Some(self.window), MANUAL_SAVE_TIMER);
+            COPY_SAVE.set(None);
+            MANUAL_SAVE.set(None);
+            CAPTURE_QUEUE.with_borrow_mut(|queue| *queue = CaptureQueue::default());
             finish_buffer_action(self.window, false);
             let _ = RemoveClipboardFormatListener(self.window);
             for (id, _, _) in REGISTERED_HOTKEYS.take() {
@@ -656,14 +775,47 @@ fn send(event: Event) {
     });
 }
 
+fn clipboard_source() -> String {
+    unsafe {
+        GetClipboardOwner()
+            .ok()
+            .and_then(window_executable)
+            .or_else(|| window_executable(GetForegroundWindow()))
+            .unwrap_or_default()
+    }
+}
+
+fn window_executable(window: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = vec![0; 32768];
+        let mut len = path.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        result.ok()?;
+        let name = path[..len as usize]
+            .rsplit(|unit| *unit == u16::from(b'\\'))
+            .next()?;
+        Some(String::from_utf16_lossy(name))
+    }
+}
+
 extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
         WM_CLIPBOARDUPDATE => {
-            RETRIES.set(CAPTURE_ATTEMPTS);
-            capture(window);
+            clipboard_changed(window);
         }
         WM_TIMER if wp.0 == CAPTURE_TIMER => capture(window),
         WM_TIMER if wp.0 == BUFFER_TIMER => finish_buffer_action(window, true),
+        WM_TIMER if wp.0 == COPY_SAVE_TIMER => finish_copy_and_save(window),
+        WM_TIMER if wp.0 == MANUAL_SAVE_TIMER => finish_manual_save(window),
         WM_HOTKEY => {
             if let Some((_, hotkey, action)) = REGISTERED_HOTKEYS
                 .with_borrow(|keys| keys.iter().find(|(id, _, _)| wp.0 == *id as usize).copied())
@@ -691,14 +843,70 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
     LRESULT(0)
 }
 
-fn capture(window: HWND) {
+fn cancel_automatic(window: HWND) {
+    CAPTURE_QUEUE.with_borrow_mut(|queue| queue.automatic = None);
+    let _ = unsafe { KillTimer(Some(window), CAPTURE_TIMER) };
+}
+
+fn clipboard_changed(window: HWND) {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if LAST_CAPTURE.get() == Some(sequence) {
+        return;
+    }
+    let buffer_pending = is_buffer_capture(sequence);
+    if !buffer_pending {
+        if !CAPTURE_QUEUE.with_borrow(|queue| queue.connected)
+            || COPY_SAVE.get().is_some()
+            || MANUAL_SAVE
+                .get()
+                .is_some_and(|(pending, _)| pending == sequence)
+        {
+            LAST_CAPTURE.set(Some(sequence));
+            return;
+        }
+        if unsafe { GetClipboardOwner() }.ok() == Some(window) {
+            cancel_automatic(window);
+            LAST_CAPTURE.set(Some(sequence));
+            return;
+        }
+    }
+    let source = clipboard_source();
+    if !buffer_pending && !CAPTURE_FILTERS.with_borrow(|filters| filters.allows_source(&source)) {
+        cancel_automatic(window);
+        LAST_CAPTURE.set(Some(sequence));
+        return;
+    }
+    if buffer_pending {
+        BUFFER_RETRIES.set(CAPTURE_ATTEMPTS);
+        if try_capture_buffer(window, sequence).is_err() {
+            unsafe { SetTimer(Some(window), BUFFER_TIMER, 35, None) };
+        }
+        return;
+    }
+    RETRIES.set(CAPTURE_ATTEMPTS);
+    let delay = CAPTURE_OPTIONS.with_borrow(|options| options.delay_ms);
+    cancel_automatic(window);
+    CAPTURE_QUEUE.with_borrow_mut(|queue| queue.schedule(sequence, source, Instant::now(), delay));
+    if delay == 0 {
+        capture(window);
+    } else {
+        unsafe { SetTimer(Some(window), CAPTURE_TIMER, delay, None) };
+    }
+}
+
+fn is_buffer_capture(sequence: u32) -> bool {
+    BUFFER_ACTION.with_borrow(|action| {
+        matches!(
+            action, Some(BufferAction::Capture { sequence: original, .. }) if sequence != *original
+        )
+    })
+}
+
+fn try_capture_buffer(window: HWND, sequence: u32) -> windows::core::Result<()> {
     let result = Clipboard::open(window).map(|clipboard| {
         let formats = clipboard.read(window)?;
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        let is_buffer = BUFFER_ACTION.with_borrow(|action| matches!(
-            action, Some(BufferAction::Capture { sequence: original, .. }) if sequence != *original
-        ));
-        if is_buffer
+        LAST_CAPTURE.set(Some(unsafe { GetClipboardSequenceNumber() }));
+        if is_buffer_capture(sequence)
             && let Some(BufferAction::Capture { slot, snapshot, .. }) = BUFFER_ACTION.take()
         {
             let _ = unsafe { KillTimer(Some(window), BUFFER_TIMER) };
@@ -707,23 +915,114 @@ fn capture(window: HWND) {
             }
             Some(Event::BufferCapture(slot, formats))
         } else {
-            Some(Event::Clipboard(formats))
+            None
         }
     });
-    unsafe {
-        let _ = KillTimer(Some(window), CAPTURE_TIMER);
-        if result.is_err() && RETRIES.get() > 0 {
-            RETRIES.set(RETRIES.get() - 1);
-            SetTimer(Some(window), CAPTURE_TIMER, 35, None);
-        }
+    match result {
+        Ok(Some(event)) => send(event),
+        Ok(None) => {}
+        Err(error) => return Err(error),
     }
-    if let Ok(Some(event)) = result {
-        send(event);
+    Ok(())
+}
+
+fn capture(window: HWND) {
+    let Some((sequence, source)) =
+        CAPTURE_QUEUE.with_borrow_mut(|queue| queue.take_ready(Instant::now()))
+    else {
+        return;
+    };
+    let _ = unsafe { KillTimer(Some(window), CAPTURE_TIMER) };
+    if unsafe { GetClipboardSequenceNumber() } != sequence || LAST_CAPTURE.get() == Some(sequence) {
+        return;
+    }
+    match Clipboard::open(window) {
+        Ok(clipboard) if unsafe { GetClipboardSequenceNumber() } == sequence => {
+            emit_clipboard(window, &clipboard, &source);
+        }
+        Ok(_) => {}
+        Err(_) if RETRIES.get() > 0 => {
+            RETRIES.set(RETRIES.get() - 1);
+            CAPTURE_QUEUE
+                .with_borrow_mut(|queue| queue.schedule(sequence, source, Instant::now(), 35));
+            unsafe { SetTimer(Some(window), CAPTURE_TIMER, 35, None) };
+        }
+        Err(_) => {}
+    }
+}
+
+fn emit_clipboard(window: HWND, clipboard: &Clipboard, source: &str) {
+    let formats = clipboard.read(window);
+    LAST_CAPTURE.set(Some(unsafe { GetClipboardSequenceNumber() }));
+    if let Some(formats) = formats
+        && !formats.get(&Format::UnicodeText).is_some_and(|text| {
+            CAPTURE_FILTERS.with_borrow(|filters| {
+                filters.excludes_text(source, &String::from_utf8_lossy(text))
+            })
+        })
+    {
+        send(Event::Clipboard(formats));
+    }
+}
+
+fn request_manual_save(window: HWND) {
+    cancel_automatic(window);
+    MANUAL_SAVE.set(Some((
+        unsafe { GetClipboardSequenceNumber() },
+        CAPTURE_ATTEMPTS,
+    )));
+    finish_manual_save(window);
+}
+
+fn finish_manual_save(window: HWND) {
+    let _ = unsafe { KillTimer(Some(window), MANUAL_SAVE_TIMER) };
+    let Some((sequence, retries)) = MANUAL_SAVE.take() else {
+        return;
+    };
+    match Clipboard::open(window) {
+        Ok(clipboard) if unsafe { GetClipboardSequenceNumber() } == sequence => {
+            emit_clipboard(window, &clipboard, "");
+        }
+        Ok(_) => {}
+        Err(_) if retries > 0 => {
+            MANUAL_SAVE.set(Some((sequence, retries - 1)));
+            unsafe { SetTimer(Some(window), MANUAL_SAVE_TIMER, 35, None) };
+        }
+        Err(_) => send(Event::ManualSaveFailed),
+    }
+}
+
+fn finish_copy_and_save(window: HWND) {
+    let Some((sequence, due)) = COPY_SAVE.get() else {
+        return;
+    };
+    if Instant::now() < due {
+        return;
+    }
+    let _ = unsafe { KillTimer(Some(window), COPY_SAVE_TIMER) };
+    COPY_SAVE.set(None);
+    if unsafe { GetClipboardSequenceNumber() } != sequence {
+        request_manual_save(window);
     }
 }
 
 fn finish_buffer_action(window: HWND, retry: bool) {
     let _ = unsafe { KillTimer(Some(window), BUFFER_TIMER) };
+    if retry
+        && BUFFER_ACTION.with_borrow(|action| matches!(action, Some(BufferAction::Capture { .. })))
+    {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if is_buffer_capture(sequence)
+            && try_capture_buffer(window, sequence).is_err()
+            && BUFFER_RETRIES.get() > 0
+        {
+            BUFFER_RETRIES.set(BUFFER_RETRIES.get() - 1);
+            unsafe { SetTimer(Some(window), BUFFER_TIMER, 35, None) };
+            return;
+        }
+        BUFFER_ACTION.take();
+        return;
+    }
     let Some(BufferAction::Restore { snapshot, attempts }) = BUFFER_ACTION.take() else {
         return;
     };
@@ -915,10 +1214,6 @@ impl Clipboard {
 
     fn read(&self, listener: HWND) -> Option<Formats> {
         unsafe {
-            let sequence = GetClipboardSequenceNumber();
-            if LAST_CAPTURE.get() == Some(sequence) {
-                return None;
-            }
             let formats = FORMATS.get()?;
             let clip = if GetClipboardOwner().ok() == Some(listener) || formats.should_ignore() {
                 Formats::new()
@@ -931,7 +1226,6 @@ impl Clipboard {
                     })
                 })
             };
-            LAST_CAPTURE.set(Some(GetClipboardSequenceNumber()));
             (!clip.is_empty()).then_some(clip)
         }
     }
@@ -1026,35 +1320,39 @@ fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn set_tray_tip(data: &mut NOTIFYICONDATAW, hotkey: Hotkey) {
+fn set_tray_appearance(data: &mut NOTIFYICONDATAW, hotkey: Hotkey) {
+    let connected = CAPTURE_QUEUE.with_borrow(|queue| queue.connected);
+    let icon_id = if connected { 1 } else { 2 };
+    if let Ok(icon) = unsafe {
+        GetModuleHandleW(None)
+            .and_then(|module| {
+                LoadIconW(
+                    Some(HINSTANCE(module.0)),
+                    PCWSTR(std::ptr::without_provenance(icon_id)),
+                )
+            })
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    } {
+        data.uFlags |= NIF_ICON;
+        data.hIcon = icon;
+    }
+    let disconnected = TRAY_LABELS.with_borrow(|labels| labels.disconnected.clone());
+    let tip = if connected {
+        format!("Ditto — {hotkey}")
+    } else {
+        format!("Ditto {disconnected} — {hotkey}")
+    };
     data.uFlags |= NIF_TIP;
-    for (slot, unit) in data
-        .szTip
-        .iter_mut()
-        .zip(format!("Ditto — {hotkey}").encode_utf16())
-    {
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
         *slot = unit;
     }
 }
 
 fn add_tray(window: HWND, hotkey: Hotkey) -> Result<()> {
     let mut data = tray_data(window);
-    data.uFlags = NIF_MESSAGE | NIF_ICON;
+    data.uFlags = NIF_MESSAGE;
     data.uCallbackMessage = TRAY_CALLBACK;
-    data.hIcon = unsafe {
-        let app_icon = GetModuleHandleW(None).ok().and_then(|module| {
-            LoadIconW(
-                Some(HINSTANCE(module.0)),
-                PCWSTR(std::ptr::without_provenance(1)),
-            )
-            .ok()
-        });
-        match app_icon {
-            Some(icon) => icon,
-            None => LoadIconW(None, IDI_APPLICATION)?,
-        }
-    };
-    set_tray_tip(&mut data, hotkey);
+    set_tray_appearance(&mut data, hotkey);
     if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
         bail!("Shell_NotifyIconW(NIM_ADD) failed");
     }
@@ -1067,12 +1365,33 @@ fn tray_menu(window: HWND, target: HWND) {
     let options: Vec<u16> = labels.options.encode_utf16().chain([0]).collect();
     let import_legacy: Vec<u16> = labels.import_legacy.encode_utf16().chain([0]).collect();
     let quit: Vec<u16> = labels.quit.encode_utf16().chain([0]).collect();
+    let capture_label = if CAPTURE_QUEUE.with_borrow(|queue| queue.connected) {
+        labels.disconnect
+    } else {
+        labels.connect
+    };
+    let capture: Vec<u16> = capture_label.encode_utf16().chain([0]).collect();
+    let save: Vec<u16> = labels.save_current.encode_utf16().chain([0]).collect();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let mut cursor = POINT::default();
         if AppendMenuW(menu, MF_STRING, SHOW as usize, PCWSTR(show.as_ptr())).is_ok()
+            && AppendMenuW(
+                menu,
+                MF_STRING,
+                TOGGLE_CAPTURE as usize,
+                PCWSTR(capture.as_ptr()),
+            )
+            .is_ok()
+            && AppendMenuW(
+                menu,
+                MF_STRING,
+                SAVE_CURRENT as usize,
+                PCWSTR(save.as_ptr()),
+            )
+            .is_ok()
             && AppendMenuW(menu, MF_STRING, OPTIONS as usize, PCWSTR(options.as_ptr())).is_ok()
             && AppendMenuW(
                 menu,
@@ -1097,6 +1416,8 @@ fn tray_menu(window: HWND, target: HWND) {
             let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
             match command.0 as u32 {
                 SHOW => send(Event::Show(target)),
+                TOGGLE_CAPTURE => send(Event::ToggleCapture),
+                SAVE_CURRENT => send(Event::SaveCurrent),
                 OPTIONS => send(Event::OpenOptions),
                 IMPORT_LEGACY => send(Event::ChooseLegacyDatabase(window)),
                 QUIT => send(Event::Quit),
@@ -1110,6 +1431,28 @@ fn tray_menu(window: HWND, target: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_capture_waits_for_the_newest_update_and_pause_drops_it() {
+        let now = Instant::now();
+        let mut queue = CaptureQueue::default();
+        queue.schedule(1, "paused.exe".into(), now, 0);
+        assert!(queue.take_ready(now).is_none());
+        queue.set_connected(true);
+        queue.schedule(2, "old.exe".into(), now, 100);
+        queue.schedule(3, "new.exe".into(), now + Duration::from_millis(50), 100);
+        assert!(queue.take_ready(now + Duration::from_millis(100)).is_none());
+        assert_eq!(
+            queue.take_ready(now + Duration::from_millis(150)),
+            Some((3, "new.exe".into()))
+        );
+        queue.schedule(4, "pending.exe".into(), now, 100);
+        queue.set_connected(false);
+        queue.set_connected(true);
+        assert!(queue.take_ready(now + Duration::from_millis(100)).is_none());
+        queue.schedule(5, "immediate.exe".into(), now, 0);
+        assert_eq!(queue.take_ready(now), Some((5, "immediate.exe".into())));
+    }
 
     fn registered_formats() -> ClipboardFormats {
         ClipboardFormats {

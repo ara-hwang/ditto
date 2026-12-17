@@ -1,0 +1,16 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+mod win32;
+
+#[cfg(windows)]
+fn main() {
+    popup::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Ditto Quick Paste runs on Windows.");
+}

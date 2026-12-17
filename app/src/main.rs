@@ -13,6 +13,8 @@ mod preview;
 #[cfg(windows)]
 mod selection;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]

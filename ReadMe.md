@@ -39,6 +39,12 @@ Run `target\release\ditto.exe`. The app starts in the system tray.
 3. Type to search recent clips, use **↑ / ↓** to select one, then press **Enter** to paste into the previous window. **Esc** closes the popup without pasting.
 4. To stop recording clipboard changes, choose **Quit Ditto** from the tray icon.
 
+In **Options → General → Theme**, choose **Follow Windows theme**, **(Ditto)**, or
+one of the original Ditto themes. **Apply** updates Quick Paste without restarting.
+To use another original Ditto theme, click **Open Themes Folder**, copy its
+`.xml` file into the folder, and reopen Options to select it. Ditto also scans
+a `Themes` folder next to its executable.
+
 Quick Paste keeps all supported formats from each copy and restores them together, so the
 destination application can choose the format it supports. Clipboard history is stored unencrypted in
 `%LOCALAPPDATA%\DittoRust\history.sqlite3`; it is separate from the C++ Ditto database.

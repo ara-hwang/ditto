@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::{Context as _, Result, ensure};
 use ditto_core::{Hotkey, HotkeyModifiers, Settings};
 use gpui_kit::component::{
@@ -5,15 +7,36 @@ use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    select::{Select, SelectEvent, SelectItem, SelectState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
 
+use crate::theme::{Themes, is_default_name};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
     Shortcuts,
+}
+
+#[derive(Clone)]
+struct ThemeChoice {
+    title: SharedString,
+    name: Option<String>,
+}
+
+impl SelectItem for ThemeChoice {
+    type Value = Option<String>;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.name
+    }
 }
 
 pub struct OptionsWindow {
@@ -22,17 +45,20 @@ pub struct OptionsWindow {
     maximum: Entity<InputState>,
     expiration: Entity<InputState>,
     separator: Entity<InputState>,
+    themes: Entity<SelectState<Vec<ThemeChoice>>>,
+    theme_directory: PathBuf,
     shortcut_focus: FocusHandle,
     recording: bool,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 6],
 }
 
 impl OptionsWindow {
     pub fn new(
         settings: Settings,
+        theme_catalog: Themes,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
         window: &mut Window,
@@ -46,6 +72,42 @@ impl OptionsWindow {
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
+        let mut names = vec!["(Ditto)".to_owned()];
+        names.extend(theme_catalog.names());
+        let mut choices = vec![ThemeChoice {
+            title: "Follow Windows theme".into(),
+            name: None,
+        }];
+        choices.extend(names.into_iter().map(|name| ThemeChoice {
+            title: name.clone().into(),
+            name: Some(name),
+        }));
+        let selected = match settings.theme.as_deref() {
+            None | Some("") => 0,
+            Some(name) if is_default_name(name) => 1,
+            Some(name) => choices
+                .iter()
+                .position(|item| {
+                    item.name
+                        .as_deref()
+                        .is_some_and(|item| item.eq_ignore_ascii_case(name))
+                })
+                .unwrap_or(1),
+        };
+        let themes = cx.new(|cx| {
+            SelectState::new(
+                choices,
+                Some(gpui_kit::component::IndexPath::new(selected)),
+                window,
+                cx,
+            )
+        });
+        let theme_edits = cx.subscribe(&themes, |view, _, event, cx| {
+            if let SelectEvent::Confirm(Some(theme)) = event {
+                view.draft.theme.clone_from(theme);
+                view.edited(cx);
+            }
+        });
         let shortcut_focus = cx.focus_handle().tab_stop(true);
         let shortcut_blur = cx.on_blur(&shortcut_focus, window, |view, _, cx| {
             view.recording = false;
@@ -59,11 +121,20 @@ impl OptionsWindow {
             }
         });
         Self {
-            draft: settings,
+            draft: Settings {
+                theme: if selected == 1 {
+                    Some("(Ditto)".into())
+                } else {
+                    settings.theme
+                },
+                ..settings
+            },
             tab: Tab::General,
             maximum,
             expiration,
             separator,
+            themes,
+            theme_directory: theme_catalog.user_directory,
             shortcut_focus,
             recording: false,
             status: None,
@@ -73,6 +144,7 @@ impl OptionsWindow {
                 maximum_edits,
                 expiration_edits,
                 separator_edits,
+                theme_edits,
                 shortcut_blur,
                 keys,
             ],
@@ -298,6 +370,35 @@ impl OptionsWindow {
                         view.draft.multi_paste_reverse = *checked;
                         view.edited(cx);
                     })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child("Theme:")
+                    .child(Select::new(&self.themes).id("theme").small().w(px(166.)))
+                    .child(
+                        dialog_button("theme-folder", "Open Themes Folder", cx).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                let result = std::fs::create_dir_all(&view.theme_directory)
+                                    .and_then(|()| {
+                                        std::process::Command::new("explorer.exe")
+                                            .arg(&view.theme_directory)
+                                            .spawn()
+                                    });
+                                view.status = Some(match result {
+                                    Ok(_) => {
+                                        ("Copy XML files here, then reopen Options.".into(), false)
+                                    }
+                                    Err(error) => {
+                                        (format!("Could not open Themes folder: {error}"), true)
+                                    }
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div().pt_2().child(

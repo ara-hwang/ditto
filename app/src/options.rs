@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
-use ditto_core::{Hotkey, HotkeyModifiers, Settings};
+use ditto_core::{BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, Settings};
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -25,7 +25,40 @@ use crate::win32;
 enum Tab {
     General,
     Shortcuts,
+    CopyBuffers,
     Database,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortcutField {
+    Activate,
+    Position(usize),
+    Buffer(usize, usize),
+}
+
+impl ShortcutField {
+    fn index(self) -> usize {
+        match self {
+            Self::Activate => 0,
+            Self::Position(index) => 1 + index,
+            Self::Buffer(slot, operation) => 1 + POSITION_COUNT + slot * 3 + operation,
+        }
+    }
+
+    fn optional(self, settings: &mut Settings) -> Option<&mut Option<Hotkey>> {
+        match self {
+            Self::Activate => None,
+            Self::Position(index) => Some(&mut settings.position_hotkeys[index]),
+            Self::Buffer(slot, operation) => {
+                let buffer = &mut settings.copy_buffers[slot];
+                Some(match operation {
+                    0 => &mut buffer.copy,
+                    1 => &mut buffer.paste,
+                    _ => &mut buffer.cut,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,13 +119,13 @@ pub struct OptionsWindow {
     theme_catalog: Themes,
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
-    shortcut_focus: FocusHandle,
-    recording: bool,
+    shortcut_focus: [FocusHandle; 1 + POSITION_COUNT + 3 * BUFFER_COUNT],
+    recording: Option<ShortcutField>,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 7],
 }
 
 impl OptionsWindow {
@@ -178,11 +211,7 @@ impl OptionsWindow {
                 view.edited(cx);
             }
         });
-        let shortcut_focus = cx.focus_handle().tab_stop(true);
-        let shortcut_blur = cx.on_blur(&shortcut_focus, window, |view, _, cx| {
-            view.recording = false;
-            cx.notify();
-        });
+        let shortcut_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let window_id = window.window_handle().window_id();
         let entity = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
@@ -213,7 +242,7 @@ impl OptionsWindow {
             theme_directory,
             clip_size,
             shortcut_focus,
-            recording: false,
+            recording: None,
             status: None,
             apply_settings: Box::new(apply_settings),
             import_legacy: Box::new(import_legacy),
@@ -225,7 +254,6 @@ impl OptionsWindow {
                 language_edits,
                 theme_edits,
                 size_edits,
-                shortcut_blur,
                 keys,
             ],
         }
@@ -248,8 +276,9 @@ impl OptionsWindow {
         cx.notify();
     }
 
-    fn is_recording(&self, window: &Window) -> bool {
-        self.tab == Tab::Shortcuts && self.recording && self.shortcut_focus.is_focused(window)
+    fn recording(&self, window: &Window) -> Option<ShortcutField> {
+        self.recording
+            .filter(|field| self.shortcut_focus[field.index()].is_focused(window))
     }
 
     pub fn capture_registered_shortcut(
@@ -258,36 +287,56 @@ impl OptionsWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !window.is_window_active() || !self.is_recording(window) {
+        let Some(field) = self.recording(window).filter(|_| window.is_window_active()) else {
             return false;
-        }
-        self.set_shortcut(hotkey, cx);
+        };
+        self.set_shortcut(field, Some(hotkey), cx);
         true
     }
 
-    fn begin_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shortcut_focus.focus(window, cx);
-        self.recording = true;
+    fn begin_recording(
+        &mut self,
+        field: ShortcutField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_focus[field.index()].focus(window, cx);
+        self.recording = Some(field);
         self.edited(cx);
     }
 
-    fn set_shortcut(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
-        self.draft.hotkey = hotkey;
-        self.recording = false;
+    fn set_shortcut(
+        &mut self,
+        field: ShortcutField,
+        hotkey: Option<Hotkey>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(value) = field.optional(&mut self.draft) {
+            *value = hotkey;
+        } else if let Some(hotkey) = hotkey {
+            self.draft.hotkey = hotkey;
+        }
+        self.recording = None;
         self.edited(cx);
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_recording(window) {
+        if let Some(field) = self.recording(window) {
             match (key.key.as_str(), key.modifiers.modified()) {
-                ("escape", false) => self.set_shortcut(self.draft.hotkey, cx),
+                ("escape", false) => {
+                    self.recording = None;
+                    self.edited(cx);
+                }
+                ("backspace" | "delete", false) if field != ShortcutField::Activate => {
+                    self.set_shortcut(field, None, cx);
+                }
                 ("tab", false) => {
-                    self.recording = false;
+                    self.recording = None;
                     self.edited(cx);
                     return;
                 }
                 _ => match shortcut_from_key(key) {
-                    Some(hotkey) => self.set_shortcut(hotkey, cx),
+                    Some(hotkey) => self.set_shortcut(field, Some(hotkey), cx),
                     None => {
                         self.status =
                             Some((self.language.borrow().invalid_shortcut_status(), true));
@@ -297,10 +346,23 @@ impl OptionsWindow {
             }
         } else if !key.modifiers.modified() {
             match key.key.as_str() {
-                "enter" | "space"
-                    if self.tab == Tab::Shortcuts && self.shortcut_focus.is_focused(window) =>
-                {
-                    self.begin_recording(window, cx);
+                "enter" | "space" => {
+                    let fields = match self.tab {
+                        Tab::Shortcuts => std::iter::once(ShortcutField::Activate)
+                            .chain((0..POSITION_COUNT).map(ShortcutField::Position))
+                            .collect::<Vec<_>>(),
+                        Tab::CopyBuffers => (0..BUFFER_COUNT)
+                            .flat_map(|slot| (0..3).map(move |op| ShortcutField::Buffer(slot, op)))
+                            .collect(),
+                        _ => return,
+                    };
+                    let Some(field) = fields
+                        .into_iter()
+                        .find(|field| self.shortcut_focus[field.index()].is_focused(window))
+                    else {
+                        return;
+                    };
+                    self.begin_recording(field, window, cx);
                 }
                 "escape" => window.remove_window(),
                 _ => return,
@@ -344,7 +406,7 @@ impl OptionsWindow {
     }
 
     fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = false;
+        self.recording = None;
         let result = self.candidate(cx).and_then(|settings| {
             (self.apply_settings)(settings.clone())?;
             Ok(settings)
@@ -409,7 +471,7 @@ impl OptionsWindow {
             .when(selected, |button| button.border_b_0())
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.tab = tab;
-                view.recording = false;
+                view.recording = None;
                 cx.notify();
             }))
     }
@@ -549,36 +611,176 @@ impl OptionsWindow {
         let lang = self.language.borrow();
         div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap(px(8.))
-            .child(div().w(px(116.)).child(lang.activate_ditto()))
             .child(
                 div()
-                    .id("record-hotkey")
-                    .role(Role::Button)
-                    .track_focus(&self.shortcut_focus)
                     .flex()
                     .items_center()
-                    .w(px(154.))
-                    .h(px(25.))
-                    .px(px(6.))
-                    .border_1()
-                    .border_color(rgb(0xa0a0a0))
-                    .focus(|style| style.border_color(rgb(0x0078d7)))
-                    .bg(rgb(0xffffff))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|view, _, window, cx| view.begin_recording(window, cx)))
-                    .child(if self.is_recording(window) {
-                        lang.press_shortcut()
-                    } else {
-                        self.draft.hotkey.to_string()
+                    .gap(px(8.))
+                    .child(div().w(px(116.)).child(lang.activate_ditto()))
+                    .child(self.render_shortcut(
+                        ShortcutField::Activate,
+                        Some(self.draft.hotkey),
+                        window,
+                        cx,
+                    ))
+                    .child(
+                        dialog_button("reset-hotkey", lang.reset_default(), cx).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.set_shortcut(
+                                    ShortcutField::Activate,
+                                    Some(Hotkey::default()),
+                                    cx,
+                                )
+                            }),
+                        ),
+                    ),
+            )
+            .child(div().pt_2().child(lang.paste_position()))
+            .children((0..POSITION_COUNT / 2).map(|row| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .children([row, row + POSITION_COUNT / 2].map(|index| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(20.)).child((index + 1).to_string()))
+                            .child(self.render_shortcut(
+                                ShortcutField::Position(index),
+                                self.draft.position_hotkeys[index],
+                                window,
+                                cx,
+                            ))
+                    }))
+            }))
+            .child(
+                Checkbox::new("position-move")
+                    .small()
+                    .label(lang.move_position_clip_to_top())
+                    .checked(self.draft.move_position_clip_to_top)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.move_position_clip_to_top = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("position-group")
+                    .small()
+                    .label(lang.position_hotkeys_use_current_group())
+                    .checked(self.draft.position_hotkeys_use_current_group)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.position_hotkeys_use_current_group = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.position_shortcut_hint()),
+            )
+    }
+
+    fn render_copy_buffers(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(
+                self.draft
+                    .copy_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, buffer)| {
+                        let field = |operation, label, hotkey| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().w(px(53.)).child(label))
+                                .child(self.render_shortcut(
+                                    ShortcutField::Buffer(slot, operation),
+                                    hotkey,
+                                    window,
+                                    cx,
+                                ))
+                        };
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .mt(px(6.))
+                            .pt(px(8.))
+                            .pb(px(4.))
+                            .px(px(10.))
+                            .border_1()
+                            .border_color(rgb(0xc0c0c0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(-8.))
+                                    .left(px(8.))
+                                    .px(px(4.))
+                                    .bg(rgb(0xffffff))
+                                    .child(lang.copy_buffer_title(slot + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(16.))
+                                    .child(field(0, lang.copy_buffer_copy(), buffer.copy))
+                                    .child(
+                                        Checkbox::new(("copy-sound", slot))
+                                            .small()
+                                            .label(lang.copy_buffer_sound())
+                                            .checked(buffer.play_sound)
+                                            .on_change(cx.listener(
+                                                move |view, checked: &bool, _, cx| {
+                                                    view.draft.copy_buffers[slot].play_sound =
+                                                        *checked;
+                                                    view.edited(cx);
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(16.))
+                                    .child(field(1, lang.copy_buffer_paste(), buffer.paste))
+                                    .child(field(2, lang.copy_buffer_cut(), buffer.cut)),
+                            )
                     }),
             )
             .child(
-                dialog_button("reset-hotkey", lang.reset_default(), cx).on_click(
-                    cx.listener(|view, _, _, cx| view.set_shortcut(Hotkey::default(), cx)),
-                ),
+                div()
+                    .pt_2()
+                    .text_color(rgb(0x555555))
+                    .child(lang.shortcut_hint()),
             )
+    }
+
+    fn render_shortcut(
+        &self,
+        field: ShortcutField,
+        hotkey: Option<Hotkey>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        shortcut_field(
+            ("record-hotkey", field.index()),
+            &self.shortcut_focus[field.index()],
+            hotkey,
+            self.recording(window) == Some(field),
+            &self.language.borrow(),
+        )
+        .on_click(cx.listener(move |view, _, window, cx| view.begin_recording(field, window, cx)))
     }
 
     fn render_database(&self, cx: &Context<Self>) -> Div {
@@ -652,6 +854,12 @@ impl Render for OptionsWindow {
                     .gap(px(2.))
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
                     .child(self.render_tab(Tab::Shortcuts, "shortcuts", lang.tab_shortcuts(), cx))
+                    .child(self.render_tab(
+                        Tab::CopyBuffers,
+                        "copy-buffers",
+                        lang.tab_copy_buffers(),
+                        cx,
+                    ))
                     .child(self.render_tab(Tab::Database, "database", lang.tab_database(), cx)),
             )
             .child(
@@ -664,6 +872,7 @@ impl Render for OptionsWindow {
                     .child(match self.tab {
                         Tab::General => self.render_general(cx),
                         Tab::Shortcuts => self.render_shortcuts(window, cx),
+                        Tab::CopyBuffers => self.render_copy_buffers(window, cx),
                         Tab::Database => self.render_database(cx),
                     }),
             )
@@ -742,6 +951,35 @@ fn native_window(window: &Window) -> Option<HWND> {
     }
 }
 
+pub(crate) fn shortcut_field(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    hotkey: Option<Hotkey>,
+    recording: bool,
+    lang: &Language,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .track_focus(focus)
+        .flex()
+        .items_center()
+        .w(px(106.))
+        .h(px(25.))
+        .px(px(6.))
+        .border_1()
+        .border_color(rgb(0xa0a0a0))
+        .focus(|style| style.border_color(rgb(0x0078d7)))
+        .bg(rgb(0xffffff))
+        .text_color(rgb(0x000000))
+        .cursor_pointer()
+        .child(if recording {
+            lang.press_shortcut()
+        } else {
+            hotkey.map_or_else(|| lang.unassigned_shortcut(), |key| key.to_string())
+        })
+}
+
 fn dialog_button(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Button {
     Button::new(id)
         .small()
@@ -791,7 +1029,7 @@ fn whole_number(text: &str, label: &str, language: &Language) -> Result<u32> {
         .with_context(|| language.whole_number_error(label))
 }
 
-fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
+pub(crate) fn shortcut_from_key(key: &Keystroke) -> Option<Hotkey> {
     let mut modifiers = HotkeyModifiers {
         ctrl: key.modifiers.control,
         alt: key.modifiers.alt,

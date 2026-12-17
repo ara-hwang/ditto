@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use ditto_core::Hotkey;
 use ditto_core::paste::TextTransform;
 use roxmltree::Document;
 
@@ -676,6 +677,41 @@ impl Language {
         self.fallback("Database", "데이터베이스")
     }
 
+    pub fn tab_copy_buffers(&self) -> String {
+        self.ui_string("CopyBuffers", &self.fallback("Copy Buffers", "복사 버퍼"))
+    }
+
+    pub fn copy_buffer_title(&self, position: usize) -> String {
+        let prefix = self.fallback("Copy Buffer", "복사 버퍼");
+        let title = format!("{prefix} {position}");
+        self.ui_english(
+            "Ditto_Options_CopyBuffers",
+            &format!("Copy Buffer {position}"),
+            &title,
+        )
+    }
+
+    pub fn copy_buffer_copy(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_CopyBuffers", 2079, "Copy", "복사")
+    }
+
+    pub fn copy_buffer_paste(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_CopyBuffers", 2080, "Paste", "붙여넣기")
+    }
+
+    pub fn copy_buffer_cut(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_CopyBuffers", 2081, "Cut", "잘라내기")
+    }
+
+    pub fn copy_buffer_sound(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_CopyBuffers",
+            1042,
+            "Play Sound on Copy",
+            "복사 시 소리 재생",
+        )
+    }
+
     pub fn max_clip_size_bytes(&self) -> String {
         let base = self.ui_id("Ditto_Options_General", 2046, "Maximum clip size in bytes");
         if self.is_korean() {
@@ -845,6 +881,109 @@ impl Language {
         self.fallback("Reset Default", "기본값 복원")
     }
 
+    pub fn paste_position(&self) -> String {
+        self.fallback("Paste position", "위치별 붙여넣기")
+    }
+
+    pub fn move_position_clip_to_top(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            1043,
+            "Move clip to top after pasting by position",
+            "위치로 붙여넣은 클립을 목록 맨 위로 이동",
+        )
+    }
+
+    pub fn position_hotkeys_use_current_group(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Shortcuts",
+            1044,
+            "Use the selected group for position shortcuts",
+            "위치 단축키에 현재 선택된 그룹 사용",
+        )
+    }
+
+    pub fn unassigned_shortcut(&self) -> String {
+        self.fallback("None", "없음")
+    }
+
+    pub fn shortcut_hint(&self) -> String {
+        self.fallback(
+            "Click a shortcut to change it. Backspace clears it.",
+            "단축키를 클릭해 변경하거나 Backspace로 지웁니다.",
+        )
+    }
+
+    pub fn position_shortcut_hint(&self) -> String {
+        self.fallback(
+            "Click a shortcut to change it. Backspace clears an optional shortcut.",
+            "단축키를 클릭해 변경합니다. 선택 단축키는 Backspace로 지웁니다.",
+        )
+    }
+
+    pub fn shortcut_in_use(&self, hotkey: Hotkey) -> String {
+        if self.is_korean() {
+            format!("{hotkey} 단축키가 이미 지정되어 있습니다.")
+        } else {
+            format!("The shortcut {hotkey} is already assigned.")
+        }
+    }
+
+    pub fn too_many_global_shortcuts(&self) -> String {
+        self.fallback("Too many global shortcuts.", "전역 단축키가 너무 많습니다.")
+    }
+
+    pub fn register_shortcut_error(&self, hotkey: Hotkey) -> String {
+        if self.is_korean() {
+            format!(
+                "{hotkey} 단축키를 등록할 수 없습니다. Windows 또는 다른 앱에서 사용 중일 수 있습니다."
+            )
+        } else {
+            format!("Could not register {hotkey}; Windows or another app may be using it.")
+        }
+    }
+
+    pub fn shortcut_action_error(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("단축키 동작을 실행할 수 없습니다: {error:#}")
+        } else {
+            format!("Could not run the shortcut action: {error:#}")
+        }
+    }
+
+    pub fn shortcut_target_unavailable(&self) -> String {
+        self.fallback(
+            "The previous window is no longer available.",
+            "이전 창을 더 이상 사용할 수 없습니다.",
+        )
+    }
+
+    pub fn shortcut_clipboard_busy(&self) -> String {
+        self.fallback("The clipboard is busy.", "클립보드가 사용 중입니다.")
+    }
+
+    pub fn shortcut_clipboard_formats_unavailable(&self) -> String {
+        self.fallback(
+            "Clipboard formats are not registered.",
+            "클립보드 형식이 등록되지 않았습니다.",
+        )
+    }
+
+    pub fn shortcut_input_blocked(&self) -> String {
+        self.fallback(
+            "Windows blocked the keyboard input.",
+            "Windows에서 키보드 입력을 차단했습니다.",
+        )
+    }
+
+    pub fn read_clip_shortcut_error(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립의 단축키를 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read the clip shortcut: {error}")
+        }
+    }
+
     pub fn settings_saved(&self) -> String {
         self.fallback("Settings saved.", "설정이 저장되었습니다.")
     }
@@ -940,6 +1079,28 @@ impl Language {
 
     pub fn new_clip(&self) -> String {
         self.ui_id("Ditto_Right_Click_Menu", 32867, "New Clip")
+    }
+
+    pub fn clip_properties_menu(&self) -> String {
+        let label = self.ui_id_with_ko("Ditto_Right_Click_Menu", 32776, "Properties", "속성");
+        format!("{label}...")
+    }
+
+    pub fn clip_properties(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Quick_Paste_Keyboard",
+            25,
+            "Clip Properties",
+            "클립 속성",
+        )
+    }
+
+    pub fn clip_shortcut(&self) -> String {
+        self.ui_id_with_ko("Ditto_Clip_Properties", 2039, "Shortcut", "단축키")
+    }
+
+    pub fn global_clip_shortcut(&self) -> String {
+        self.ui_id_with_ko("Ditto_Clip_Properties", 1026, "Global Hot Key", "전역 핫키")
     }
 
     pub fn editor_title(&self) -> String {
@@ -1359,6 +1520,39 @@ mod tests {
             let lang = languages.load(Some(name))?;
             assert_eq!(lang.header.name, *name);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_copy_buffers_and_clip_shortcuts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+
+        assert_eq!(en.tab_copy_buffers(), "Copy Buffers");
+        assert_eq!(ko.tab_copy_buffers(), "복사 버퍼");
+        for position in 1..=ditto_core::BUFFER_COUNT {
+            assert_eq!(
+                en.copy_buffer_title(position),
+                format!("Copy Buffer {position}")
+            );
+            assert_eq!(
+                ko.copy_buffer_title(position),
+                format!("복사 버퍼 {position}")
+            );
+        }
+        assert_eq!(ko.copy_buffer_cut(), "잘라내기");
+        assert_eq!(ko.copy_buffer_sound(), "복사 시 소리 재생");
+        assert_eq!(ko.paste_position(), "위치별 붙여넣기");
+        assert_eq!(en.unassigned_shortcut(), "None");
+        assert_eq!(ko.unassigned_shortcut(), "없음");
+        assert_eq!(en.clip_properties_menu(), "Properties...");
+        assert_eq!(ko.clip_properties_menu(), "속성...");
+        assert_eq!(en.clip_properties(), "Clip Properties");
+        assert_eq!(ko.clip_properties(), "클립 속성");
+        assert_eq!(ko.global_clip_shortcut(), "전역 핫키 사용 가능");
+        assert!(ko.shortcut_in_use(Hotkey::default()).contains("이미 지정"));
         Ok(())
     }
 

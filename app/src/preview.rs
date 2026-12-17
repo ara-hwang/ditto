@@ -22,6 +22,25 @@ pub fn description(formats: &Formats) -> String {
         .map_or_else(String::new, |(format, _)| format.name().into())
 }
 
+pub struct FullContent {
+    pub text: String,
+    pub image: Option<(Vec<u8>, u32, u32)>,
+}
+
+pub fn full_content(formats: &Formats, fallback: &str) -> FullContent {
+    let text = formats
+        .get(&Format::UnicodeText)
+        .map(|text| String::from_utf8_lossy(text).into_owned())
+        .or_else(|| file_paths(formats.get(&Format::FileDrop)?).map(|paths| paths.join("\n")))
+        .unwrap_or_else(|| fallback.to_owned());
+    let image = clipboard_image(formats).and_then(|image| {
+        let mut output = Cursor::new(Vec::new());
+        image.write_to(&mut output, ImageFormat::Png).ok()?;
+        Some((output.into_inner(), image.width(), image.height()))
+    });
+    FullContent { text, image }
+}
+
 fn describe_files(data: &[u8]) -> Option<String> {
     let mut paths = file_paths(data)?.into_iter().take(5).peekable();
     let first = paths.next()?;
@@ -202,5 +221,28 @@ mod tests {
         assert!(thumbnail(&formats).is_none());
         formats.insert(Format::Png, preview.clone());
         assert_eq!(thumbnail(&formats), Some(preview));
+    }
+
+    #[test]
+    fn full_content_keeps_untruncated_text_and_original_image_dimensions() {
+        let text = "Line with Unicode: 안녕하세요\n".repeat(20);
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(320, 180)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let mut formats = Formats::from([
+            (Format::Png, png.into_inner()),
+            (Format::UnicodeText, text.as_bytes().to_vec()),
+        ]);
+        let result = full_content(&formats, "truncated row");
+        assert_eq!(result.text, text);
+        let (png, width, height) = result.image.unwrap();
+        assert_eq!((width, height), (320, 180));
+        assert_eq!((image::load_from_memory(&png).unwrap().width()), 320);
+
+        formats.insert(Format::Png, vec![0]);
+        assert!(full_content(&formats, "fallback").image.is_none());
+        formats.remove(&Format::UnicodeText);
+        assert_eq!(full_content(&formats, "fallback").text, "fallback");
     }
 }

@@ -1,0 +1,369 @@
+use std::sync::Arc;
+
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::popup::{button, search_ranges};
+use crate::preview::FullContent;
+use crate::theme::Palette;
+use crate::win32;
+
+pub type Navigate = Box<dyn Fn(bool, &mut App) -> Option<FullContent>>;
+
+pub struct DescriptionWindow {
+    theme: Palette,
+    text: Entity<TextareaState>,
+    image: Option<(Arc<Image>, u32, u32)>,
+    showing_image: bool,
+    fit_image: bool,
+    wrap: bool,
+    options: bool,
+    query: String,
+    navigate: Navigate,
+    focus: FocusHandle,
+    _keys: Subscription,
+}
+
+impl DescriptionWindow {
+    pub fn open(
+        content: FullContent,
+        theme: Palette,
+        query: String,
+        anchor: Point<Pixels>,
+        navigate: Navigate,
+        parent: &Window,
+        cx: &mut App,
+    ) -> Task<Result<(AnyWindowHandle, Entity<Self>)>> {
+        let mut bounds = Bounds {
+            origin: anchor,
+            size: size(px(440.), px(300.)),
+        };
+        if let Some(display) = parent.display(cx) {
+            let screen = display.bounds();
+            bounds.origin.x = bounds
+                .origin
+                .x
+                .min(screen.right() - bounds.size.width)
+                .max(screen.left());
+            bounds.origin.y = bounds
+                .origin
+                .y
+                .min(screen.bottom() - bounds.size.height)
+                .max(screen.top());
+        }
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                focus: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title("Ditto Description");
+                cx.new(|cx: &mut Context<Self>| {
+                    let id = window.window_handle().window_id();
+                    let view = cx.weak_entity();
+                    let keys = cx.intercept_keystrokes(move |event, window, cx| {
+                        if window.window_handle().window_id() == id {
+                            let _ = view.update(cx, |view, cx| {
+                                view.key_down(&event.keystroke, window, cx);
+                            });
+                        }
+                    });
+                    let text = cx.new(|cx| TextareaState::new(window, cx).searchable(true));
+                    cx.observe_window_activation(window, |_, window, _| {
+                        if !window.is_window_active() && !win32::foreground_target().is_invalid() {
+                            window.remove_window();
+                        }
+                    })
+                    .detach();
+                    let focus = cx.focus_handle();
+                    let mut view = Self {
+                        theme,
+                        text,
+                        image: None,
+                        showing_image: false,
+                        fit_image: true,
+                        wrap: true,
+                        options: false,
+                        query,
+                        navigate,
+                        focus,
+                        _keys: keys,
+                    };
+                    view.replace(content, window, cx);
+                    view
+                })
+            },
+        )
+    }
+
+    pub fn replace(&mut self, content: FullContent, window: &mut Window, cx: &mut Context<Self>) {
+        self.options = false;
+        self.image = content.image.map(|(png, width, height)| {
+            (
+                Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+                width,
+                height,
+            )
+        });
+        self.showing_image = self.image.is_some();
+        self.text
+            .update(cx, |text, cx| text.set_value(content.text, window, cx));
+        if self.showing_image {
+            window.focus(&self.focus, cx);
+        } else {
+            window.focus(&self.text.read(cx).focus_handle(cx), cx);
+            self.find(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn find(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if self.query.is_empty() || self.showing_image {
+            return;
+        }
+        self.text.update(cx, |input, cx| {
+            let matches = search_ranges(&input.value(), &self.query);
+            let caret = input.selected_range();
+            let next = if backwards {
+                matches
+                    .iter()
+                    .rev()
+                    .find(|m| m.end <= caret.start)
+                    .or_else(|| matches.last())
+            } else {
+                matches
+                    .iter()
+                    .find(|m| m.start >= caret.end)
+                    .or_else(|| matches.first())
+            };
+            if let Some(next) = next {
+                input.set_selected_range(next.clone(), cx);
+            }
+        });
+    }
+
+    pub fn navigate(&mut self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(content) = (self.navigate)(previous, cx) {
+            self.replace(content, window, cx);
+        }
+    }
+
+    pub fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        self.text
+            .update(cx, |text, cx| text.set_soft_wrap(self.wrap, window, cx));
+        cx.notify();
+    }
+
+    fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = key.modifiers;
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+        match (mods.shift, key.key.as_str()) {
+            (false, "escape") => window.remove_window(),
+            (shift, "f3") if !self.query.is_empty() && !self.showing_image => self.find(shift, cx),
+            (false, "f3") => window.remove_window(),
+            (false, "n") => self.navigate(false, window, cx),
+            (false, "p") => self.navigate(true, window, cx),
+            (false, "w") => self.toggle_wrap(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+}
+
+impl Render for DescriptionWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let text = self.text.read(cx).value();
+        let footer = match self.image.as_ref().filter(|_| self.showing_image) {
+            Some((_, width, height)) => format!("{width} × {height}"),
+            None => format!(
+                "Length: {}  |  Words: {}",
+                text.chars().count(),
+                text.split_whitespace().count()
+            ),
+        };
+        div()
+            .id("description-window")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .font_family("Segoe UI")
+            .text_size(px(13.))
+            .text_color(rgb(theme.description_text))
+            .bg(rgb(theme.description_bg))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("description-content")
+                            .flex_1()
+                            .min_h_0()
+                            .when_some(
+                                self.image.as_ref().filter(|_| self.showing_image),
+                                |body, (image, width, height)| {
+                                    if self.fit_image {
+                                        body.child(
+                                            img(image.clone())
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                    } else {
+                                        body.overflow_scroll().child(
+                                            img(image.clone())
+                                                .w(px(*width as f32))
+                                                .h(px(*height as f32)),
+                                        )
+                                    }
+                                },
+                            )
+                            .when(!self.showing_image, |body| {
+                                body.child(
+                                    Textarea::new(&self.text)
+                                        .aria_label("Full clip text")
+                                        .h(relative(1.))
+                                        .w_full()
+                                        .appearance(false)
+                                        .readonly(true)
+                                        .rounded_none()
+                                        .bg(rgb(theme.description_bg))
+                                        .text_color(rgb(theme.description_text)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(rgb(theme.border))
+                            .child(
+                                button(theme, "description-options", "⚙").on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.options = !view.options;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(div().text_size(px(11.)).child(footer)),
+                    )
+                    .when(self.options, |body| {
+                        body.child(
+                            div()
+                                .absolute()
+                                .bottom(px(24.))
+                                .left_0()
+                                .flex()
+                                .flex_col()
+                                .bg(rgb(theme.main_bg))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .text_color(rgb(theme.odd_text))
+                                .shadow_sm()
+                                .when(self.image.is_some() && !text.is_empty(), |menu| {
+                                    menu.child(
+                                        button(
+                                            theme,
+                                            "description-format",
+                                            if self.showing_image {
+                                                "View Text"
+                                            } else {
+                                                "View Image"
+                                            },
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.showing_image = !view.showing_image;
+                                                view.options = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(self.showing_image, |menu| {
+                                    menu.child(
+                                        button(
+                                            theme,
+                                            "description-fit-image",
+                                            if self.fit_image {
+                                                "Actual Size"
+                                            } else {
+                                                "Scale Image to Fit Window"
+                                            },
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.fit_image = !view.fit_image;
+                                                view.options = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(!self.showing_image, |menu| {
+                                    menu.child(
+                                        button(
+                                            theme,
+                                            "description-wrap",
+                                            if self.wrap {
+                                                "Turn Off Text Wrap"
+                                            } else {
+                                                "Wrap Text"
+                                            },
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.options = false;
+                                                view.toggle_wrap(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(25.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(theme.caption_right), 0.),
+                        linear_color_stop(rgb(theme.caption_left), 1.),
+                    ))
+                    .child(
+                        button(theme, "close-description", "×")
+                            .text_size(px(19.))
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
+                            }),
+                    ),
+            )
+    }
+}

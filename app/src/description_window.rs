@@ -360,13 +360,16 @@ impl Render for DescriptionWindow {
                                     .filter(|(_, (mode, _, available))| {
                                         *available && *mode != self.mode
                                     })
-                                    .map(|(index, (mode, label, _))| {
-                                        button(theme, ("description-mode", index), label).on_click(
-                                            cx.listener(move |view, _, window, cx| {
-                                                view.set_mode(mode, window, cx)
-                                            }),
-                                        )
-                                    }),
+                                    .map(
+                                        |(index, (mode, label, _))| {
+                                            button(theme, ("description-mode", index), label)
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.set_mode(mode, window, cx)
+                                                    },
+                                                ))
+                                        },
+                                    ),
                                 )
                                 .when(image, |menu| {
                                     menu.child(

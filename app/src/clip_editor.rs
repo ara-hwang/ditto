@@ -3,12 +3,14 @@ use std::rc::Rc;
 
 use async_channel::Sender;
 use ditto_core::History;
+use ditto_core::rich_text::{RichDocument, StyleChange, TextStyle};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::popup::button;
+use crate::rich_view::rich_view;
 use crate::theme::Palette;
 use crate::win32::{Event, Listener};
 
@@ -16,6 +18,8 @@ pub struct Draft {
     pub id: Option<i64>,
     pub label: String,
     pub text: String,
+    pub rtf: Option<Vec<u8>>,
+    pub html: Option<Vec<u8>>,
 }
 
 impl Draft {
@@ -24,6 +28,8 @@ impl Draft {
             id: None,
             label: "New Clip".into(),
             text: String::new(),
+            rtf: None,
+            html: None,
         }
     }
 }
@@ -31,8 +37,13 @@ impl Draft {
 struct Tab {
     id: Option<i64>,
     label: String,
-    saved: SharedString,
+    doc: RichDocument,
+    saved_doc: RichDocument,
+    has_rich: bool,
+    pending_style: Option<TextStyle>,
+    show_preview: bool,
     input: Entity<TextareaState>,
+    _changes: Subscription,
 }
 
 #[derive(Clone, Copy)]
@@ -120,12 +131,43 @@ impl ClipEditor {
     }
 
     fn tab(draft: Draft, window: &mut Window, cx: &mut Context<Self>) -> Tab {
-        let text = draft.text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut doc = draft
+            .rtf
+            .as_deref()
+            .map(RichDocument::from_rtf)
+            .filter(|doc| !doc.runs.is_empty())
+            .or_else(|| {
+                draft
+                    .html
+                    .as_deref()
+                    .map(RichDocument::from_html)
+                    .filter(|doc| !doc.runs.is_empty())
+            })
+            .unwrap_or_else(|| RichDocument::from_plain(&normalize(&draft.text)));
+        let text = normalize(&doc.plain_text());
+        doc.sync_plain_text(&text, None);
+        let has_rich = draft.rtf.is_some() || draft.html.is_some();
+        let input = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
+        let changes = cx.subscribe(&input, |view, input, event, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(tab) = view.tabs.iter_mut().find(|tab| tab.input == input)
+            {
+                tab.doc
+                    .sync_plain_text(&input.read(cx).value(), tab.pending_style.as_ref());
+                cx.notify();
+            }
+        });
         Tab {
             id: draft.id,
             label: draft.label,
-            saved: text.clone().into(),
-            input: cx.new(|cx| TextareaState::new(window, cx).default_value(text)),
+            saved_doc: doc.clone(),
+            doc,
+            has_rich,
+            pending_style: None,
+            show_preview: has_rich,
+            input,
+            _changes: changes,
         }
     }
 
@@ -144,18 +186,22 @@ impl ClipEditor {
     fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let tab = &mut self.tabs[index];
         let value = tab.input.read(cx).value();
+        tab.doc.sync_plain_text(&value, tab.pending_style.as_ref());
         if value.is_empty() {
             self.status = Some(("Enter some text before saving the clip.".into(), true));
             cx.notify();
             return false;
         }
-        if tab.saved == value {
+        if tab.saved_doc == tab.doc {
             return true;
         }
-        let result = self.history.borrow_mut().save_clip_text(
+        let rich = tab.has_rich || !tab.doc.is_plain();
+        let result = self.history.borrow_mut().save_clip_rich(
             tab.id,
             self.group,
             &value,
+            rich.then(|| tab.doc.to_rtf()),
+            rich.then(|| tab.doc.to_cf_html()),
             self.update_description,
         );
         match result {
@@ -164,7 +210,8 @@ impl ClipEditor {
                     tab.label = value.chars().take(30).collect();
                 }
                 tab.id = Some(id);
-                tab.saved = value;
+                tab.has_rich = rich;
+                tab.saved_doc = tab.doc.clone();
                 self.status = Some(("Clip saved.".into(), false));
                 let _ = self.events.try_send(Event::HistoryChanged);
             }
@@ -178,7 +225,35 @@ impl ClipEditor {
 
     fn dirty(&self, index: usize, cx: &App) -> bool {
         let tab = &self.tabs[index];
-        tab.input.read(cx).value() != tab.saved
+        tab.doc != tab.saved_doc
+            || tab.input.read(cx).value().as_ref() != tab.saved_doc.plain_text()
+    }
+
+    fn format(
+        &mut self,
+        change: impl FnOnce(&TextStyle) -> StyleChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm.is_some() {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        let input = tab.input.read(cx);
+        let range = input.selected_range();
+        tab.doc
+            .sync_plain_text(&input.value(), tab.pending_style.as_ref());
+        let current = tab.doc.style_at(range.clone());
+        if range.is_empty() {
+            let style = tab.pending_style.get_or_insert(current);
+            change(style).apply(style);
+        } else {
+            tab.pending_style = None;
+            tab.doc.apply_style_change(range, change(&current));
+        }
+        tab.show_preview = true;
+        self.focus(window, cx);
+        cx.notify();
     }
 
     fn indices(&self, close: Close) -> std::ops::Range<usize> {
@@ -261,6 +336,9 @@ impl ClipEditor {
             }
         } else {
             match (mods.control, mods.shift, key.key.as_str()) {
+                (true, false, "b") => self.format(toggle_bold, window, cx),
+                (true, false, "i") => self.format(toggle_italic, window, cx),
+                (true, false, "u") => self.format(toggle_underline, window, cx),
                 (true, false, "n") => self.new_tab(window, cx),
                 (true, false, "s") => {
                     self.save(self.active, cx);
@@ -278,10 +356,49 @@ impl ClipEditor {
     }
 }
 
+fn toggle_bold(style: &TextStyle) -> StyleChange {
+    StyleChange::Bold(!style.bold)
+}
+
+fn toggle_italic(style: &TextStyle) -> StyleChange {
+    StyleChange::Italic(!style.italic)
+}
+
+fn toggle_underline(style: &TextStyle) -> StyleChange {
+    StyleChange::Underline(!style.underline)
+}
+
+fn toggle_strikethrough(style: &TextStyle) -> StyleChange {
+    StyleChange::Strikethrough(!style.strikethrough)
+}
+
+const FONT_SIZES: [f32; 6] = [10., 12., 14., 16., 18., 24.];
+const COLORS: [(&str, Option<u32>); 6] = [
+    ("Default", None),
+    ("Red", Some(0xb91c1c)),
+    ("Blue", Some(0x1557b0)),
+    ("Green", Some(0x19733c)),
+    ("Orange", Some(0xc05014)),
+    ("Purple", Some(0x793da8)),
+];
+
 impl Render for ClipEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let tab = &self.tabs[self.active];
+        let range = tab.input.read(cx).selected_range();
+        let style = tab
+            .pending_style
+            .as_ref()
+            .filter(|_| range.is_empty())
+            .cloned()
+            .unwrap_or_else(|| tab.doc.style_at(range));
+        let toggle: [fn(&TextStyle) -> StyleChange; 4] = [
+            toggle_bold,
+            toggle_italic,
+            toggle_underline,
+            toggle_strikethrough,
+        ];
         div()
             .size_full()
             .flex()
@@ -352,6 +469,79 @@ impl Render for ClipEditor {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .when(self.confirm.is_some(), |bar| bar.opacity(0.5).occlude())
+                    .children(
+                        ["B", "I", "U", "S"]
+                            .into_iter()
+                            .zip(toggle)
+                            .zip([
+                                style.bold,
+                                style.italic,
+                                style.underline,
+                                style.strikethrough,
+                            ])
+                            .map(|((label, change), active)| {
+                                button(theme, label, label)
+                                    .when(active, |button| {
+                                        button
+                                            .bg(rgb(theme.selected_bg))
+                                            .text_color(rgb(theme.selected_text))
+                                    })
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.format(change, window, cx)
+                                    }))
+                            }),
+                    )
+                    .children(FONT_SIZES.into_iter().enumerate().map(|(index, size)| {
+                        button(theme, ("editor-font-size", index), size.to_string())
+                            .when(style.font_size_pt == Some(size), |button| {
+                                button
+                                    .bg(rgb(theme.selected_bg))
+                                    .text_color(rgb(theme.selected_text))
+                            })
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.format(|_| StyleChange::FontSize(Some(size)), window, cx);
+                            }))
+                    }))
+                    .children(COLORS.into_iter().map(|(name, color)| {
+                        button(theme, name, "")
+                            .aria_label(name)
+                            .when(style.color == color, |button| {
+                                button.bg(rgb(theme.selected_bg))
+                            })
+                            .child(
+                                div()
+                                    .size(px(12.))
+                                    .rounded_sm()
+                                    .bg(rgb(color.unwrap_or(theme.odd_text))),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.format(|_| StyleChange::Color(color), window, cx);
+                            }))
+                    }))
+                    .child(
+                        button(theme, "editor-preview-toggle", "Preview")
+                            .when(tab.show_preview, |button| {
+                                button
+                                    .bg(rgb(theme.selected_bg))
+                                    .text_color(rgb(theme.selected_text))
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if view.confirm.is_none() {
+                                    let tab = &mut view.tabs[view.active];
+                                    tab.show_preview = !tab.show_preview;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_h_0()
                     .border_1()
@@ -368,6 +558,20 @@ impl Render for ClipEditor {
                             .disabled(self.confirm.is_some()),
                     ),
             )
+            .when(tab.show_preview, |layout| {
+                layout.child(
+                    div()
+                        .id("editor-rich-preview")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .bg(rgb(theme.odd_bg))
+                        .p_2()
+                        .child(rich_view(&tab.doc, true, theme.odd_text)),
+                )
+            })
             .when_some(self.confirm, |layout, close| {
                 layout.child(
                     div()

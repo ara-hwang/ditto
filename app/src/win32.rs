@@ -34,7 +34,7 @@ pub enum Event {
 
 thread_local! {
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
-    static IGNORE_FORMATS: Cell<Option<IgnoreFormats>> = const { Cell::new(None) };
+    static FORMATS: Cell<Option<ClipboardFormats>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static LAST_CAPTURE: Cell<Option<u32>> = const { Cell::new(None) };
     static RETRIES: Cell<u8> = const { Cell::new(0) };
@@ -81,7 +81,7 @@ impl Listener {
             };
             let listener = Self { window, instance };
             EVENTS.replace(Some(sender));
-            IGNORE_FORMATS.set(Some(IgnoreFormats::register()?));
+            FORMATS.set(Some(ClipboardFormats::register()?));
             LAST_CAPTURE.set(None);
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             RegisterHotKey(
@@ -105,8 +105,11 @@ impl Listener {
                 !target.is_invalid() && IsWindow(Some(target)).as_bool(),
                 "The previous window is no longer available."
             );
+            let formats = FORMATS
+                .get()
+                .context("Clipboard formats are not registered.")?;
             let clipboard = Clipboard::open(self.window).context("The clipboard is busy.")?;
-            clipboard.write(text)?;
+            clipboard.write(text, formats)?;
             drop(clipboard);
 
             ensure!(
@@ -249,13 +252,14 @@ fn capture(window: HWND) {
 struct Clipboard;
 
 #[derive(Clone, Copy)]
-struct IgnoreFormats {
+struct ClipboardFormats {
     ditto: u32,
     exclude_from_monitoring: u32,
     include_in_history: u32,
+    upload_to_cloud: u32,
 }
 
-impl IgnoreFormats {
+impl ClipboardFormats {
     fn register() -> Result<Self> {
         fn register(name: PCWSTR) -> Result<u32> {
             let format = unsafe { RegisterClipboardFormatW(name) };
@@ -268,6 +272,7 @@ impl IgnoreFormats {
             ditto: register(w!("Clipboard Viewer Ignore"))?,
             exclude_from_monitoring: register(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
             include_in_history: register(w!("CanIncludeInClipboardHistory"))?,
+            upload_to_cloud: register(w!("CanUploadToCloudClipboard"))?,
         })
     }
 
@@ -286,6 +291,22 @@ impl IgnoreFormats {
                         .unwrap_or(false))
         }
     }
+
+    fn publish_text(
+        self,
+        text: &str,
+        mut publish: impl FnMut(u32, &[u8]) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let opt_out = 0u32.to_le_bytes();
+        publish(self.upload_to_cloud, &opt_out)?;
+        publish(self.include_in_history, &opt_out)?;
+        let utf16: Vec<u8> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        publish(UNICODE_TEXT, &utf16)
+    }
 }
 
 impl Clipboard {
@@ -302,9 +323,7 @@ impl Clipboard {
             }
             let text = if GetClipboardOwner().ok() == Some(listener)
                 || IsClipboardFormatAvailable(UNICODE_TEXT).is_err()
-                || IGNORE_FORMATS
-                    .get()
-                    .is_some_and(IgnoreFormats::should_ignore)
+                || FORMATS.get().is_some_and(ClipboardFormats::should_ignore)
             {
                 None
             } else {
@@ -315,19 +334,22 @@ impl Clipboard {
         }
     }
 
-    fn write(&self, text: &str) -> windows::core::Result<()> {
-        let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    fn write(&self, text: &str, formats: ClipboardFormats) -> windows::core::Result<()> {
+        unsafe { EmptyClipboard()? };
+        formats.publish_text(text, Self::set_data)
+    }
+
+    fn set_data(format: u32, data: &[u8]) -> windows::core::Result<()> {
         unsafe {
-            let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(data.as_slice()))?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
             let result = (|| {
-                let destination = GlobalLock(memory).cast::<u16>();
+                let destination = GlobalLock(memory).cast::<u8>();
                 if destination.is_null() {
                     return Err(Error::from_thread());
                 }
                 destination.copy_from_nonoverlapping(data.as_ptr(), data.len());
                 let _ = GlobalUnlock(memory);
-                EmptyClipboard()?;
-                SetClipboardData(UNICODE_TEXT, Some(HANDLE(memory.0)))?;
+                SetClipboardData(format, Some(HANDLE(memory.0)))?;
                 Ok(())
             })();
             if result.is_err() {
@@ -430,7 +452,7 @@ fn tray_menu(window: HWND, target: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_text;
+    use super::{ClipboardFormats, UNICODE_TEXT, decode_text};
 
     #[test]
     fn unicode_text_uses_first_terminator_and_ignores_buffer_padding() {
@@ -439,5 +461,42 @@ mod tests {
         assert_eq!(decode_text(&units).as_deref(), Some(text));
         assert_eq!(decode_text(&[0, 65]), None);
         assert_eq!(decode_text(&[65, 66]), None);
+    }
+
+    #[test]
+    fn paste_sets_both_dword_opt_outs_before_the_text() {
+        let formats = ClipboardFormats {
+            ditto: 1,
+            exclude_from_monitoring: 2,
+            include_in_history: 3,
+            upload_to_cloud: 4,
+        };
+        let mut published = Vec::new();
+        formats
+            .publish_text("é", |format, data| {
+                published.push((format, data.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            published,
+            [
+                (4, vec![0; 4]),
+                (3, vec![0; 4]),
+                (UNICODE_TEXT, vec![0xe9, 0, 0, 0])
+            ]
+        );
+
+        published.clear();
+        let result = formats.publish_text("é", |format, data| {
+            published.push((format, data.to_vec()));
+            if format == formats.include_in_history {
+                Err(windows::Win32::Foundation::E_FAIL.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(published, [(4, vec![0; 4]), (3, vec![0; 4])]);
     }
 }

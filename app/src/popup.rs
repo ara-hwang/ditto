@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
 use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
@@ -17,6 +18,7 @@ use windows::Win32::Foundation::HWND;
 use crate::options::OptionsWindow;
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
+use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
 use crate::win32::{self, Event, Listener};
 use crate::{legacy_import, preview};
 
@@ -52,6 +54,8 @@ pub fn run() {
 
 struct OptionsState {
     settings: Rc<RefCell<Settings>>,
+    themes: Themes,
+    palette: Rc<Cell<Palette>>,
     path: PathBuf,
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
@@ -73,6 +77,8 @@ impl OptionsState {
 
     fn apply(&self, settings: Settings) -> Result<()> {
         let previous = self.settings.borrow().clone();
+        let (dark, accent) = win32::theme_preferences();
+        let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
         self.listener.update_hotkey(settings.hotkey)?;
         if startup_changed
@@ -97,6 +103,7 @@ impl OptionsState {
             return self.restore_hotkey(previous, error);
         }
         self.settings.replace(settings);
+        self.palette.set(palette);
         self.prune()
             .context("Settings saved, but could not prune clipboard history")
     }
@@ -118,6 +125,11 @@ fn start(cx: &mut App) -> Result<()> {
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
     let path = directory.join("settings.json");
     let settings = Settings::load(&path).context("Could not load Ditto settings")?;
+    let themes = Themes::new(directory.join("Themes"));
+    let (dark, accent) = win32::theme_preferences();
+    let palette = themes
+        .load(settings.theme.as_deref(), dark, accent)
+        .unwrap_or_default();
     let history_path = directory.join("history.sqlite3");
     let history = Rc::new(RefCell::new(
         History::open(&history_path).context("Could not open Ditto history")?,
@@ -126,6 +138,8 @@ fn start(cx: &mut App) -> Result<()> {
     let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
     let state = Rc::new(OptionsState {
         settings: Rc::new(RefCell::new(settings)),
+        themes,
+        palette: Rc::new(Cell::new(palette)),
         path,
         history,
         listener,
@@ -220,6 +234,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let history = state.history.clone();
                     let listener = state.listener.clone();
                     let settings = state.settings.clone();
+                    let palette = state.palette.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
@@ -233,7 +248,7 @@ fn start(cx: &mut App) -> Result<()> {
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title("Ditto Quick Paste");
                             cx.new(|cx| {
-                                QuickPaste::new(history, listener, settings, target, window, cx)
+                                QuickPaste::new(history, listener, settings, palette, target, window, cx)
                             })
                         })
                     });
@@ -268,7 +283,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let sender = sender.clone();
                     let import_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(460.), px(340.)), cx);
+                        let bounds = Bounds::centered(None, size(px(460.), px(410.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -281,10 +296,11 @@ fn start(cx: &mut App) -> Result<()> {
                             cx.new(|cx| {
                                 OptionsWindow::new(
                                     settings,
+                                    state.themes.clone(),
                                     move |settings| {
-                                        state.apply(settings)?;
+                                        let result = state.apply(settings);
                                         let _ = sender.try_send(Event::HistoryChanged);
-                                        Ok(())
+                                        result
                                     },
                                     move |window| {
                                         if let Some(owner) = native_window(window) {
@@ -338,6 +354,7 @@ fn native_window(window: &Window) -> Option<HWND> {
 struct QuickPaste {
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
+    palette: Rc<Cell<Palette>>,
     target: HWND,
     input: Entity<InputState>,
     rows: Vec<HistoryRow>,
@@ -351,6 +368,7 @@ struct QuickPaste {
     error: Option<String>,
     _input_events: Subscription,
     _keys: Subscription,
+    _activation: Subscription,
 }
 
 enum Panel {
@@ -417,6 +435,7 @@ impl QuickPaste {
         history: Rc<RefCell<History>>,
         listener: Rc<Listener>,
         settings: Rc<RefCell<Settings>>,
+        palette: Rc<Cell<Palette>>,
         target: HWND,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -434,9 +453,11 @@ impl QuickPaste {
                 let _ = view.update(cx, |view, cx| view.key_down(&event.keystroke, window, cx));
             }
         });
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         let mut view = Self {
             history,
             listener,
+            palette,
             target,
             input,
             rows: Vec::new(),
@@ -450,6 +471,7 @@ impl QuickPaste {
             error: None,
             _input_events: subscription,
             _keys: keys,
+            _activation: activation,
         };
         view.refresh(true, cx);
         window.focus(&view.input.read(cx).focus_handle(cx), cx);
@@ -867,6 +889,7 @@ impl QuickPaste {
         viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        let theme = self.palette.get();
         let row = self.rows.iter().find(|row| row.id == id)?;
         let actions = if special {
             std::iter::once(("‹ Special Paste", MenuAction::BackToContext))
@@ -937,20 +960,22 @@ impl QuickPaste {
                         .w(width)
                         .max_h(height)
                         .overflow_y_scroll()
-                        .bg(rgb(0xffffff))
+                        .bg(rgb(theme.main_bg))
                         .border_1()
-                        .border_color(rgb(0xaaaaaa))
+                        .border_color(rgb(theme.border))
                         .shadow_sm()
                         .occlude()
                         .children(actions.into_iter().enumerate().map(
                             |(index, (label, action))| {
-                                button(("context-action", index), label)
+                                button(theme, ("context-action", index), label)
                                     .w_full()
                                     .justify_start()
                                     .rounded_none()
                                     .when(
                                         special && matches!(index, 2 | 11 | 15 | 17 | 18 | 21),
-                                        |button| button.border_t_1().border_color(rgb(0xd7d7d7)),
+                                        |button| {
+                                            button.border_t_1().border_color(rgb(theme.border))
+                                        },
                                     )
                                     .when(
                                         matches!(
@@ -976,6 +1001,7 @@ impl QuickPaste {
         groups: &[Group],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.palette.get();
         let root_available = moving.is_none()
             || self
                 .rows
@@ -990,9 +1016,10 @@ impl QuickPaste {
             .bottom(px(33.))
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
+            .bg(rgb(theme.group_bg))
+            .text_color(rgb(theme.group_text))
             .border_1()
-            .border_color(rgb(0xaaaaaa))
+            .border_color(rgb(theme.border))
             .occlude()
             .child(
                 div()
@@ -1002,9 +1029,9 @@ impl QuickPaste {
                     .px_2()
                     .h(px(30.))
                     .flex_shrink_0()
-                    .bg(rgb(0xe8e8e8))
+                    .bg(rgb(theme.group_bg))
                     .border_b_1()
-                    .border_color(rgb(0xcccccc))
+                    .border_color(rgb(theme.border))
                     .child(div().flex_1().font_weight(FontWeight::BOLD).child(
                         if moving.is_some() {
                             "Move to Group"
@@ -1013,14 +1040,14 @@ impl QuickPaste {
                         },
                     ))
                     .when(moving.is_none(), |header| {
-                        header.child(button("tree-new", "+ New Group").on_click(cx.listener(
-                            |view, _, window, cx| {
+                        header.child(button(theme, "tree-new", "+ New Group").on_click(
+                            cx.listener(|view, _, window, cx| {
                                 view.edit_group(GroupEdit::Create, window, cx);
-                            },
-                        )))
+                            }),
+                        ))
                     })
                     .child(
-                        button("tree-close", "×").on_click(
+                        button(theme, "tree-close", "×").on_click(
                             cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
                         ),
                     ),
@@ -1034,11 +1061,12 @@ impl QuickPaste {
                     .p_1()
                     .when(root_available, |list| {
                         list.child(
-                            button("tree-root", "-No Group-")
+                            button(theme, "tree-root", "-No Group-")
                                 .w_full()
                                 .justify_start()
                                 .when(moving.is_none() && self.current_group.is_none(), |row| {
-                                    row.bg(rgb(0xcccccc))
+                                    row.bg(rgb(theme.selected_bg))
+                                        .text_color(rgb(theme.selected_text))
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.choose_group(ROOT_GROUP_ID, moving, window, cx)
@@ -1056,10 +1084,11 @@ impl QuickPaste {
                             .gap_1()
                             .pl(px((depth.min(8) * 10) as f32))
                             .when(moving.is_none() && id == self.group_id(), |row| {
-                                row.bg(rgb(0xcccccc))
+                                row.bg(rgb(theme.selected_bg))
+                                    .text_color(rgb(theme.selected_text))
                             })
                             .child(
-                                button(("tree-group", id as u64), "")
+                                button(theme, ("tree-group", id as u64), "")
                                     .flex_1()
                                     .min_w_0()
                                     .justify_start()
@@ -1071,13 +1100,15 @@ impl QuickPaste {
                                     })),
                             )
                             .when(moving.is_none(), |row| {
-                                row.child(button(("tree-rename", id as u64), "Rename").on_click(
-                                    cx.listener(move |view, _, window, cx| {
-                                        view.edit_group(GroupEdit::Rename(id), window, cx)
-                                    }),
-                                ))
+                                row.child(
+                                    button(theme, ("tree-rename", id as u64), "Rename").on_click(
+                                        cx.listener(move |view, _, window, cx| {
+                                            view.edit_group(GroupEdit::Rename(id), window, cx)
+                                        }),
+                                    ),
+                                )
                                 .child(
-                                    button(("tree-delete", id as u64), "Delete").on_click(
+                                    button(theme, ("tree-delete", id as u64), "Delete").on_click(
                                         cx.listener(move |view, _, window, cx| {
                                             view.delete_group(id, window, cx)
                                         }),
@@ -1094,26 +1125,29 @@ impl QuickPaste {
         edit: GroupEdit,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.palette.get();
         div()
             .flex()
             .items_center()
             .gap_1()
             .p_1()
-            .bg(rgb(0xe8e8e8))
+            .bg(rgb(theme.main_bg))
             .border_b_1()
-            .border_color(rgb(0xcccccc))
+            .border_color(rgb(theme.border))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(input)
                         .w_full()
                         .h(px(25.))
-                        .bg(rgb(0xffffff))
+                        .bg(rgb(theme.search_bg))
+                        .text_color(rgb(theme.search_text))
                         .rounded_none()
                         .appearance(false),
                 ),
             )
             .child(
                 button(
+                    theme,
                     "submit-group-name",
                     match edit {
                         GroupEdit::Create => "Create",
@@ -1123,13 +1157,17 @@ impl QuickPaste {
                 .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
             )
             .child(
-                button("cancel-group-name", "Cancel")
+                button(theme, "cancel-group-name", "Cancel")
                     .on_click(cx.listener(|view, _, window, cx| view.close_panel(window, cx))),
             )
     }
 }
 
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+fn button(
+    theme: Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1139,7 +1177,11 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .justify_center()
         .flex_shrink_0()
         .rounded_sm()
-        .hover(|style| style.bg(rgb(0xe0e0e0)))
+        .hover(move |style| {
+            style
+                .bg(rgb(theme.selected_bg))
+                .text_color(rgb(theme.selected_text))
+        })
         .child(label.into())
 }
 
@@ -1174,42 +1216,81 @@ fn quick_paste_number(index: usize) -> Option<usize> {
     (index < 10).then(|| (index + 1) % 10)
 }
 
+fn search_ranges(text: &str, lowercase_query: &str) -> Vec<std::ops::Range<usize>> {
+    if lowercase_query.is_empty() {
+        return Vec::new();
+    }
+    let mut offsets = Vec::new();
+    for (i, ch) in text.char_indices() {
+        offsets.extend(std::iter::repeat_n(
+            i..i + ch.len_utf8(),
+            ch.to_lowercase().map(char::len_utf8).sum(),
+        ));
+    }
+    let lower = text.to_lowercase();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (start, _) in lower.match_indices(lowercase_query) {
+        let range = offsets[start].start..offsets[start + lowercase_query.len() - 1].end;
+        if let Some(previous) = ranges.last_mut()
+            && range.start < previous.end
+        {
+            previous.end = range.end.max(previous.end);
+        } else {
+            ranges.push(range);
+        }
+    }
+    ranges
+}
+
 impl Render for QuickPaste {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.palette.get();
+        let query = self.input.read(cx).value().to_lowercase();
+        let search_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let active = window.is_window_active()
+            && !matches!(self.panel, Panel::Groups { .. } | Panel::Name { .. });
+        let caption_width = px(theme.caption_size.clamp(10, 80) as f32);
+        let caption_font = theme.caption_font_size.clamp(8, 64) as f32;
+        let caption_top = rgb(theme.caption_right);
+        let close_color =
+            if 0.299 * caption_top.r + 0.587 * caption_top.g + 0.114 * caption_top.b > 0.5 {
+                rgb(0x333333)
+            } else {
+                rgb(0xf0f0f0)
+            };
         let history = div()
             .id("clipboard-history")
             .track_focus(&self.list_focus)
             .flex_1()
             .min_h_0()
-            .bg(rgb(0xffffff))
+            .bg(rgb(theme.odd_bg))
+            .text_color(rgb(theme.odd_text))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .when(self.rows.is_empty(), |list| {
-                list.child(
-                    div()
-                        .p_2()
-                        .child(if !self.input.read(cx).value().is_empty() {
-                            "No search results."
-                        } else if self.current_group.is_some() {
-                            "This group is empty."
-                        } else {
-                            "Copy something to start your clipboard history."
-                        }),
-                )
+                list.child(div().p_2().child(if !query.is_empty() {
+                    "No search results."
+                } else if self.current_group.is_some() {
+                    "This group is empty."
+                } else {
+                    "Copy something to start your clipboard history."
+                }))
             })
             .children(self.rows.iter().enumerate().map(|(index, clip)| {
                 let id = clip.id;
+                let (background, foreground) =
+                    theme.row(index, self.selection.contains(id), active);
+                let preview = if clip.preview.trim().is_empty() {
+                    "(whitespace)"
+                } else {
+                    &clip.preview
+                };
                 div()
                     .id(("clip", id as u64))
                     .flex()
                     .h(px(36.))
-                    .bg(rgb(if self.selection.contains(id) {
-                        0xcccccc
-                    } else if index % 2 == 0 {
-                        0xffffff
-                    } else {
-                        0xf3f3f3
-                    }))
+                    .bg(rgb(background))
+                    .text_color(rgb(foreground))
                     .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                         if !view.editing() {
                             window.focus(&view.list_focus, cx);
@@ -1246,10 +1327,10 @@ impl Render for QuickPaste {
                                 .w(px(9.))
                                 .pb(px(2.))
                                 .border_r_1()
-                                .border_color(rgb(0xb4b4b4))
+                                .border_color(rgb(QUICK_PASTE_INDEX))
                                 .text_size(px(8.))
                                 .line_height(px(9.))
-                                .text_color(rgb(0xb4b4b4))
+                                .text_color(rgb(QUICK_PASTE_INDEX))
                                 .child(number.to_string()),
                         )
                     })
@@ -1273,11 +1354,17 @@ impl Render for QuickPaste {
                             .px(px(5.))
                             .when(clip.is_group, |name| name.font_weight(FontWeight::BOLD))
                             .line_clamp(2)
-                            .child(if clip.preview.trim().is_empty() {
-                                "(whitespace)".into()
-                            } else {
-                                clip.preview.clone()
-                            }),
+                            .child(StyledText::new(preview.to_owned()).with_highlights(
+                                search_ranges(preview, &query).into_iter().map(|range| {
+                                    (
+                                        range,
+                                        HighlightStyle {
+                                            color: Some(rgb(theme.search_highlight).into()),
+                                            ..Default::default()
+                                        },
+                                    )
+                                }),
+                            )),
                     )
                     .when(clip.is_sticky, |row| {
                         row.child(
@@ -1307,10 +1394,11 @@ impl Render for QuickPaste {
                         .px_1()
                         .h(px(27.))
                         .flex_shrink_0()
-                        .bg(rgb(0xe8e8e8))
+                        .bg(rgb(theme.group_bg))
+                        .text_color(rgb(theme.group_text))
                         .border_b_1()
-                        .border_color(rgb(0xcccccc))
-                        .child(button("group-back", "← Back").on_click(
+                        .border_color(rgb(theme.border))
+                        .child(button(theme, "group-back", "← Back").on_click(
                             cx.listener(move |view, _, window, cx| view.browse(parent, window, cx)),
                         ))
                         .child(
@@ -1327,7 +1415,22 @@ impl Render for QuickPaste {
                 Panel::Name { edit, input } => Some(self.name_bar(input, *edit, cx)),
                 _ => None,
             })
-            .child(history)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(history)
+                    .child(Scrollbar::vertical(&self.scroll).styles(|styles| {
+                        styles
+                            .track(|style| style.bg(rgb(theme.scrollbar_track).into()))
+                            .thumb(|style| style.bg(rgb(theme.scrollbar_thumb)))
+                            .thumb_hover(|style| style.bg(rgb(theme.scrollbar_hover)))
+                            .thumb_active(|style| style.bg(rgb(theme.scrollbar_hover)))
+                    })),
+            )
             .when_some(self.error.clone(), |body, message| {
                 body.child(div().px_2().text_color(rgb(0xb91c1c)).child(message))
             })
@@ -1340,12 +1443,16 @@ impl Render for QuickPaste {
                     .pl_2()
                     .pr(px(34.))
                     .child(
-                        button("toggle-groups", "Groups")
+                        button(theme, "toggle-groups", "Groups")
                             .border_1()
-                            .border_color(rgb(0xb4b4b4))
+                            .border_color(rgb(theme.border))
                             .when(
                                 matches!(self.panel, Panel::Groups { moving: None, .. }),
-                                |button| button.bg(rgb(0xcccccc)),
+                                |button| {
+                                    button
+                                        .bg(rgb(theme.selected_bg))
+                                        .text_color(rgb(theme.selected_text))
+                                },
                             )
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if !view.editing() {
@@ -1358,7 +1465,11 @@ impl Render for QuickPaste {
                             Input::new(&self.input)
                                 .w_full()
                                 .h(px(25.))
-                                .bg(rgb(0xffffff))
+                                .bg(rgb(theme.search_bg))
+                                .text_color(rgb(theme.search_text))
+                                .when(search_focused, |input| {
+                                    input.border_1().border_color(rgb(theme.search_border))
+                                })
                                 .rounded_none()
                                 .appearance(false)
                                 .cleanable(true),
@@ -1383,31 +1494,39 @@ impl Render for QuickPaste {
             .font_family("Segoe UI")
             .text_size(px(13.))
             .line_height(px(16.))
-            .text_color(rgb(0x000000))
-            .bg(rgb(0xf0f0f0))
+            .text_color(rgb(theme.odd_text))
+            .bg(rgb(theme.main_bg))
             .border_1()
-            .border_color(rgb(0xcccccc))
+            .border_color(rgb(theme.border))
             .child(body)
             .child(
                 div()
-                    .w(px(24.))
+                    .w(caption_width)
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .bg(rgb(0xffffff))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(theme.caption_right), 0.),
+                        linear_color_stop(rgb(theme.caption_left), 1.),
+                    ))
                     .child(
                         div()
                             .id("close-quick-paste")
                             .w_full()
-                            .h(px(25.))
+                            .h(caption_width)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(rgb(0xcccccc))
-                            .text_color(rgb(0x767676))
-                            .text_size(px(17.))
-                            .hover(|style| style.bg(rgb(0xb4b4b4)))
+                            .bg(caption_top)
+                            .text_color(close_color)
+                            .text_size(px(caption_font))
+                            .hover(move |style| {
+                                style
+                                    .bg(rgb(theme.selected_bg))
+                                    .text_color(rgb(theme.selected_text))
+                            })
                             .on_click(|_, window, _| window.remove_window())
                             .child("×"),
                     )
@@ -1424,9 +1543,9 @@ impl Render for QuickPaste {
                             .child(
                                 svg()
                                     .path(CAPTION_ASSET)
-                                    .w(px(17.))
-                                    .h(px(41.))
-                                    .text_color(rgb(0xbfbfbf)),
+                                    .w(px(caption_font * 17. / 19.))
+                                    .h(px(caption_font * 41. / 19.))
+                                    .text_color(rgb(theme.caption_text)),
                             ),
                     ),
             )
@@ -1435,7 +1554,16 @@ impl Render for QuickPaste {
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, ROOT_GROUP_ID, quick_paste_number, tree_rows};
+    use super::{Group, ROOT_GROUP_ID, quick_paste_number, search_ranges, tree_rows};
+
+    #[test]
+    fn finds_case_insensitive_highlights_on_original_utf8_boundaries() {
+        assert_eq!(search_ranges("İD idé ID", "id"), vec![4..6, 9..11]);
+        let expanded = search_ranges("İD", "i\u{307}");
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0], 0..2);
+        assert!(search_ranges("text", "").is_empty());
+    }
 
     #[test]
     fn group_tree_preserves_sibling_order_and_indents_descendants() {

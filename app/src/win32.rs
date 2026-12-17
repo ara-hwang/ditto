@@ -275,6 +275,38 @@ pub fn set_start_with_windows(enabled: bool) -> Result<()> {
     }
 }
 
+pub fn theme_preferences() -> (bool, Option<u32>) {
+    fn dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut size),
+            )
+            .ok()
+            .ok()
+            .map(|()| value)
+        }
+    }
+    let dark = dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("AppsUseLightTheme"),
+    ) == Some(0);
+    let accent = dword(
+        w!("Software\\Microsoft\\Windows\\DWM"),
+        w!("ColorizationColor"),
+    )
+    .filter(|value| *value != u32::MAX)
+    .map(|value| value & 0xffffff);
+    (dark, accent)
+}
+
 pub fn foreground_target() -> HWND {
     let mut process_id = 0;
     unsafe {

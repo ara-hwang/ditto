@@ -115,6 +115,7 @@ pub struct Settings {
     pub expire_after_days: u32,
     pub multi_paste_separator: String,
     pub multi_paste_reverse: bool,
+    pub theme: Option<String>,
 }
 
 impl Default for Settings {
@@ -128,6 +129,7 @@ impl Default for Settings {
             expire_after_days: 5,
             multi_paste_separator: DEFAULT_SEPARATOR.into(),
             multi_paste_reverse: DEFAULT_REVERSE,
+            theme: None,
         }
     }
 }
@@ -212,6 +214,7 @@ mod tests {
             expire_after_days: 2,
             multi_paste_separator: " | [lf] ".into(),
             multi_paste_reverse: false,
+            theme: Some("Nord".into()),
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

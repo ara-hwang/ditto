@@ -2255,7 +2255,8 @@ impl QuickPaste {
         let theme = self.palette.get();
         let lang = self.language.borrow();
         let row = id.and_then(|id| self.rows.iter().find(|row| row.id == id));
-        let mut actions = if menu == ContextMenu::SpecialPaste {
+        let special = menu == ContextMenu::SpecialPaste;
+        let mut actions = if special {
             std::iter::once((
                 format!("‹ {}", lang.special_paste()),
                 MenuAction::Context(ContextMenu::Main),

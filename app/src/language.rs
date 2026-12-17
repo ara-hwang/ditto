@@ -1093,6 +1093,110 @@ impl Language {
         self.fallback("Backup Now...", "지금 백업...")
     }
 
+    pub fn database_path(&self) -> String {
+        self.fallback("Database Path", "데이터베이스 경로")
+    }
+
+    pub fn database_path_hint(&self) -> String {
+        self.fallback(
+            "Leave blank to use the default database. Paths can include %ENV_VAR%.",
+            "기본 데이터베이스를 사용하려면 비워 두세요. 경로에 %ENV_VAR%를 사용할 수 있습니다.",
+        )
+    }
+
+    pub fn database_browse(&self) -> String {
+        self.fallback("Browse...", "찾아보기...")
+    }
+
+    pub fn use_default_database(&self) -> String {
+        self.fallback("Use Default", "기본값 사용")
+    }
+
+    pub fn choose_working_database(&self) -> String {
+        self.fallback("Choose Database...", "데이터베이스 선택...")
+    }
+
+    pub fn restore_database(&self) -> String {
+        self.fallback("Restore Database...", "데이터베이스 복원...")
+    }
+
+    pub fn restore_backup(&self) -> String {
+        self.fallback("Restore Backup...", "백업 복원...")
+    }
+
+    pub fn restore_database_prompt(&self) -> String {
+        self.fallback(
+            "Replace the current clipboard history with the selected backup? The current history will be lost if the restore succeeds.",
+            "현재 클립보드 기록을 선택한 백업으로 바꾸시겠습니까? 복원에 성공하면 현재 기록이 삭제됩니다.",
+        )
+    }
+
+    pub fn restore_database_filter(&self) -> String {
+        self.fallback(
+            "Ditto backups (*.sqlite3; *.zdb; *.gz; *.z)",
+            "Ditto 백업 (*.sqlite3; *.zdb; *.gz; *.z)",
+        )
+    }
+
+    pub fn working_database_filter(&self) -> String {
+        self.fallback(
+            "SQLite databases (*.sqlite3; *.db)",
+            "SQLite 데이터베이스 (*.sqlite3; *.db)",
+        )
+    }
+
+    pub fn database_recovery(&self) -> String {
+        self.fallback("Database Recovery", "데이터베이스 복구")
+    }
+
+    pub fn database_retry(&self) -> String {
+        self.fallback("Retry", "다시 시도")
+    }
+
+    pub fn database_exit(&self) -> String {
+        self.fallback("Exit", "종료")
+    }
+
+    pub fn database_open_error(&self, path: &std::path::Path) -> String {
+        let label = self.fallback(
+            "Could not open the database:",
+            "데이터베이스를 열 수 없습니다:",
+        );
+        format!("{label}\n{}", path.display())
+    }
+
+    pub fn database_picker_error(&self) -> String {
+        self.fallback(
+            "Could not open the file picker",
+            "파일 선택 창을 열 수 없습니다",
+        )
+    }
+
+    pub fn database_restore_error(&self) -> String {
+        self.fallback(
+            "Could not restore the database",
+            "데이터베이스를 복원할 수 없습니다",
+        )
+    }
+
+    pub fn database_path_save_error(&self) -> String {
+        self.fallback(
+            "Could not save the database path",
+            "데이터베이스 경로를 저장할 수 없습니다",
+        )
+    }
+
+    pub fn database_restored(&self) -> String {
+        self.fallback("Database restored.", "데이터베이스를 복원했습니다.")
+    }
+
+    pub fn database_editor_changed(&self) -> String {
+        self.fallback(
+            "The working database changed. Copy any unsaved text before closing this editor.",
+            "작업 데이터베이스가 변경되었습니다. 편집기를 닫기 전에 저장하지 않은 텍스트를 복사하세요.",
+        )
+    }
+
     pub fn compact_database(&self) -> String {
         self.fallback("Compact Database", "데이터베이스 압축")
     }

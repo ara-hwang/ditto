@@ -157,6 +157,8 @@ pub struct Settings {
     pub theme: Option<String>,
     pub max_clip_size_bytes: u32,
     pub automatic_backups: bool,
+    #[serde(default)]
+    pub database_path: Option<String>,
     pub search: SearchOptions,
     pub capture: CaptureSettings,
     pub quick_paste: QuickPasteSettings,
@@ -270,6 +272,7 @@ impl Default for Settings {
             theme: None,
             max_clip_size_bytes: 0,
             automatic_backups: true,
+            database_path: None,
             search: SearchOptions::default(),
             capture: CaptureSettings::default(),
             quick_paste: QuickPasteSettings::default(),
@@ -424,6 +427,7 @@ mod tests {
             theme: Some("Nord".into()),
             max_clip_size_bytes: 128,
             automatic_backups: false,
+            database_path: Some(r"%LOCALAPPDATA%\DittoRust\alternate.sqlite3".into()),
             search: SearchOptions {
                 full_text: true,
                 mode: crate::search::SearchMode::Regex,
@@ -471,6 +475,7 @@ mod tests {
     #[test]
     fn quick_paste_defaults_and_window_behavior() -> io::Result<()> {
         let settings: Settings = serde_json::from_str("{}")?;
+        assert_eq!(settings.database_path, None);
         let mut popup = settings.quick_paste;
         assert_eq!(popup.position, QuickPastePosition::Caret);
         assert_eq!(popup.bounds, None);

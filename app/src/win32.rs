@@ -65,9 +65,15 @@ const IMPORT_LEGACY: u32 = 4;
 const TOGGLE_CAPTURE: u32 = 5;
 const SAVE_CURRENT: u32 = 6;
 
+#[derive(Clone, Copy)]
+pub struct GroupCaptureTarget {
+    pub id: i64,
+    pub database_generation: u64,
+}
+
 pub enum Event {
     Clipboard(Formats),
-    GroupCapture(i64, Formats),
+    GroupCapture(GroupCaptureTarget, Formats),
     BufferCapture(usize, Formats),
     Show(HWND),
     Hotkey(HWND, Hotkey, ShortcutAction),
@@ -168,7 +174,7 @@ type Snapshot = Vec<(u32, Vec<u8>)>;
 struct CopySave {
     sequence: u32,
     due: Option<Instant>,
-    group: Option<i64>,
+    group: Option<GroupCaptureTarget>,
 }
 
 enum BufferAction {
@@ -195,7 +201,7 @@ thread_local! {
     static CAPTURE_OPTIONS: RefCell<CaptureSettings> = RefCell::new(CaptureSettings::default());
     static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
     static COPY_SAVE: Cell<Option<CopySave>> = const { Cell::new(None) };
-    static MANUAL_SAVE: Cell<Option<(u32, u8, Option<i64>)>> = const { Cell::new(None) };
+    static MANUAL_SAVE: Cell<Option<(u32, u8, Option<GroupCaptureTarget>)>> = const { Cell::new(None) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
     static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
@@ -383,7 +389,7 @@ impl Listener {
     pub fn copy_and_save_to_group(
         &self,
         target: HWND,
-        group: Option<i64>,
+        group: Option<GroupCaptureTarget>,
         lang: &Language,
     ) -> Result<()> {
         validate_paste_target(target, lang)?;
@@ -959,10 +965,26 @@ pub fn choose_legacy_database(
     filter_ditto: &str,
     filter_all: &str,
 ) -> Result<Option<PathBuf>> {
+    choose_database_file(
+        owner,
+        initial_folder,
+        title,
+        (filter_ditto, "*.db"),
+        filter_all,
+    )
+}
+
+pub fn choose_database_file(
+    owner: HWND,
+    initial_folder: Option<&Path>,
+    title: &str,
+    (filter_name, pattern): (&str, &str),
+    filter_all: &str,
+) -> Result<Option<PathBuf>> {
     let initial_folder: Option<Vec<u16>> =
         initial_folder.map(|path| path.as_os_str().encode_wide().chain([0]).collect());
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    let filter: Vec<u16> = format!("{filter_ditto}\0*.db\0{filter_all}\0*.*\0\0")
+    let filter: Vec<u16> = format!("{filter_name}\0{pattern}\0{filter_all}\0*.*\0\0")
         .encode_utf16()
         .collect();
     let mut file = vec![0u16; 32_768];
@@ -1218,7 +1240,12 @@ fn capture(window: HWND) {
     }
 }
 
-fn emit_clipboard(window: HWND, clipboard: &Clipboard, source: &str, group: Option<i64>) {
+fn emit_clipboard(
+    window: HWND,
+    clipboard: &Clipboard,
+    source: &str,
+    group: Option<GroupCaptureTarget>,
+) {
     let formats = clipboard.read(window);
     LAST_CAPTURE.set(Some(unsafe { GetClipboardSequenceNumber() }));
     if let Some(formats) = formats
@@ -1229,13 +1256,13 @@ fn emit_clipboard(window: HWND, clipboard: &Clipboard, source: &str, group: Opti
         })
     {
         send(match group {
-            Some(id) => Event::GroupCapture(id, formats),
+            Some(group) => Event::GroupCapture(group, formats),
             None => Event::Clipboard(formats),
         });
     }
 }
 
-fn request_manual_save(window: HWND, group: Option<i64>) {
+fn request_manual_save(window: HWND, group: Option<GroupCaptureTarget>) {
     cancel_automatic(window);
     MANUAL_SAVE.set(Some((
         unsafe { GetClipboardSequenceNumber() },

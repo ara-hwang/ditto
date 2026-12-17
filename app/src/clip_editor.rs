@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use async_channel::Sender;
@@ -55,6 +55,7 @@ enum Close {
 
 pub struct ClipEditor {
     history: Rc<RefCell<History>>,
+    database: (Rc<Cell<u64>>, u64),
     listener: Rc<Listener>,
     events: Sender<Event>,
     group: i64,
@@ -72,6 +73,7 @@ impl ClipEditor {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         history: Rc<RefCell<History>>,
+        database: (Rc<Cell<u64>>, u64),
         listener: Rc<Listener>,
         events: Sender<Event>,
         group: i64,
@@ -110,6 +112,7 @@ impl ClipEditor {
                     });
                     let mut editor = Self {
                         history,
+                        database,
                         listener,
                         events,
                         group,
@@ -191,6 +194,11 @@ impl ClipEditor {
     }
 
     fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.database.0.get() != self.database.1 {
+            self.status = Some((self.language.borrow().database_editor_changed(), true));
+            cx.notify();
+            return false;
+        }
         let tab = &mut self.tabs[index];
         let value = tab.input.read(cx).value();
         tab.doc.sync_plain_text(&value, tab.pending_style.as_ref());

@@ -587,6 +587,61 @@ impl Language {
         self.ui_english("Ditto_Right_Click_Menu", "Special Paste", "Special Paste")
     }
 
+    pub fn delete_entry(&self) -> String {
+        self.ui_id_with_ko("Ditto_Right_Click_Menu", 32801, "Delete Entry", "항목 삭제")
+    }
+
+    pub fn delete_selected_clips_prompt(&self) -> String {
+        self.ui_string(
+            "Delete_Clip",
+            &self.fallback("Delete Selected Clips?", "선택한 클립을 삭제하시겠습니까?"),
+        )
+    }
+
+    pub fn quick_properties(&self) -> String {
+        let fallback = self.fallback("Quick Properties", "빠른 속성");
+        self.ui_english("Ditto_Right_Click_Menu", "Quick Properties", &fallback)
+    }
+
+    pub fn never_auto_delete(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32820,
+            "Never Auto Delete",
+            "자동 삭제 안 함",
+        )
+    }
+
+    pub fn auto_delete(&self) -> String {
+        self.ui_id_with_ko("Ditto_Right_Click_Menu", 32821, "Auto Delete", "자동 삭제")
+    }
+
+    pub fn remove_hot_key(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32822,
+            "Remove Hot Key",
+            "단축키 제거",
+        )
+    }
+
+    pub fn remove_quick_paste(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32856,
+            "Remove Quick Paste",
+            "빠른 붙여넣기 텍스트 제거",
+        )
+    }
+
+    pub fn err_change_clip_entries(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("선택한 클립을 변경할 수 없습니다: {error}")
+        } else {
+            format!("Could not change the selected clips: {error}")
+        }
+    }
+
     pub fn make_top_sticky(&self) -> String {
         self.ui_id("Ditto_Right_Click_Menu", 32878, "Make Top Sticky Clip")
     }
@@ -1030,6 +1085,48 @@ impl Language {
 
     pub fn days(&self) -> String {
         self.ui_id("Ditto_Options_General", 2043, "Days")
+    }
+
+    pub fn prompt_when_deleting_clips(&self) -> String {
+        self.ui_string(
+            "2039",
+            &self.fallback("Prompt when deleting clips", "클립 삭제 시 확인"),
+        )
+    }
+
+    pub fn delete_unused_clips(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32968,
+            "Delete All Non Used Clips",
+            "사용하지 않는 클립 모두 삭제",
+        )
+    }
+
+    pub fn delete_unused_clips_prompt(&self) -> String {
+        self.ui_string(
+            "Delete_Unused_Clips_Prompt",
+            &self.fallback(
+                "Delete all unprotected clips outside groups? Clips marked Never Auto Delete, pinned or starred clips, and clips with shortcuts or assigned to copy buffers are kept. This cannot be undone.",
+                "그룹에 속하지 않은 보호되지 않은 클립을 모두 삭제하시겠습니까? 자동 삭제 안 함, 고정, 즐겨찾기로 표시된 클립과 단축키 또는 복사 버퍼에 할당된 클립은 유지됩니다. 이 작업은 되돌릴 수 없습니다.",
+            ),
+        )
+    }
+
+    pub fn unused_clips_deleted(&self, count: usize) -> String {
+        if self.is_korean() {
+            format!("사용하지 않는 클립 {count}개를 삭제했습니다.")
+        } else {
+            format!("Deleted {count} unused clip(s).")
+        }
+    }
+
+    pub fn err_delete_unused_clips(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("사용하지 않는 클립을 삭제할 수 없습니다: {error}")
+        } else {
+            format!("Could not delete unused clips: {error}")
+        }
     }
 
     pub fn multi_paste_separator(&self) -> String {
@@ -1799,6 +1896,33 @@ mod tests {
             "닫을 때 작업 표시줄 아이콘 숨기기"
         );
         assert!(ko.invalid_transparency(99).contains("99%"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_clip_deletion_and_quick_properties() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+
+        assert_eq!(en.delete_entry(), "Delete Entry");
+        assert_eq!(ko.delete_entry(), "항목 삭제");
+        assert_eq!(
+            ko.delete_selected_clips_prompt(),
+            "선택한 클립을 삭제하시겠습니까?"
+        );
+        assert_eq!(ko.quick_properties(), "빠른 속성");
+        assert_eq!(ko.never_auto_delete(), "자동 삭제 안 함");
+        assert_eq!(ko.auto_delete(), "자동 삭제");
+        assert_eq!(ko.remove_hot_key(), "핫키 제거");
+        assert_eq!(ko.remove_quick_paste(), "빠른 붙여넣기 제거");
+        assert_eq!(ko.prompt_when_deleting_clips(), "클립 삭제 시 확인");
+        assert_eq!(ko.delete_unused_clips(), "사용하지 않은 클립 모두 삭제");
+        assert!(
+            ko.delete_unused_clips_prompt()
+                .contains("되돌릴 수 없습니다")
+        );
         Ok(())
     }
 

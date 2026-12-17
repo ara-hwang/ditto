@@ -224,6 +224,88 @@ mod tests {
     }
 
     #[test]
+    fn deliberate_delete_removes_selected_payloads_even_when_protected() -> rusqlite::Result<()> {
+        let mut history = History::open(":memory:")?;
+        let group = history.create_group("group", ROOT_GROUP_ID)?;
+        for name in ["protected", "second", "unselected"] {
+            history.capture(name)?;
+        }
+        let protected = history.search("protected", 1)?[0].id;
+        let second = history.search("second", 1)?[0].id;
+        history.move_to_group(protected, group)?;
+        assert_eq!(
+            history.set_retention_protection(&[protected, second, group], true)?,
+            2
+        );
+        assert!(history.search("protected", 1)?[0].retention_protected);
+        assert_eq!(history.prune_at(Some(0), None, 0)?, 1);
+        history.capture("unselected")?;
+        assert_eq!(
+            history.delete_clips(&[protected, second, group, second, -99])?,
+            2
+        );
+        assert!(history.formats(protected)?.is_empty());
+        assert!(history.formats(second)?.is_empty());
+        assert!(history.group(group)?.is_some());
+        assert_eq!(history.search("unselected", 1)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_quick_properties_and_deleting_unused_clips() -> rusqlite::Result<()> {
+        use crate::{ClipShortcut, Format, Formats, Hotkey};
+        let mut history = History::open(":memory:")?;
+        let group = history.create_group("Archive", ROOT_GROUP_ID)?;
+        let names = [
+            "grouped",
+            "sticky",
+            "protected",
+            "local",
+            "global",
+            "starred",
+            "unused",
+        ];
+        for name in names {
+            history.capture(name)?;
+        }
+        let [grouped, sticky, protected, local, global, starred, unused] =
+            names.map(|name| history.search(name, 1).unwrap()[0].id);
+        history.move_to_group(grouped, group)?;
+        history.make_top_sticky(sticky, ROOT_GROUP_ID)?;
+        history.set_retention_protection(&[protected], true)?;
+        history.toggle_starred(starred)?;
+        let buffered = Formats::from([(Format::UnicodeText, b"buffered".to_vec())]);
+        history.capture_to_buffer(0, &buffered, "buffered", None)?;
+        let local_key = Hotkey::default();
+        let global_key = Hotkey {
+            vk: b'G'.into(),
+            ..local_key
+        };
+        for (id, hotkey, global) in [(local, local_key, false), (global, global_key, true)] {
+            history.set_clip_shortcut(id, Some(ClipShortcut { hotkey, global }))?;
+            history.set_quick_paste_text(id, "trigger")?;
+        }
+        history.set_quick_paste_text(unused, "trigger")?;
+        assert_eq!(history.delete_unused_clips()?, 1);
+        assert!(history.formats(unused)?.is_empty());
+        assert!(history.group(group)?.is_some());
+        assert!(history.buffer_clip(0)?.is_some());
+        assert!(history.search("protected", 1)?[0].retention_protected);
+        assert_eq!(history.remove_quick_paste_text(&[local, global])?, 2);
+        assert_eq!(history.clip_search_metadata(local)?, Some((false, None)));
+        assert_eq!(history.clip_search_metadata(global)?, Some((false, None)));
+        assert_eq!(history.clip_for_local_shortcut(local_key)?, Some(local));
+        assert_eq!(history.remove_clip_shortcuts(&[local, global])?, 2);
+        assert_eq!(history.clip_for_local_shortcut(local_key)?, None);
+        assert!(history.clip_shortcuts(true)?.is_empty());
+        assert_eq!(history.set_retention_protection(&[protected], false)?, 1);
+        assert!(!history.search("protected", 1)?[0].retention_protected);
+        assert_eq!(history.delete_unused_clips()?, 3);
+        assert_eq!(history.delete_unused_clips()?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn keep_order_paste_refreshes_all_selected_clips_without_moving_them() -> rusqlite::Result<()> {
         let mut history = History::open(":memory:")?;
         for name in ["older selected", "untouched", "newer selected"] {

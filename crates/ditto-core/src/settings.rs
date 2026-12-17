@@ -161,6 +161,7 @@ pub struct Settings {
     pub capture: CaptureSettings,
     pub quick_paste: QuickPasteSettings,
     pub paste_keys: PasteKeySettings,
+    pub last_toggled_group: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -273,6 +274,7 @@ impl Default for Settings {
             capture: CaptureSettings::default(),
             quick_paste: QuickPasteSettings::default(),
             paste_keys: PasteKeySettings::default(),
+            last_toggled_group: None,
         }
     }
 }
@@ -458,6 +460,7 @@ mod tests {
                 hide_taskbar_icon_on_close: false,
             },
             paste_keys: PasteKeySettings::default(),
+            last_toggled_group: Some(42),
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

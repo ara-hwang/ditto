@@ -7,6 +7,8 @@ mod legacy;
 pub use legacy::{ImportError, ImportSummary, default_legacy_database};
 
 mod maintenance;
+mod ordering;
+pub use ordering::{ClipOrder, StickyOrder};
 
 pub mod capture;
 
@@ -225,6 +227,23 @@ impl History {
             )?;
             transaction.pragma_update(None, "user_version", 3)?;
         }
+        if !has_main_column("clipGroupOrder")? {
+            transaction.execute_batch(
+                "ALTER TABLE Main ADD COLUMN clipGroupOrder INTEGER NOT NULL DEFAULT 0;
+                 UPDATE Main SET clipGroupOrder = clipOrder WHERE lParentID > 0;
+                 DROP INDEX IF EXISTS main_group_sticky;
+                 CREATE INDEX main_group_sticky
+                     ON Main(lParentID, bIsGroup, stickyClipGroupOrder DESC, clipGroupOrder DESC);",
+            )?;
+        }
+        if !has_main_column("moveToGroupShortcut")? {
+            transaction.execute_batch(
+                "ALTER TABLE Main ADD COLUMN moveToGroupShortcut INTEGER;
+                 ALTER TABLE Main ADD COLUMN moveToGroupShortcutGlobal INTEGER NOT NULL DEFAULT 0;
+                 CREATE UNIQUE INDEX main_move_to_group_shortcut ON Main(moveToGroupShortcut)
+                     WHERE moveToGroupShortcut IS NOT NULL;",
+            )?;
+        }
         transaction.commit()?;
         Ok(Self(connection, None))
     }
@@ -377,11 +396,12 @@ impl History {
 
     pub fn clip_at_position(&self, group: i64, position: usize) -> Result<Option<i64>> {
         let sticky = sticky_column(group)?;
+        let order = ordering::order_column(group);
         self.0
             .query_row(
                 &format!(
                     "SELECT lID FROM Main WHERE lParentID = ?1 AND bIsGroup = 0
-             ORDER BY {sticky} DESC NULLS LAST, clipOrder DESC LIMIT 1 OFFSET ?2"
+             ORDER BY {sticky} DESC NULLS LAST, {order} DESC, lID DESC LIMIT 1 OFFSET ?2"
                 ),
                 params![
                     group,
@@ -393,18 +413,36 @@ impl History {
     }
 
     pub fn clip_for_local_shortcut(&self, hotkey: Hotkey) -> Result<Option<i64>> {
-        self.0.query_row(
-            "SELECT lID FROM Main WHERE pasteShortcut = ?1 AND pasteShortcutGlobal = 0 AND bIsGroup = 0",
-            [hotkey.packed()], |row| row.get(0),
-        ).optional()
+        self.entry_for_local_shortcut(hotkey, false)
+    }
+
+    pub fn entry_for_local_shortcut(
+        &self,
+        hotkey: Hotkey,
+        move_to_group: bool,
+    ) -> Result<Option<i64>> {
+        let (column, global) = shortcut_columns(move_to_group);
+        self.0
+            .query_row(
+                &format!("SELECT lID FROM Main WHERE {column} = ?1 AND {global} = 0"),
+                [hotkey.packed()],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     pub fn clip_shortcut(&self, id: i64) -> Result<Option<ClipShortcut>> {
+        self.entry_shortcut(id, false)
+    }
+
+    pub fn entry_shortcut(&self, id: i64, move_to_group: bool) -> Result<Option<ClipShortcut>> {
+        let (column, global) = shortcut_columns(move_to_group);
         Ok(self
             .0
             .query_row(
-                "SELECT pasteShortcut, pasteShortcutGlobal FROM Main
-             WHERE lID = ?1 AND bIsGroup = 0 AND pasteShortcut IS NOT NULL",
+                &format!(
+                    "SELECT {column}, {global} FROM Main WHERE lID = ?1 AND {column} IS NOT NULL"
+                ),
                 [id],
                 |row| {
                     let packed = row.get(0)?;
@@ -417,20 +455,39 @@ impl History {
     }
 
     pub fn set_clip_shortcut(&mut self, id: i64, shortcut: Option<ClipShortcut>) -> Result<bool> {
+        self.set_entry_shortcut(id, shortcut, false)
+    }
+
+    pub fn set_entry_shortcut(
+        &mut self,
+        id: i64,
+        shortcut: Option<ClipShortcut>,
+        move_to_group: bool,
+    ) -> Result<bool> {
         if shortcut.is_some_and(|shortcut| !shortcut.hotkey.is_valid()) {
             return Err(Error::InvalidParameterName("clip shortcut".into()));
         }
+        let (column, global) = shortcut_columns(move_to_group);
         Ok(self.0.execute(
-            "UPDATE Main SET pasteShortcut = ?1, pasteShortcutGlobal = ?2 WHERE lID = ?3 AND bIsGroup = 0",
-            params![shortcut.map(|item| item.hotkey.packed()), shortcut.is_some_and(|item| item.global), id],
+            &format!("UPDATE Main SET {column} = ?1, {global} = ?2 WHERE lID = ?3 AND (NOT ?4 OR bIsGroup = 1)"),
+            params![
+                shortcut.map(|item| item.hotkey.packed()),
+                shortcut.is_some_and(|item| item.global),
+                id,
+                move_to_group,
+            ],
         )? != 0)
     }
 
     pub fn clip_shortcuts(&self, global: bool) -> Result<Vec<(i64, Hotkey)>> {
-        let mut statement = self.0.prepare_cached(
-            "SELECT lID, pasteShortcut FROM Main
-             WHERE pasteShortcut IS NOT NULL AND pasteShortcutGlobal = ?1 AND bIsGroup = 0",
-        )?;
+        self.entry_shortcuts(global, false)
+    }
+
+    pub fn entry_shortcuts(&self, global: bool, move_to_group: bool) -> Result<Vec<(i64, Hotkey)>> {
+        let (column, global_column) = shortcut_columns(move_to_group);
+        let mut statement = self.0.prepare_cached(&format!(
+            "SELECT lID, {column} FROM Main WHERE {column} IS NOT NULL AND {global_column} = ?1"
+        ))?;
         let rows = statement.query_map([global], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.filter_map(|row| match row {
             Ok((id, packed)) => Hotkey::from_packed(packed).map(|hotkey| Ok((id, hotkey))),
@@ -496,8 +553,10 @@ impl History {
                 return Err(Error::QueryReturnedNoRows);
             }
             tx.execute(
-                "INSERT INTO Main(mText, searchText, CRC, lParentID, clipOrder, lDate)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), unixepoch())",
+                "INSERT INTO Main(mText, searchText, CRC, lParentID, clipOrder, clipGroupOrder, lDate)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
+                         (SELECT COALESCE(MAX(clipGroupOrder), 0) + 1 FROM Main WHERE lParentID = ?4),
+                         unixepoch())",
                 params![description, search, crc, group_id],
             )?;
             tx.last_insert_rowid()
@@ -615,20 +674,34 @@ impl History {
     }
 
     pub fn create_group(&mut self, name: &str, parent_id: i64) -> Result<i64> {
+        self.create_group_with_entries(name, parent_id, &[])
+    }
+
+    pub fn create_group_with_entries(
+        &mut self,
+        name: &str,
+        parent_id: i64,
+        ids: &[i64],
+    ) -> Result<i64> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::InvalidQuery);
         }
-        let mut statement = self.0.prepare_cached(
-            "INSERT INTO Main(mText, searchText, CRC, clipOrder, bIsGroup, lParentID)
-             SELECT ?1, ?2, 0, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main), 1, ?3
+        let tx = self.0.transaction()?;
+        let id = tx.query_row(
+            "INSERT INTO Main(mText, searchText, CRC, clipOrder, clipGroupOrder, bIsGroup, lParentID)
+             SELECT ?1, ?2, 0, (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
+                    (SELECT COALESCE(MAX(clipGroupOrder), 0) + 1 FROM Main WHERE lParentID = ?3), 1, ?3
              WHERE ?3 = ?4 OR EXISTS (SELECT 1 FROM Main WHERE lID = ?3 AND bIsGroup = 1)
              RETURNING lID",
-        )?;
-        statement.query_row(
             params![name, name.to_lowercase(), parent_id, ROOT_GROUP_ID],
             |row| row.get(0),
-        )
+        )?;
+        if !ids.is_empty() && !move_entries(&tx, ids, id)? {
+            return Err(Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn rename_group(&mut self, group_id: i64, new_name: &str) -> Result<bool> {
@@ -650,7 +723,8 @@ impl History {
         )?;
         if changed != 0 {
             transaction.execute(
-                "UPDATE Main SET lParentID = ?2 WHERE lParentID = ?1",
+                "UPDATE Main SET lParentID = ?2, clipGroupOrder = 0
+                 WHERE lParentID = ?1",
                 params![group_id, ROOT_GROUP_ID],
             )?;
         }
@@ -678,38 +752,24 @@ impl History {
     }
 
     pub fn move_to_group(&mut self, clip_id: i64, group_id: i64) -> Result<bool> {
-        Ok(self.0.execute(
-            &format!(
-                "{GROUP_SUBTREE}
-                UPDATE Main SET lParentID = ?2 WHERE lID = ?1
-                    AND (?2 = ?3 OR EXISTS (SELECT 1 FROM Main WHERE lID = ?2 AND bIsGroup = 1))
-                    AND ?2 NOT IN (SELECT id FROM subtree)"
-            ),
-            params![clip_id, group_id, ROOT_GROUP_ID],
-        )? != 0)
+        self.move_entries_to_group(&[clip_id], group_id)
+    }
+
+    pub fn move_entries_to_group(&mut self, ids: &[i64], group_id: i64) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let moved = move_entries(&tx, ids, group_id)?;
+        if moved {
+            tx.commit()?;
+        }
+        Ok(moved)
     }
 
     pub fn make_top_sticky(&mut self, clip_id: i64, group_id: i64) -> Result<bool> {
-        let column = sticky_column(group_id)?;
-        Ok(self.0.execute(
-            &format!(
-                "UPDATE Main SET {column} = (SELECT COALESCE(MAX({column}), 0) + 1
-                                              FROM Main WHERE ?2 = ?3 OR lParentID = ?2)
-                      WHERE lID = ?1 AND bIsGroup = 0 AND (?2 = ?3 OR lParentID = ?2)"
-            ),
-            params![clip_id, group_id, ROOT_GROUP_ID],
-        )? != 0)
+        Ok(self.change_sticky(&[clip_id], group_id, StickyOrder::Top)? != 0)
     }
 
     pub fn remove_sticky(&mut self, clip_id: i64, group_id: i64) -> Result<bool> {
-        let column = sticky_column(group_id)?;
-        Ok(self.0.execute(
-            &format!(
-                "UPDATE Main SET {column} = NULL
-                      WHERE lID = ?1 AND bIsGroup = 0 AND (?2 = ?3 OR lParentID = ?2)"
-            ),
-            params![clip_id, group_id, ROOT_GROUP_ID],
-        )? != 0)
+        Ok(self.change_sticky(&[clip_id], group_id, StickyOrder::Remove)? != 0)
     }
 
     pub fn toggle_sticky(&mut self, clip_id: i64, group_id: i64) -> Result<bool> {
@@ -731,7 +791,29 @@ impl History {
             .optional()?
             .unwrap_or(false))
     }
+}
 
+fn move_entries(connection: &Connection, ids: &[i64], group_id: i64) -> Result<bool> {
+    let mut statement = connection.prepare(&format!(
+        "{GROUP_SUBTREE}
+                UPDATE Main SET lParentID = ?2,
+                    stickyClipGroupOrder = CASE WHEN lParentID = ?2 THEN stickyClipGroupOrder END,
+                    clipGroupOrder = CASE WHEN ?2 = ?3 THEN 0 ELSE
+                        (SELECT COALESCE(MAX(clipGroupOrder), 0) + 1 FROM Main WHERE lParentID = ?2)
+                    END
+                WHERE lID = ?1
+                    AND (?2 = ?3 OR EXISTS (SELECT 1 FROM Main WHERE lID = ?2 AND bIsGroup = 1))
+                    AND ?2 NOT IN (SELECT id FROM subtree)"
+    ))?;
+    for id in ids.iter().rev() {
+        if statement.execute(params![id, group_id, ROOT_GROUP_ID])? == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(!ids.is_empty())
+}
+
+impl History {
     pub fn text(&self, id: i64) -> Result<Option<String>> {
         self.0
             .query_row(
@@ -756,15 +838,23 @@ impl History {
     }
 
     pub fn bump_pasted_clips(&mut self, ids: &[i64]) -> Result<()> {
+        self.bump_pasted_clips_in_group(ids, ROOT_GROUP_ID)
+    }
+
+    pub fn bump_pasted_clips_in_group(&mut self, ids: &[i64], group_id: i64) -> Result<()> {
+        sticky_column(group_id)?;
+        let column = ordering::order_column(group_id);
         let transaction = self.0.transaction()?;
+        let mut statement = transaction.prepare(&format!(
+            "UPDATE Main SET {column} = (
+                 SELECT COALESCE(MAX({column}), 0) + 1 FROM Main WHERE ?2 = ?3 OR lParentID = ?2
+             ), lDate = unixepoch()
+             WHERE lID = ?1 AND bIsGroup = 0 AND (?2 = ?3 OR lParentID = ?2)"
+        ))?;
         for id in ids {
-            transaction.execute(
-                "UPDATE Main SET clipOrder = (SELECT MAX(clipOrder) + 1 FROM Main),
-                                 lDate = unixepoch()
-                 WHERE lID = ?1 AND bIsGroup = 0",
-                [id],
-            )?;
+            statement.execute(params![id, group_id, ROOT_GROUP_ID])?;
         }
+        drop(statement);
         transaction.commit()
     }
 }
@@ -776,6 +866,37 @@ fn short_description(text: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+fn shortcut_columns(move_to_group: bool) -> (&'static str, &'static str) {
+    if move_to_group {
+        ("moveToGroupShortcut", "moveToGroupShortcutGlobal")
+    } else {
+        ("pasteShortcut", "pasteShortcutGlobal")
+    }
+}
+
+impl History {
+    pub fn capture_into_group(
+        &mut self,
+        group: i64,
+        formats: &Formats,
+        description: &str,
+        thumbnail: Option<&[u8]>,
+    ) -> Result<()> {
+        if formats.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        let id =
+            Self::insert_captured_clip(&tx, formats, description, thumbnail, format_crc(formats))?;
+        if !move_entries(&tx, &[id], group)? {
+            return Err(Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        self.1 = Some(id);
+        Ok(())
+    }
 }
 
 fn sticky_column(group_id: i64) -> Result<&'static str> {

@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
 use ditto_core::search::SearchMode;
 use ditto_core::{
-    Clip, ClipShortcut, Format, Group, History, Hotkey, ROOT_GROUP_ID, Settings,
-    default_legacy_database,
+    Clip, ClipOrder, ClipShortcut, Format, Group, History, Hotkey, ROOT_GROUP_ID, Settings,
+    StickyOrder, default_legacy_database,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
@@ -111,6 +111,7 @@ impl OptionsState {
         settings.search = previous.search;
         settings.capture.connected = previous.capture.connected;
         settings.quick_paste.bounds = previous.quick_paste.bounds;
+        settings.last_toggled_group = previous.last_toggled_group;
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let language = self.languages.load(settings.language.as_deref())?;
@@ -180,18 +181,30 @@ fn update_hotkeys(
     let mut keys = configured_hotkeys(settings);
     for (key, _) in &keys {
         anyhow::ensure!(
-            history.clip_for_local_shortcut(*key)?.is_none(),
+            history.clip_for_local_shortcut(*key)?.is_none()
+                && history.entry_for_local_shortcut(*key, true)?.is_none(),
             "{}",
             lang.shortcut_in_use(*key)
         );
     }
+    add_entry_hotkeys(history, &mut keys)?;
+    listener.update_hotkeys(&keys, lang)
+}
+
+fn add_entry_hotkeys(history: &History, keys: &mut Vec<(Hotkey, ShortcutAction)>) -> Result<()> {
     keys.extend(
         history
             .clip_shortcuts(true)?
             .into_iter()
             .map(|(id, key)| (key, ShortcutAction::Clip(id))),
     );
-    listener.update_hotkeys(&keys, lang)
+    keys.extend(
+        history
+            .entry_shortcuts(true, true)?
+            .into_iter()
+            .map(|(id, key)| (key, ShortcutAction::MoveToGroup(id))),
+    );
+    Ok(())
 }
 
 fn prune_history(history: &mut History, settings: &Settings) -> Result<usize> {
@@ -242,7 +255,7 @@ fn paste_shortcut(
     target: HWND,
     id: i64,
     destination: PasteDestination,
-    move_to_top: bool,
+    order_scope: Option<i64>,
     lang: &Language,
 ) -> Result<()> {
     let formats = history.borrow().formats(id)?;
@@ -252,8 +265,10 @@ fn paste_shortcut(
             PasteDestination::Window => listener.paste(target, &formats, lang)?,
             PasteDestination::Clipboard => listener.copy_clip(&formats)?,
         }
-        let updated = if move_to_top {
-            history.borrow_mut().bump_pasted_clips(&[id])
+        let updated = if let Some(group) = order_scope {
+            history
+                .borrow_mut()
+                .bump_pasted_clips_in_group(&[id], group)
         } else {
             history.borrow_mut().record_paste(&[id])
         };
@@ -289,7 +304,7 @@ fn dispatch_shortcut(
 ) -> Result<()> {
     let lang = state.language.borrow();
     let settings = state.settings.borrow();
-    let (clip, destination, move_to_top) = match action {
+    let (clip, destination, order_scope) = match action {
         ShortcutAction::Show => return Ok(()),
         ShortcutAction::SaveCurrent => {
             state.listener.save_current();
@@ -300,6 +315,14 @@ fn dispatch_shortcut(
                 return Ok(());
             }
             return state.listener.copy_and_save(target, &lang);
+        }
+        ShortcutAction::MoveToGroup(id) => {
+            if target.is_invalid() || state.history.borrow().group(id)?.is_none() {
+                return Ok(());
+            }
+            return state
+                .listener
+                .copy_and_save_to_group(target, Some(id), &lang);
         }
         ShortcutAction::Copy(slot) | ShortcutAction::Cut(slot) => {
             if target.is_invalid() {
@@ -321,18 +344,19 @@ fn dispatch_shortcut(
             (
                 state.history.borrow().clip_at_position(group, index)?,
                 PasteDestination::for_send_paste(settings.send_paste_on_position_hotkeys),
-                settings.move_position_clip_to_top && settings.update_order_on_paste,
+                (settings.move_position_clip_to_top && settings.update_order_on_paste)
+                    .then_some(group),
             )
         }
         ShortcutAction::Clip(id) => (
             Some(id),
             PasteDestination::Window,
-            settings.update_order_on_paste,
+            settings.update_order_on_paste.then_some(ROOT_GROUP_ID),
         ),
         ShortcutAction::Paste(slot) => (
             state.history.borrow().buffer_clip(slot)?,
             PasteDestination::Buffer,
-            false,
+            None,
         ),
     };
     if let Some(id) = clip
@@ -344,7 +368,7 @@ fn dispatch_shortcut(
             target,
             id,
             destination,
-            move_to_top,
+            order_scope,
             &lang,
         )?;
     }
@@ -444,7 +468,7 @@ fn start(cx: &mut App) -> Result<()> {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
-            if let Event::Clipboard(formats) | Event::BufferCapture(_, formats) = &event
+            if let Event::Clipboard(formats) | Event::BufferCapture(_, formats) | Event::GroupCapture(_, formats) = &event
                 && state.settings.borrow().allows_clip(formats)
             {
                 let description = preview::description(formats);
@@ -460,6 +484,8 @@ fn start(cx: &mut App) -> Result<()> {
                         win32::play_copy_sound();
                     }
                     result
+                } else if let Event::GroupCapture(group, _) = &event {
+                    state.history.borrow_mut().capture_into_group(*group, formats, &description, thumbnail.as_deref())
                 } else {
                     state.history.borrow_mut().capture_with_policy(
                         formats,
@@ -551,7 +577,7 @@ fn start(cx: &mut App) -> Result<()> {
                         .await;
                     match result {
                         Ok(message) => {
-                            if matches!(action, DatabaseAction::DeleteUnusedClips) {
+                            if matches!(action, DatabaseAction::DeleteUnusedClips | DatabaseAction::ResetClipOrder(_)) {
                                 let _ = sender.try_send(Event::HistoryChanged);
                             }
                             win32::report_message(Some(owner), &message, false);
@@ -635,7 +661,7 @@ fn start(cx: &mut App) -> Result<()> {
                         true,
                     );
                 }
-                Event::Clipboard(_) | Event::BufferCapture(_, _) | Event::HistoryChanged => {
+                Event::Clipboard(_) | Event::BufferCapture(_, _) | Event::GroupCapture(_, _) | Event::HistoryChanged => {
                     if matches!(event, Event::HistoryChanged)
                         && let Err(error) =
                             state.update_hotkeys(&state.settings.borrow(), &state.language.borrow())
@@ -657,13 +683,20 @@ fn start(cx: &mut App) -> Result<()> {
                         });
                     }
                 }
-                Event::Hotkey(target, _, action) if action != ShortcutAction::Show => {
+                Event::Hotkey(target, _, action)
+                    if action != ShortcutAction::Show
+                        && !matches!(action, ShortcutAction::Clip(id) if state.history.borrow().group(id).ok().flatten().is_some()) =>
+                {
                     let mut target = target;
                     let mut group = ROOT_GROUP_ID;
                     if let Some((handle, view)) = &active
                         && handle
                             .update(cx, |_, window, cx| {
                                 if window.is_window_active() && window.has_active_dialog(cx) {
+                                    return true;
+                                }
+                                if window.is_window_active() && let ShortcutAction::MoveToGroup(id) = action {
+                                    let _ = view.update(cx, |view, cx| view.move_selection_to_group(id, window, cx));
                                     return true;
                                 }
                                 let _ = view.update(cx, |view, _| {
@@ -684,16 +717,23 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::Show(target) | Event::Hotkey(target, _, _) => {
+                    let open_group = match event {
+                        Event::Hotkey(_, _, ShortcutAction::Clip(id)) => Some(id),
+                        _ => None,
+                    };
                     if let Some((handle, view)) = &active
                         && let Ok(Some((hwnd, placement))) = handle.update(cx, |_, window, cx| {
                             let hwnd = native_window(window)?;
-                            view.update(cx, |view, _| {
+                            view.update(cx, |view, cx| {
                                 if !target.is_invalid() {
                                     view.target = target;
                                 }
                                 let settings = view.settings.borrow().quick_paste;
                                 let placement = (!target.is_invalid() && !settings.always_on_top)
                                     .then_some((target, settings));
+                                if let Some(id) = open_group {
+                                    view.browse(id, window, cx);
+                                }
                                 (hwnd, placement)
                             })
                             .ok()
@@ -718,7 +758,13 @@ fn start(cx: &mut App) -> Result<()> {
                         };
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title(&language.borrow().quick_paste_title());
-                            cx.new(|cx| QuickPaste::new(&popup_state, (target, events), window, cx))
+                            cx.new(|cx| {
+                                let mut view = QuickPaste::new(&popup_state, (target, events), window, cx);
+                                if let Some(id) = open_group {
+                                    view.browse(id, window, cx);
+                                }
+                                view
+                            })
                         })
                     });
                     match task.await {
@@ -771,6 +817,7 @@ fn start(cx: &mut App) -> Result<()> {
                                     state.themes.clone(),
                                     state.languages.clone(),
                                     state.language.clone(),
+                                    state.history.clone(),
                                     move |settings| {
                                         let result = state.apply(settings);
                                         let _ = sender.try_send(Event::HistoryChanged);
@@ -859,6 +906,12 @@ fn maintain_database(
                 .map_err(|error| anyhow::anyhow!(language.err_delete_unused_clips(&error)))?;
             Ok(language.unused_clips_deleted(deleted))
         }
+        DatabaseAction::ResetClipOrder(group) => {
+            history
+                .reset_clip_order(group)
+                .map_err(|error| anyhow::anyhow!(language.err_reset_clip_order(&error)))?;
+            Ok(language.clip_order_reset())
+        }
     }
 }
 
@@ -909,8 +962,9 @@ enum Panel {
         menu: ContextMenu,
     },
     Groups {
-        moving: Option<i64>,
+        moving: Vec<i64>,
         groups: Vec<Group>,
+        cursor: Option<i64>,
     },
     Name {
         edit: GroupEdit,
@@ -918,6 +972,7 @@ enum Panel {
     },
     Properties {
         id: i64,
+        move_to_group: bool,
         hotkey: Option<Hotkey>,
         global: bool,
         recording: bool,
@@ -929,11 +984,13 @@ enum ContextMenu {
     Main,
     SpecialPaste,
     QuickProperties,
+    ClipOrder,
 }
 
 #[derive(Clone, Copy)]
 enum GroupEdit {
     Create,
+    CreateWithSelection,
     Rename(i64),
     QuickPasteText(i64),
 }
@@ -953,16 +1010,19 @@ enum MenuAction {
     Paste(PasteMode),
     Context(ContextMenu),
     CopySelection,
-    Sticky(i64),
+    Order(ClipOrder),
+    Sticky(StickyOrder),
     Star(i64),
-    Move(i64),
+    Move,
+    ShowGroups,
+    ToggleLastGroup,
     Edit(GroupEdit),
     Delete(i64),
     DeleteEntries,
     ChangeEntries(EntryChange),
     NewClip,
     EditClip,
-    Properties(i64),
+    Properties(i64, bool),
     Description(i64),
     ToggleCapture,
     SaveCurrent,
@@ -1230,18 +1290,56 @@ impl QuickPaste {
             self.properties_key_down(key, window, cx);
             return;
         }
+        if !key.modifiers.modified()
+            && matches!(&self.panel, Panel::Groups { .. })
+            && matches!(key.key.as_str(), "up" | "down" | "enter")
+        {
+            match key.key.as_str() {
+                "up" => self.select_group(-1, cx),
+                "down" => self.select_group(1, cx),
+                "enter" => {
+                    if let Panel::Groups {
+                        cursor: Some(id), ..
+                    } = self.panel
+                    {
+                        self.choose_group(id, window, cx);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if !self.editing()
             && let Some(hotkey) = shortcut_from_key(key)
         {
+            let destination = self.history.borrow().entry_for_local_shortcut(hotkey, true);
+            if let Ok(Some(id)) = destination {
+                self.move_selection_to_group(id, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
             let clip = self.history.borrow().clip_for_local_shortcut(hotkey);
             if let Ok(Some(id)) = clip {
+                let group = self.history.borrow().group(id);
+                if matches!(group, Ok(Some(_))) {
+                    self.browse(id, window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
                 let result = paste_shortcut(
                     &self.history,
                     &self.listener,
                     self.target,
                     id,
                     PasteDestination::Window,
-                    self.settings.borrow().update_order_on_paste,
+                    self.settings
+                        .borrow()
+                        .update_order_on_paste
+                        .then_some(ROOT_GROUP_ID),
                     &self.language.borrow(),
                 );
                 match result {
@@ -1267,6 +1365,17 @@ impl QuickPaste {
         let cursor = self.selection.cursor;
         match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
             (true, false, "g") if !editing => self.toggle_groups(cx),
+            (true, false, "f7") if !editing => self.edit_group(GroupEdit::Create, window, cx),
+            (false, false, "f7") if !editing && !self.selected_clip_ids().is_empty() => {
+                self.edit_group(GroupEdit::CreateWithSelection, window, cx)
+            }
+            (false, false, "backspace")
+                if !editing
+                    && self.list_focus.is_focused(window)
+                    && self.current_group.is_some() =>
+            {
+                self.browse(self.current_group.as_ref().unwrap().parent_id, window, cx);
+            }
             (true, false, "n") if !editing => self.edit_clip(true, window, cx),
             (true, _, "e") if !editing => self.edit_clip(false, window, cx),
             (false, shift, "f3") if !editing => {
@@ -1469,7 +1578,14 @@ impl QuickPaste {
             Ok(formats) => {
                 let mut history = self.history.borrow_mut();
                 let updated = if move_to_top {
-                    history.bump_pasted_clips(&ids)
+                    history.bump_pasted_clips_in_group(
+                        &ids,
+                        if self.starred_only {
+                            ROOT_GROUP_ID
+                        } else {
+                            self.group_id()
+                        },
+                    )
                 } else {
                     history.record_paste(&ids)
                 };
@@ -1507,12 +1623,13 @@ impl QuickPaste {
         cx.notify();
     }
 
-    fn show_properties(&mut self, id: i64, cx: &mut Context<Self>) {
-        let result = self.history.borrow().clip_shortcut(id);
+    fn show_properties(&mut self, id: i64, move_to_group: bool, cx: &mut Context<Self>) {
+        let result = self.history.borrow().entry_shortcut(id, move_to_group);
         match result {
             Ok(shortcut) => {
                 self.panel = Panel::Properties {
                     id,
+                    move_to_group,
                     hotkey: shortcut.map(|value| value.hotkey),
                     global: shortcut.is_some_and(|value| value.global),
                     recording: false,
@@ -1603,7 +1720,11 @@ impl QuickPaste {
 
     fn save_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Panel::Properties {
-            id, hotkey, global, ..
+            id,
+            move_to_group,
+            hotkey,
+            global,
+            ..
         } = self.panel
         else {
             return;
@@ -1612,30 +1733,37 @@ impl QuickPaste {
             let lang = self.language.borrow();
             let mut history = self.history.borrow_mut();
             let mut previous = configured_hotkeys(&self.settings.borrow());
-            previous.extend(
-                history
-                    .clip_shortcuts(true)?
-                    .into_iter()
-                    .map(|(clip, key)| (key, ShortcutAction::Clip(clip))),
-            );
+            add_entry_hotkeys(&history, &mut previous)?;
+            let action = if move_to_group {
+                ShortcutAction::MoveToGroup(id)
+            } else {
+                ShortcutAction::Clip(id)
+            };
             let mut next = previous.clone();
-            next.retain(|(_, action)| *action != ShortcutAction::Clip(id));
+            next.retain(|(_, previous)| *previous != action);
             if let Some(hotkey) = hotkey {
                 anyhow::ensure!(
                     !next.iter().any(|&(key, _)| key == hotkey)
                         && history
-                            .clip_for_local_shortcut(hotkey)?
-                            .is_none_or(|other_id| other_id == id),
+                            .entry_for_local_shortcut(hotkey, move_to_group)?
+                            .is_none_or(|other_id| other_id == id)
+                        && history
+                            .entry_for_local_shortcut(hotkey, !move_to_group)?
+                            .is_none(),
                     "{}",
                     lang.shortcut_in_use(hotkey)
                 );
                 if global {
-                    next.push((hotkey, ShortcutAction::Clip(id)));
+                    next.push((hotkey, action));
                 }
             }
             self.listener.update_hotkeys(&next, &lang)?;
             let saved = history
-                .set_clip_shortcut(id, hotkey.map(|hotkey| ClipShortcut { hotkey, global }))
+                .set_entry_shortcut(
+                    id,
+                    hotkey.map(|hotkey| ClipShortcut { hotkey, global }),
+                    move_to_group,
+                )
                 .map_err(anyhow::Error::from)
                 .and_then(|saved| {
                     anyhow::ensure!(saved, "{}", lang.err_clip_not_found());
@@ -1916,19 +2044,30 @@ impl QuickPaste {
     }
 
     fn toggle_groups(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.panel, Panel::Groups { moving: None, .. }) {
+        if matches!(&self.panel, Panel::Groups { moving, .. } if moving.is_empty()) {
             self.panel = Panel::Closed;
             cx.notify();
         } else {
-            self.show_groups(None, cx);
+            self.show_groups(Vec::new(), cx);
         }
     }
 
-    fn show_groups(&mut self, moving: Option<i64>, cx: &mut Context<Self>) {
+    fn show_groups(&mut self, moving: Vec<i64>, cx: &mut Context<Self>) {
         let result = self.history.borrow().list_groups();
         match result {
             Ok(groups) => {
-                self.panel = Panel::Groups { moving, groups };
+                let current = self.group_id();
+                let targets = group_targets(&groups, self.group_root_available(&moving));
+                let cursor = targets
+                    .iter()
+                    .copied()
+                    .find(|&id| id == current)
+                    .or_else(|| targets.first().copied());
+                self.panel = Panel::Groups {
+                    moving,
+                    groups,
+                    cursor,
+                };
                 self.error = None;
                 cx.notify();
             }
@@ -1939,11 +2078,42 @@ impl QuickPaste {
         }
     }
 
+    fn group_root_available(&self, moving: &[i64]) -> bool {
+        moving.is_empty()
+            || self
+                .rows
+                .iter()
+                .any(|row| moving.contains(&row.id) && row.parent_id != ROOT_GROUP_ID)
+    }
+
+    fn select_group(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Panel::Groups {
+            moving,
+            groups,
+            cursor,
+        } = &self.panel
+        else {
+            return;
+        };
+        let selected = next_group(
+            &group_targets(groups, self.group_root_available(moving)),
+            *cursor,
+            delta,
+        );
+        if let Panel::Groups { cursor, .. } = &mut self.panel {
+            *cursor = selected;
+        }
+        cx.notify();
+    }
+
     fn toggle_sticky(&mut self, id: i64, cx: &mut Context<Self>) {
         if !self.rows.iter().any(|row| row.id == id && !row.is_group) {
             return;
         }
-        let result = self.history.borrow_mut().toggle_sticky(id, self.group_id());
+        let result = self
+            .history
+            .borrow_mut()
+            .toggle_sticky(id, self.order_scope());
         match result {
             Ok(_) => self.refresh(false, cx),
             Err(error) => {
@@ -1953,18 +2123,63 @@ impl QuickPaste {
         }
     }
 
-    fn choose_group(
+    fn order_scope(&self) -> i64 {
+        if self.starred_only {
+            ROOT_GROUP_ID
+        } else {
+            self.group_id()
+        }
+    }
+
+    fn toggle_last_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.settings.borrow().last_toggled_group;
+        if let Some(group) = &self.current_group {
+            let mut settings = self.settings.borrow_mut();
+            settings.last_toggled_group = Some(group.id);
+            let result = settings.save(&self.settings_path);
+            drop(settings);
+            self.browse(ROOT_GROUP_ID, window, cx);
+            if let Err(error) = result {
+                let message = self.language.borrow().err_save_last_group(&error);
+                self.show_error(message, cx);
+            }
+        } else if let Some(id) = last {
+            self.browse(id, window, cx);
+        }
+    }
+
+    fn choose_group(&mut self, target: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Panel::Groups { moving, .. } = &self.panel else {
+            return;
+        };
+        if moving.is_empty() {
+            self.browse(target, window, cx);
+            return;
+        }
+        let ids = moving.clone();
+        self.move_entries_to_group(&ids, target, window, cx);
+    }
+
+    fn move_selection_to_group(
         &mut self,
         target: i64,
-        moving: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = moving else {
-            self.browse(target, window, cx);
-            return;
-        };
-        let result = self.history.borrow_mut().move_to_group(id, target);
+        let ids = self.selected_clip_ids();
+        if !ids.is_empty() {
+            self.move_entries_to_group(&ids, target, window, cx);
+        }
+    }
+
+    fn move_entries_to_group(
+        &mut self,
+        ids: &[i64],
+        target: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.history.borrow_mut().move_entries_to_group(ids, target);
         self.close_panel(window, cx);
         match result {
             Ok(true) => self.refresh(false, cx),
@@ -1981,7 +2196,7 @@ impl QuickPaste {
 
     fn edit_group(&mut self, edit: GroupEdit, window: &mut Window, cx: &mut Context<Self>) {
         let name = match edit {
-            GroupEdit::Create => String::new(),
+            GroupEdit::Create | GroupEdit::CreateWithSelection => String::new(),
             GroupEdit::Rename(id) => {
                 let result = self.history.borrow().group(id);
                 match result {
@@ -2042,12 +2257,28 @@ impl QuickPaste {
             return;
         }
         let edit = *edit;
+        if matches!(edit, GroupEdit::CreateWithSelection) {
+            let result = self.history.borrow_mut().create_group_with_entries(
+                name,
+                self.group_id(),
+                &self.selected_clip_ids(),
+            );
+            match result {
+                Ok(id) => self.browse(id, window, cx),
+                Err(error) => {
+                    let message = self.language.borrow().err_save_group(&error);
+                    self.show_error(message, cx);
+                }
+            }
+            return;
+        }
         let result = match edit {
             GroupEdit::Create => self
                 .history
                 .borrow_mut()
                 .create_group(name, self.group_id())
                 .map(|_| true),
+            GroupEdit::CreateWithSelection => unreachable!(),
             GroupEdit::Rename(id) => self.history.borrow_mut().rename_group(id, name),
             GroupEdit::QuickPasteText(id) => self
                 .history
@@ -2089,6 +2320,21 @@ impl QuickPaste {
         self.close_panel(window, cx);
         match result {
             Ok(true) => {
+                let forgotten = {
+                    let mut settings = self.settings.borrow_mut();
+                    if settings.last_toggled_group == Some(id) {
+                        settings.last_toggled_group = None;
+                        settings.save(&self.settings_path)
+                    } else {
+                        Ok(())
+                    }
+                };
+                let shortcuts = update_hotkeys(
+                    &self.listener,
+                    &self.history.borrow(),
+                    &self.settings.borrow(),
+                    &self.language.borrow(),
+                );
                 let current = self.history.borrow().group(self.group_id());
                 match current {
                     Ok(None) if self.current_group.is_some() => {
@@ -2102,6 +2348,13 @@ impl QuickPaste {
                         let message = self.language.borrow().err_read_current_group(&error);
                         self.show_error(message, cx);
                     }
+                }
+                if let Err(error) = shortcuts {
+                    let message = self.language.borrow().shortcut_action_error(&error);
+                    self.show_error(message, cx);
+                } else if let Err(error) = forgotten {
+                    let message = self.language.borrow().err_save_last_group(&error);
+                    self.show_error(message, cx);
                 }
             }
             Ok(false) => {
@@ -2202,7 +2455,22 @@ impl QuickPaste {
             }
             MenuAction::CopySelection => self.transfer_selection(SelectionAction::Copy, window, cx),
             MenuAction::Context(_) => unreachable!(),
-            MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
+            MenuAction::Order(order) => {
+                let result = self.history.borrow_mut().reorder_clips(
+                    &self.selected_clip_ids(),
+                    self.order_scope(),
+                    order,
+                );
+                self.change_order(result, cx);
+            }
+            MenuAction::Sticky(order) => {
+                let result = self.history.borrow_mut().change_sticky(
+                    &self.selected_clip_ids(),
+                    self.order_scope(),
+                    order,
+                );
+                self.change_order(result.map(|_| ()), cx);
+            }
             MenuAction::Star(id) => {
                 let result = self.history.borrow().toggle_starred(id);
                 match result {
@@ -2213,7 +2481,14 @@ impl QuickPaste {
                     }
                 }
             }
-            MenuAction::Move(id) => self.show_groups(Some(id), cx),
+            MenuAction::Move => {
+                let ids = self.selected_clip_ids();
+                if !ids.is_empty() {
+                    self.show_groups(ids, cx);
+                }
+            }
+            MenuAction::ShowGroups => self.toggle_groups(cx),
+            MenuAction::ToggleLastGroup => self.toggle_last_group(window, cx),
             MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
             MenuAction::Delete(id) => self.delete_group(id, window, cx),
             MenuAction::DeleteEntries => self.request_delete_entries(window, cx),
@@ -2222,7 +2497,9 @@ impl QuickPaste {
             }
             MenuAction::NewClip => self.edit_clip(true, window, cx),
             MenuAction::EditClip => self.edit_clip(false, window, cx),
-            MenuAction::Properties(id) => self.show_properties(id, cx),
+            MenuAction::Properties(id, move_to_group) => {
+                self.show_properties(id, move_to_group, cx)
+            }
             MenuAction::Description(id) => self.show_description(id, window, cx),
             MenuAction::ToggleCapture => {
                 let _ = self.events.try_send(Event::ToggleCapture);
@@ -2235,6 +2512,16 @@ impl QuickPaste {
             }
             MenuAction::Quit => {
                 let _ = self.events.try_send(Event::Quit);
+            }
+        }
+    }
+
+    fn change_order(&mut self, result: Result<(), impl std::fmt::Display>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => self.refresh(false, cx),
+            Err(error) => {
+                let message = self.language.borrow().err_change_clip_entries(&error);
+                self.show_error(message, cx);
             }
         }
     }
@@ -2391,14 +2678,53 @@ impl QuickPaste {
                     MenuAction::ChangeEntries(EntryChange::RemoveQuickPaste),
                 ),
             ]
+        } else if menu == ContextMenu::ClipOrder {
+            let mut actions = vec![(
+                format!("‹ {}", lang.clip_order()),
+                MenuAction::Context(ContextMenu::Main),
+            )];
+            actions.extend(
+                [
+                    ClipOrder::Top,
+                    ClipOrder::Up,
+                    ClipOrder::Down,
+                    ClipOrder::Bottom,
+                ]
+                .map(|order| (lang.move_clip_order(order), MenuAction::Order(order))),
+            );
+            actions.extend([
+                (lang.make_top_sticky(), MenuAction::Sticky(StickyOrder::Top)),
+                (
+                    lang.make_bottom_sticky(),
+                    MenuAction::Sticky(StickyOrder::Bottom),
+                ),
+                (
+                    lang.replace_top_sticky(),
+                    MenuAction::Sticky(StickyOrder::ReplaceTop),
+                ),
+                (
+                    lang.remove_sticky(),
+                    MenuAction::Sticky(StickyOrder::Remove),
+                ),
+            ]);
+            actions
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;
-            vec![
+            let mut actions = vec![
                 (lang.open_group(), MenuAction::Activate(id)),
                 (lang.rename_group(), MenuAction::Edit(GroupEdit::Rename(id))),
                 (lang.delete_group(), MenuAction::Delete(id)),
+                (lang.group_shortcut(), MenuAction::Properties(id, false)),
+                (
+                    lang.move_to_group_shortcut(),
+                    MenuAction::Properties(id, true),
+                ),
                 (lang.new_clip(), MenuAction::NewClip),
-            ]
+            ];
+            if !self.selected_clip_ids().is_empty() {
+                actions.push((lang.move_to_group(), MenuAction::Move));
+            }
+            actions
         } else if let Some(row) = row {
             let id = row.id;
             let starred = self
@@ -2418,12 +2744,8 @@ impl QuickPaste {
                 ),
                 (lang.delete_entry(), MenuAction::DeleteEntries),
                 (
-                    if row.is_sticky {
-                        lang.remove_sticky()
-                    } else {
-                        lang.make_top_sticky()
-                    },
-                    MenuAction::Sticky(id),
+                    format!("{}  ›", lang.clip_order()),
+                    MenuAction::Context(ContextMenu::ClipOrder),
                 ),
                 (
                     if starred {
@@ -2437,10 +2759,17 @@ impl QuickPaste {
                     lang.quick_paste_text_menu(),
                     MenuAction::Edit(GroupEdit::QuickPasteText(id)),
                 ),
-                (lang.move_to_group(), MenuAction::Move(id)),
+                (lang.move_to_group(), MenuAction::Move),
                 (lang.new_group_menu(), MenuAction::Edit(GroupEdit::Create)),
+                (
+                    lang.new_group_selection(),
+                    MenuAction::Edit(GroupEdit::CreateWithSelection),
+                ),
                 (lang.edit_clip(), MenuAction::EditClip),
-                (lang.clip_properties_menu(), MenuAction::Properties(id)),
+                (
+                    lang.clip_properties_menu(),
+                    MenuAction::Properties(id, false),
+                ),
                 (
                     format!("{}  ›", lang.quick_properties()),
                     MenuAction::Context(ContextMenu::QuickProperties),
@@ -2452,6 +2781,8 @@ impl QuickPaste {
         };
         if menu == ContextMenu::Main {
             actions.extend([
+                (lang.groups(), MenuAction::ShowGroups),
+                (lang.toggle_last_group(), MenuAction::ToggleLastGroup),
                 (
                     lang.clipboard_connection(self.settings.borrow().capture.connected),
                     MenuAction::ToggleCapture,
@@ -2491,6 +2822,7 @@ impl QuickPaste {
                         .id(match menu {
                             ContextMenu::SpecialPaste => "special-paste-menu",
                             ContextMenu::QuickProperties => "quick-properties-menu",
+                            ContextMenu::ClipOrder => "clip-order-menu",
                             ContextMenu::Main => "context-menu",
                         })
                         .absolute()
@@ -2535,6 +2867,11 @@ impl QuickPaste {
                                             MenuAction::Description(_) => Some("F3"),
                                             MenuAction::EditClip => Some("Ctrl+E"),
                                             MenuAction::NewClip => Some("Ctrl+N"),
+                                            MenuAction::ShowGroups => Some("Ctrl+G"),
+                                            MenuAction::Edit(GroupEdit::Create) => Some("Ctrl+F7"),
+                                            MenuAction::Edit(GroupEdit::CreateWithSelection) => {
+                                                Some("F7")
+                                            }
                                             MenuAction::DeleteEntries => Some("Del"),
                                             _ => None,
                                         },
@@ -2551,17 +2888,14 @@ impl QuickPaste {
 
     fn group_tree(
         &self,
-        moving: Option<i64>,
+        moving: &[i64],
         groups: &[Group],
+        cursor: Option<i64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.palette.get();
         let lang = self.language.borrow();
-        let root_available = moving.is_none()
-            || self
-                .rows
-                .iter()
-                .any(|row| Some(row.id) == moving && row.parent_id != ROOT_GROUP_ID);
+        let root_available = self.group_root_available(moving);
         div()
             .id("group-tree")
             .absolute()
@@ -2588,13 +2922,13 @@ impl QuickPaste {
                     .border_b_1()
                     .border_color(rgb(theme.border))
                     .child(div().flex_1().font_weight(FontWeight::BOLD).child(
-                        if moving.is_some() {
+                        if !moving.is_empty() {
                             lang.move_to_group()
                         } else {
                             lang.groups()
                         },
                     ))
-                    .when(moving.is_none(), |header| {
+                    .when(moving.is_empty(), |header| {
                         header.child(button(theme, "tree-new", lang.new_group_button()).on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.edit_group(GroupEdit::Create, window, cx);
@@ -2619,12 +2953,12 @@ impl QuickPaste {
                             button(theme, "tree-root", lang.no_group_root())
                                 .w_full()
                                 .justify_start()
-                                .when(moving.is_none() && self.current_group.is_none(), |row| {
+                                .when(cursor == Some(ROOT_GROUP_ID), |row| {
                                     row.bg(rgb(theme.selected_bg))
                                         .text_color(rgb(theme.selected_text))
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.choose_group(ROOT_GROUP_ID, moving, window, cx)
+                                    view.choose_group(ROOT_GROUP_ID, window, cx)
                                 })),
                         )
                     })
@@ -2638,7 +2972,7 @@ impl QuickPaste {
                             .items_center()
                             .gap_1()
                             .pl(px((depth.min(8) * 10) as f32))
-                            .when(moving.is_none() && id == self.group_id(), |row| {
+                            .when(cursor == Some(id), |row| {
                                 row.bg(rgb(theme.selected_bg))
                                     .text_color(rgb(theme.selected_text))
                             })
@@ -2651,10 +2985,10 @@ impl QuickPaste {
                                     .child(folder_icon())
                                     .child(div().min_w_0().truncate().child(group.name.clone()))
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.choose_group(id, moving, window, cx)
+                                        view.choose_group(id, window, cx)
                                     })),
                             )
-                            .when(moving.is_none(), |row| {
+                            .when(moving.is_empty(), |row| {
                                 row.child(
                                     button(theme, ("tree-rename", id as u64), lang.rename())
                                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -2674,6 +3008,8 @@ impl QuickPaste {
 
     fn properties_bar(
         &self,
+        group: bool,
+        move_to_group: bool,
         hotkey: Option<Hotkey>,
         global: bool,
         recording: bool,
@@ -2689,44 +3025,62 @@ impl QuickPaste {
             .bg(rgb(theme.main_bg))
             .border_b_1()
             .border_color(rgb(theme.border))
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .child(lang.clip_properties()),
-            )
+            .child(div().font_weight(FontWeight::BOLD).child(if group {
+                lang.group_properties()
+            } else {
+                lang.clip_properties()
+            }))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(lang.clip_shortcut())
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(if move_to_group {
+                        lang.move_to_group_shortcut()
+                    } else if group {
+                        lang.group_shortcut()
+                    } else {
+                        lang.clip_shortcut()
+                    })
                     .child(
-                        shortcut_field(
-                            "clip-shortcut",
-                            &self.shortcut_focus,
-                            hotkey,
-                            recording,
-                            &lang,
-                        )
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.begin_clip_shortcut(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Checkbox::new("clip-shortcut-global")
-                            .small()
-                            .label(lang.global_clip_shortcut())
-                            .checked(global)
-                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                                if let Panel::Properties {
-                                    global, recording, ..
-                                } = &mut view.panel
-                                {
-                                    *global = *checked;
-                                    *recording = false;
-                                    cx.notify();
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .max_w_full()
+                            .child(
+                                shortcut_field(
+                                    "clip-shortcut",
+                                    &self.shortcut_focus,
+                                    hotkey,
+                                    recording,
+                                    &lang,
+                                )
+                                .w_auto()
+                                .min_w(px(106.))
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| view.begin_clip_shortcut(window, cx),
+                                )),
+                            )
+                            .child(
+                                Checkbox::new("clip-shortcut-global")
+                                    .small()
+                                    .label(lang.global_clip_shortcut())
+                                    .checked(global)
+                                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                        if let Panel::Properties {
+                                            global, recording, ..
+                                        } = &mut view.panel
+                                        {
+                                            *global = *checked;
+                                            *recording = false;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                     ),
             )
             .child(div().text_size(px(12.)).child(lang.shortcut_hint()))
@@ -2777,7 +3131,7 @@ impl QuickPaste {
                     theme,
                     "submit-group-name",
                     match edit {
-                        GroupEdit::Create => lang.create(),
+                        GroupEdit::Create | GroupEdit::CreateWithSelection => lang.create(),
                         GroupEdit::Rename(_) => lang.rename(),
                         GroupEdit::QuickPasteText(_) => lang.editor_save(),
                     },
@@ -2821,7 +3175,7 @@ fn folder_icon() -> Svg {
         .text_color(rgb(0x826322))
 }
 
-fn tree_rows(groups: &[Group]) -> Vec<(&Group, usize)> {
+pub(crate) fn tree_rows(groups: &[Group]) -> Vec<(&Group, usize)> {
     let mut children: BTreeMap<i64, Vec<&Group>> = BTreeMap::new();
     for group in groups {
         children.entry(group.parent_id).or_default().push(group);
@@ -2838,6 +3192,27 @@ fn tree_rows(groups: &[Group]) -> Vec<(&Group, usize)> {
         }
     }
     rows
+}
+
+fn group_targets(groups: &[Group], root_available: bool) -> Vec<i64> {
+    root_available
+        .then_some(ROOT_GROUP_ID)
+        .into_iter()
+        .chain(tree_rows(groups).into_iter().map(|(group, _)| group.id))
+        .collect()
+}
+
+fn next_group(targets: &[i64], current: Option<i64>, delta: isize) -> Option<i64> {
+    let index = current
+        .and_then(|id| targets.iter().position(|&target| target == id))
+        .unwrap_or(0);
+    targets
+        .get(
+            index
+                .saturating_add_signed(delta)
+                .min(targets.len().saturating_sub(1)),
+        )
+        .copied()
 }
 
 fn quick_paste_number(index: usize) -> Option<usize> {
@@ -3081,12 +3456,14 @@ impl Render for QuickPaste {
                     Some(self.name_bar(input, *edit, cx).into_any_element())
                 }
                 Panel::Properties {
+                    id,
+                    move_to_group,
                     hotkey,
                     global,
                     recording,
                     ..
                 } => Some(
-                    self.properties_bar(*hotkey, *global, *recording, cx)
+                    self.properties_bar(self.rows.iter().any(|row| row.id == *id && row.is_group), *move_to_group, *hotkey, *global, *recording, cx)
                         .into_any_element(),
                 ),
                 _ => None,
@@ -3123,7 +3500,7 @@ impl Render for QuickPaste {
                             .border_1()
                             .border_color(rgb(theme.border))
                             .when(
-                                matches!(self.panel, Panel::Groups { moving: None, .. }),
+                                matches!(&self.panel, Panel::Groups { moving, .. } if moving.is_empty()),
                                 |button| {
                                     button
                                         .bg(rgb(theme.selected_bg))
@@ -3184,7 +3561,7 @@ impl Render for QuickPaste {
                 _ => None,
             })
             .children(match &self.panel {
-                Panel::Groups { moving, groups } => Some(self.group_tree(*moving, groups, cx)),
+                Panel::Groups { moving, groups, cursor } => Some(self.group_tree(moving, groups, *cursor, cx)),
                 _ => None,
             });
         div()
@@ -3258,7 +3635,7 @@ impl Render for QuickPaste {
 #[cfg(test)]
 mod tests {
     use super::{
-        Group, PasteDestination, PasteMode, ROOT_GROUP_ID, SelectionAction, Settings,
+        Group, PasteDestination, PasteMode, ROOT_GROUP_ID, SelectionAction, Settings, next_group,
         quick_paste_number, search_ranges, tree_rows,
     };
 
@@ -3320,6 +3697,19 @@ mod tests {
             [(3, 1), (5, 2), (6, 3), (1, 1), (4, 2)],
         );
         assert!(tree_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn group_tree_keyboard_selection_follows_tree_order() {
+        let targets = [ROOT_GROUP_ID, 8, 3, 7];
+        assert_eq!(next_group(&targets, Some(8), 1), Some(3));
+        assert_eq!(next_group(&targets, Some(3), -1), Some(8));
+        assert_eq!(
+            next_group(&targets, Some(ROOT_GROUP_ID), -1),
+            Some(ROOT_GROUP_ID)
+        );
+        assert_eq!(next_group(&targets, Some(7), 1), Some(7));
+        assert_eq!(next_group(&[], None, 1), None);
     }
 
     #[test]

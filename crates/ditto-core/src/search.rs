@@ -3,6 +3,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Error, OptionalExtension, Result, Row, params};
 use serde::{Deserialize, Serialize};
 
+use crate::ordering::order_column;
 use crate::{Clip, History, ROOT_GROUP_ID, sticky_column};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -172,11 +173,13 @@ impl History {
         let matcher = advanced
             .then(|| Matcher::new(targets.mode, text))
             .transpose()?;
-        let sticky = sticky_column(if starred_only {
+        let order_scope = if starred_only {
             ROOT_GROUP_ID
         } else {
             group_id
-        })?;
+        };
+        let sticky = sticky_column(order_scope)?;
+        let order = order_column(order_scope);
         let parent =
             (!starred_only && (group_id != ROOT_GROUP_ID || !has_query)).then_some(group_id);
         let scope = if parent.is_some() {
@@ -202,7 +205,7 @@ impl History {
                     Main.{sticky} IS NOT NULL, Main.quickPasteText, {full_text},
                     Main.retentionProtected
              FROM Main {join} WHERE {scope} {starred} AND (?2 IS NULL OR instr(Main.searchText, ?2) > 0)
-             ORDER BY Main.{sticky} DESC NULLS LAST, Main.bIsGroup ASC, Main.clipOrder DESC
+             ORDER BY Main.{sticky} DESC NULLS LAST, Main.bIsGroup ASC, Main.{order} DESC, Main.lID DESC
              LIMIT ?3"
         ))?;
         let legacy = options.is_none().then(|| query.to_lowercase());

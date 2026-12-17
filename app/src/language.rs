@@ -515,6 +515,22 @@ impl Language {
         format!("{}...", self.new_group())
     }
 
+    pub fn new_group_selection(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32812, "New Group Selection")
+    }
+
+    pub fn toggle_last_group(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32925, "Toggle Last Group")
+    }
+
+    pub fn err_save_last_group(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("마지막 그룹을 저장할 수 없습니다: {error}")
+        } else {
+            format!("Could not save the last group: {error}")
+        }
+    }
+
     pub fn new_group_button(&self) -> String {
         format!("+ {}", self.new_group())
     }
@@ -569,6 +585,18 @@ impl Language {
 
     pub fn open_group(&self) -> String {
         self.fallback("Open Group", "그룹 열기")
+    }
+
+    pub fn group_properties(&self) -> String {
+        self.fallback("Group Properties", "그룹 속성")
+    }
+
+    pub fn group_shortcut(&self) -> String {
+        self.fallback("Open Group Hot Key", "그룹 열기 핫키")
+    }
+
+    pub fn move_to_group_shortcut(&self) -> String {
+        self.fallback("Move to Group Hot Key", "그룹으로 이동 핫키")
     }
 
     pub fn rename_group(&self) -> String {
@@ -657,6 +685,51 @@ impl Language {
 
     pub fn remove_sticky(&self) -> String {
         self.ui_id("Ditto_Right_Click_Menu", 32880, "Remove Sticky Setting")
+    }
+
+    pub fn clip_order(&self) -> String {
+        self.ui_english("Ditto_Right_Click_Menu", "Clip Order", "Clip Order")
+    }
+
+    pub fn move_clip_order(&self, order: ditto_core::ClipOrder) -> String {
+        let (id, english) = match order {
+            ditto_core::ClipOrder::Top => (32908, "Move To Top"),
+            ditto_core::ClipOrder::Up => (32906, "Move Up"),
+            ditto_core::ClipOrder::Down => (32907, "Move Down"),
+            ditto_core::ClipOrder::Bottom => (32943, "Move To Last"),
+        };
+        self.ui_id("Ditto_Right_Click_Menu", id, english)
+    }
+
+    pub fn make_bottom_sticky(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32879, "Make Last Sticky Clip")
+    }
+
+    pub fn replace_top_sticky(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32938, "Replace Top Sticky Clip")
+    }
+
+    pub fn reset_clip_order(&self) -> String {
+        self.fallback("Reset Clip Order", "클립 순서 재설정")
+    }
+
+    pub fn choose_reset_order_group(&self) -> String {
+        self.fallback(
+            "Select group to reset clip order",
+            "클립 순서를 재설정할 그룹을 선택하세요",
+        )
+    }
+
+    pub fn clip_order_reset(&self) -> String {
+        self.fallback("Clip order reset.", "클립 순서를 재설정했습니다.")
+    }
+
+    pub fn err_reset_clip_order(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 순서를 재설정할 수 없습니다: {error}")
+        } else {
+            format!("Could not reset clip order: {error}")
+        }
     }
 
     pub fn special_paste_label(&self, mode: PasteMode) -> String {
@@ -2178,6 +2251,11 @@ mod tests {
         assert_eq!(ko.special_paste(), "특수 붙여넣기");
         assert_eq!(ko.make_top_sticky(), "상단 고정 클립 설정");
         assert_eq!(ko.remove_sticky(), "고정 설정 제거");
+        assert_eq!(ko.clip_order(), "클립 순서");
+        assert_eq!(ko.make_bottom_sticky(), "하단 고정 클립 설정");
+        assert_eq!(ko.replace_top_sticky(), "상단 고정 클립 교체");
+        assert_eq!(ko.reset_clip_order(), "클립 순서 재설정");
+        assert_eq!(ko.toggle_last_group(), "마지막 그룹 전환");
         assert_eq!(ko.tray_show_quick_paste(), "빠른 붙여넣기 표시");
         assert_eq!(ko.tray_options(), "옵션...");
         assert_eq!(ko.tray_quit(), "종료");

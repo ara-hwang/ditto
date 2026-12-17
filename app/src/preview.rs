@@ -3,7 +3,10 @@ use std::io::Cursor;
 use ditto_core::{Format, Formats};
 use image::codecs::{bmp::BmpDecoder, png::PngDecoder};
 use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
-use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+use windows::Win32::Globalization::{
+    CP_ACP, GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER,
+    MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+};
 
 pub fn description(formats: &Formats) -> String {
     if let Some(text) = formats.get(&Format::UnicodeText) {
@@ -66,13 +69,34 @@ fn describe_files(data: &[u8]) -> Option<String> {
 }
 
 fn decode_ansi_path(bytes: &[u8]) -> Option<String> {
+    decode_ansi(bytes, CP_ACP)
+}
+
+pub fn decode_legacy_ansi(bytes: &[u8], locale: Option<u32>) -> String {
+    let code_page = locale
+        .and_then(|locale| {
+            let mut code_page = [0; 2];
+            let count = unsafe {
+                GetLocaleInfoW(
+                    locale,
+                    LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                    Some(&mut code_page),
+                )
+            };
+            (count == 2).then(|| u32::from(code_page[0]) | (u32::from(code_page[1]) << 16))
+        })
+        .unwrap_or(CP_ACP);
+    decode_ansi(bytes, code_page).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn decode_ansi(bytes: &[u8], code_page: u32) -> Option<String> {
     let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS::default();
-    let count = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, None) };
+    let count = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
     if count <= 0 {
         return None;
     }
     let mut units = vec![0; count as usize];
-    let count = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut units)) };
+    let count = unsafe { MultiByteToWideChar(code_page, flags, bytes, Some(&mut units)) };
     (count > 0).then(|| String::from_utf16_lossy(&units[..count as usize]))
 }
 
@@ -112,9 +136,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_legacy_ansi_with_the_stored_clipboard_locale() {
+        assert_eq!(
+            decode_legacy_ansi(b"\xcf\xf0\xe8\xe2\xe5\xf2", Some(0x0419)),
+            "Привет"
+        );
+        assert_eq!(decode_legacy_ansi(b"", None), "");
+    }
+
+    #[test]
     fn previews_text_and_formats_like_ditto() {
         for format in [Format::Html, Format::Rtf] {
-            let mut formats = Formats::from([(format, b"raw clipboard bytes".to_vec())]);
+            let mut formats = Formats::from([(format.clone(), b"raw clipboard bytes".to_vec())]);
             assert_eq!(description(&formats), format.name());
             formats.insert(Format::UnicodeText, b"plain description".to_vec());
             assert_eq!(description(&formats), "plain description");

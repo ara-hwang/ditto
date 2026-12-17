@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings};
+use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -14,8 +14,8 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
 use crate::options::OptionsWindow;
-use crate::preview;
 use crate::win32::{self, Event, Listener};
+use crate::{legacy_import, preview};
 
 const MATCH_LIMIT: u32 = 50;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
@@ -115,8 +115,9 @@ fn start(cx: &mut App) -> Result<()> {
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
     let path = directory.join("settings.json");
     let settings = Settings::load(&path).context("Could not load Ditto settings")?;
+    let history_path = directory.join("history.sqlite3");
     let history = Rc::new(RefCell::new(
-        History::open(directory.join("history.sqlite3")).context("Could not open Ditto history")?,
+        History::open(&history_path).context("Could not open Ditto history")?,
     ));
     let (sender, receiver) = async_channel::unbounded();
     let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
@@ -127,6 +128,12 @@ fn start(cx: &mut App) -> Result<()> {
         listener,
     });
     state.prune().context("Could not prune clipboard history")?;
+    if let Err(error) =
+        legacy_import::offer_on_first_run(&directory, &state.history.borrow(), sender.clone(), cx)
+    {
+        win32::report_startup_error(&error.context("Could not check for a legacy Ditto database"));
+    }
+    let background = cx.background_executor().clone();
     cx.spawn(async move |cx| {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
@@ -159,6 +166,34 @@ fn start(cx: &mut App) -> Result<()> {
                 continue;
             }
             match event {
+                Event::ChooseLegacyDatabase(owner) => {
+                    let default = default_legacy_database();
+                    match win32::choose_legacy_database(owner, default.as_deref().and_then(|path| path.parent())) {
+                        Ok(Some(path)) => {
+                            let _ = sender.try_send(Event::ImportLegacyDatabase(path, Some(owner)));
+                        }
+                        Ok(None) => {}
+                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                    }
+                }
+                Event::ImportLegacyDatabase(source, owner) => {
+                    let destination = history_path.clone();
+                    let result = background.spawn(async move { legacy_import::import(&destination, &source) }).await;
+                    match result {
+                        Ok(summary) => {
+                            if let Some((handle, view)) = &active {
+                                let _ = handle.update(cx, |_, _, cx| {
+                                    let _ = view.update(cx, |view, cx| view.refresh(false, cx));
+                                });
+                            }
+                            win32::report_message(owner, &format!(
+                                "Import complete.\n\nClips imported: {}\nGroups imported: {}\nDuplicate clips skipped: {}",
+                                summary.clips, summary.groups, summary.duplicates
+                            ), false);
+                        }
+                        Err(error) => win32::report_message(owner, &format!("{error:#}"), true),
+                    }
+                }
                 Event::Clipboard(_) | Event::HistoryChanged => {
                     if let Some((handle, view)) = &active {
                         let _ = handle.update(cx, |_, _, cx| {
@@ -224,6 +259,7 @@ fn start(cx: &mut App) -> Result<()> {
 
                     let state = state.clone();
                     let sender = sender.clone();
+                    let import_sender = sender.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(460.), px(340.)), cx);
                         let window_options = WindowOptions {
@@ -242,6 +278,11 @@ fn start(cx: &mut App) -> Result<()> {
                                         state.apply(settings)?;
                                         let _ = sender.try_send(Event::HistoryChanged);
                                         Ok(())
+                                    },
+                                    move |window| {
+                                        if let Some(owner) = native_window(window) {
+                                            let _ = import_sender.try_send(Event::ChooseLegacyDatabase(owner));
+                                        }
                                     },
                                     window,
                                     cx,

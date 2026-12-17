@@ -3,6 +3,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, Error, OptionalExtension, Result, Row, TransactionBehavior, params};
 
+mod legacy;
+pub use legacy::{ImportError, ImportSummary, default_legacy_database};
+
 pub const ROOT_GROUP_ID: i64 = -1;
 
 const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
@@ -14,7 +17,7 @@ const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
 const PRUNABLE_CLIP: &str =
     "bIsGroup = 0 AND lParentID <= 0 AND stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL";
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
     UnicodeText,
     Rtf,
@@ -22,6 +25,7 @@ pub enum Format {
     Dib,
     Html,
     Png,
+    Other(String),
 }
 
 impl Format {
@@ -34,7 +38,7 @@ impl Format {
         Self::Png,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::UnicodeText => "CF_UNICODETEXT",
             Self::Rtf => "Rich Text Format",
@@ -42,7 +46,15 @@ impl Format {
             Self::Dib => "CF_DIB",
             Self::Html => "HTML Format",
             Self::Png => "PNG",
+            Self::Other(name) => name,
         }
+    }
+
+    fn from_name(name: String) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|format| format.name() == name)
+            .unwrap_or(Self::Other(name))
     }
 }
 
@@ -197,20 +209,7 @@ impl History {
 
         let crc = format_crc(formats);
         let transaction = self.0.transaction()?;
-        let existing = {
-            let mut statement = transaction
-                .prepare_cached("SELECT lID FROM Main WHERE CRC = ?1 AND bIsGroup = 0")?;
-            let ids = statement.query_map([crc], |row| row.get(0))?;
-            let mut existing = None;
-            for id in ids {
-                let id = id?;
-                if load_formats(&transaction, id)? == *formats {
-                    existing = Some(id);
-                    break;
-                }
-            }
-            existing
-        };
+        let existing = find_duplicate(&transaction, crc, formats, None)?;
         if let Some(id) = existing {
             transaction.execute(
                 "UPDATE Main SET clipOrder = (SELECT COALESCE(MAX(clipOrder), 0) + 1 FROM Main),
@@ -230,12 +229,7 @@ impl History {
                 params![preview, description.to_lowercase(), crc, thumbnail],
             )?;
             let id = transaction.last_insert_rowid();
-            let mut statement = transaction.prepare_cached(
-                "INSERT INTO Data(lParentID, strClipBoardFormat, ooData) VALUES (?1, ?2, ?3)",
-            )?;
-            for (&format, data) in formats {
-                statement.execute(params![id, format.name(), data])?;
-            }
+            save_formats(&transaction, id, formats)?;
         }
         transaction.commit()
     }
@@ -470,7 +464,7 @@ fn format_crc(formats: &Formats) -> u32 {
         return crc32fast::hash(text);
     }
     let mut crc = crc32fast::Hasher::new();
-    for (&format, data) in formats {
+    for (format, data) in formats {
         crc.update(format.name().as_bytes());
         crc.update(&[0]);
         crc.update(&(data.len() as u64).to_le_bytes());
@@ -485,12 +479,42 @@ fn load_formats(connection: &Connection, id: i64) -> Result<Formats> {
     let mut rows = statement.query([id])?;
     let mut formats = Formats::new();
     while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        if let Some(format) = Format::ALL.into_iter().find(|format| format.name() == name) {
-            formats.insert(format, row.get(1)?);
-        }
+        formats.insert(Format::from_name(row.get(0)?), row.get(1)?);
     }
     Ok(formats)
+}
+
+fn find_duplicate(
+    connection: &Connection,
+    crc: u32,
+    formats: &Formats,
+    scope: Option<(i64, &str)>,
+) -> Result<Option<i64>> {
+    let (parent, description) = scope.map_or((None, None), |(parent, description)| {
+        (Some(parent), formats.is_empty().then_some(description))
+    });
+    let mut statement = connection.prepare_cached(
+        "SELECT lID FROM Main WHERE CRC = ?1 AND bIsGroup = 0
+         AND (?2 IS NULL OR lParentID = ?2) AND (?3 IS NULL OR mText = ?3)",
+    )?;
+    let ids = statement.query_map(params![crc, parent, description], |row| row.get(0))?;
+    for id in ids {
+        let id = id?;
+        if load_formats(connection, id)? == *formats {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn save_formats(connection: &Connection, id: i64, formats: &Formats) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO Data(lParentID, strClipBoardFormat, ooData) VALUES (?1, ?2, ?3)",
+    )?;
+    for (format, data) in formats {
+        statement.execute(params![id, format.name(), data])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -137,6 +137,7 @@ pub struct Settings {
     pub position_hotkeys: [Option<Hotkey>; POSITION_COUNT],
     pub move_position_clip_to_top: bool,
     pub position_hotkeys_use_current_group: bool,
+    pub send_paste_on_position_hotkeys: bool,
     pub copy_buffers: [CopyBufferSettings; BUFFER_COUNT],
     pub start_with_windows: bool,
     pub max_saved_copies_enabled: bool,
@@ -146,6 +147,11 @@ pub struct Settings {
     pub prompt_when_deleting_clips: bool,
     pub multi_paste_separator: String,
     pub multi_paste_reverse: bool,
+    pub send_paste_after_selection: bool,
+    pub update_order_on_paste: bool,
+    pub update_order_on_ctrl_c: bool,
+    pub save_multi_paste: bool,
+    pub slugify_separator: String,
     pub language: Option<String>,
     pub theme: Option<String>,
     pub max_clip_size_bytes: u32,
@@ -242,6 +248,7 @@ impl Default for Settings {
             position_hotkeys: [None; POSITION_COUNT],
             move_position_clip_to_top: false,
             position_hotkeys_use_current_group: false,
+            send_paste_on_position_hotkeys: true,
             copy_buffers: [CopyBufferSettings::default(); BUFFER_COUNT],
             start_with_windows: false,
             max_saved_copies_enabled: false,
@@ -251,6 +258,11 @@ impl Default for Settings {
             prompt_when_deleting_clips: true,
             multi_paste_separator: DEFAULT_SEPARATOR.into(),
             multi_paste_reverse: DEFAULT_REVERSE,
+            send_paste_after_selection: true,
+            update_order_on_paste: true,
+            update_order_on_ctrl_c: false,
+            save_multi_paste: false,
+            slugify_separator: "-".into(),
             language: None,
             theme: None,
             max_clip_size_bytes: 0,
@@ -397,6 +409,11 @@ mod tests {
             prompt_when_deleting_clips: false,
             multi_paste_separator: " | [lf] ".into(),
             multi_paste_reverse: false,
+            send_paste_after_selection: false,
+            update_order_on_paste: false,
+            update_order_on_ctrl_c: true,
+            save_multi_paste: true,
+            slugify_separator: "__".into(),
             language: Some("Korean".into()),
             theme: Some("Nord".into()),
             max_clip_size_bytes: 128,
@@ -409,6 +426,7 @@ mod tests {
             position_hotkeys: [Some(Hotkey::default()); POSITION_COUNT],
             move_position_clip_to_top: true,
             position_hotkeys_use_current_group: true,
+            send_paste_on_position_hotkeys: false,
             copy_buffers: [CopyBufferSettings {
                 cut: Some(Hotkey::default()),
                 ..Default::default()
@@ -477,6 +495,12 @@ mod tests {
         assert!(settings.start_with_windows);
         assert_eq!(settings.multi_paste_separator, "[LF]");
         assert!(settings.multi_paste_reverse);
+        assert!(settings.send_paste_after_selection);
+        assert!(settings.send_paste_on_position_hotkeys);
+        assert!(settings.update_order_on_paste);
+        assert!(!settings.update_order_on_ctrl_c);
+        assert!(!settings.save_multi_paste);
+        assert_eq!(settings.slugify_separator, "-");
         assert_eq!(settings.language, None);
         assert_eq!(settings.theme, None);
         assert_eq!(settings.capture, CaptureSettings::default());

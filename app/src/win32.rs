@@ -409,7 +409,19 @@ fn add_tray(window: HWND) -> Result<()> {
     let mut data = tray_data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_CALLBACK;
-    data.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+    data.hIcon = unsafe {
+        let app_icon = GetModuleHandleW(None).ok().and_then(|module| {
+            LoadIconW(
+                Some(HINSTANCE(module.0)),
+                PCWSTR(std::ptr::without_provenance(1)),
+            )
+            .ok()
+        });
+        match app_icon {
+            Some(icon) => icon,
+            None => LoadIconW(None, IDI_APPLICATION)?,
+        }
+    };
     for (slot, unit) in data.szTip.iter_mut().zip("Ditto — Ctrl+`".encode_utf16()) {
         *slot = unit;
     }

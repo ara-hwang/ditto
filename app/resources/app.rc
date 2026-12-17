@@ -1,0 +1,2 @@
+// Executable, window, and system tray icon. GPUI uses resource ID 1 for the window icon.
+1 ICON "icon.ico"

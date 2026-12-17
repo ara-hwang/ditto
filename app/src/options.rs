@@ -4,6 +4,10 @@ use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
 use ditto_core::capture::{DuplicatePolicy, MAX_CAPTURE_DELAY_MS, REGEX_EXCLUSION_COUNT};
+use ditto_core::paste_keys::{
+    ExecutableKeys, KeySequences, MAX_ACTIVATION_DELAY_MS, MAX_KEY_DOWN_DELAY_MS,
+    MAX_RESTORE_DELAY_MS, PasteKeySettings, parse_sequence,
+};
 use ditto_core::{
     BUFFER_COUNT, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPastePosition, QuickPasteSettings,
     Settings,
@@ -29,6 +33,7 @@ use crate::win32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
+    Advanced,
     Capture,
     QuickPaste,
     Shortcuts,
@@ -80,6 +85,19 @@ struct CaptureInputs {
     delay: Entity<InputState>,
     copy_delay: Entity<InputState>,
     rules: [(Entity<InputState>, Entity<InputState>); REGEX_EXCLUSION_COUNT],
+}
+
+struct PasteInputs {
+    timings: [Entity<InputState>; 3],
+    defaults: [Entity<InputState>; 3],
+    executables: Vec<ExecutableInputs>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct ExecutableInputs {
+    name: Entity<InputState>,
+    keys: [Entity<InputState>; 3],
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone)]
@@ -161,6 +179,7 @@ pub struct OptionsWindow {
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
     capture: CaptureInputs,
+    paste: PasteInputs,
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
     scroll: ScrollHandle,
@@ -231,6 +250,7 @@ impl OptionsWindow {
         )
         .map(|input| cx.subscribe_in(input, window, Self::input_changed))
         .collect();
+        let paste = PasteInputs::new(&settings.paste_keys, window, cx);
         let popup_transparency = numeric_state(
             u32::from(settings.quick_paste.transparency_percent),
             window,
@@ -339,6 +359,7 @@ impl OptionsWindow {
             theme_directory,
             clip_size,
             capture,
+            paste,
             popup_position,
             popup_transparency,
             scroll: ScrollHandle::new(),
@@ -486,6 +507,7 @@ impl OptionsWindow {
     fn candidate(&self, cx: &App) -> Result<Settings> {
         let lang = self.language.borrow();
         let mut settings = self.draft.clone();
+        self.paste.read_into(&mut settings.paste_keys, &lang, cx)?;
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         settings.slugify_separator = self.slugify_separator.read(cx).value().to_string();
         if settings.max_saved_copies_enabled {
@@ -619,7 +641,7 @@ impl OptionsWindow {
         title: impl Into<SharedString>,
         cx: &Context<Self>,
     ) -> Button {
-        let selected = self.tab == tab;
+        let selected = self.tab == tab || (tab == Tab::General && self.tab == Tab::Advanced);
         dialog_button(id, title, cx)
             .bg(rgb(if selected { 0xffffff } else { 0xe8e8e8 }))
             .border_color(rgb(0xa0a0a0))
@@ -627,6 +649,7 @@ impl OptionsWindow {
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.tab = tab;
                 view.recording = None;
+                view.scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             }))
     }
@@ -638,14 +661,29 @@ impl OptionsWindow {
             .flex_col()
             .gap(px(8.))
             .child(
-                Checkbox::new("start-with-windows")
-                    .small()
-                    .label(lang.start_with_windows())
-                    .checked(self.draft.start_with_windows)
-                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                        view.draft.start_with_windows = *checked;
-                        view.edited(cx);
-                    })),
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Checkbox::new("start-with-windows")
+                            .small()
+                            .label(lang.start_with_windows())
+                            .checked(self.draft.start_with_windows)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                view.draft.start_with_windows = *checked;
+                                view.edited(cx);
+                            })),
+                    )
+                    .child(
+                        dialog_button("advanced", lang.advanced_options(), cx).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.tab = Tab::Advanced;
+                                view.scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -818,6 +856,134 @@ impl OptionsWindow {
                         .on_click(cx.listener(|view, _, window, _| (view.import_legacy)(window))),
                 ),
             )
+    }
+
+    fn render_advanced(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let [copy, cut, paste] = &self.paste.defaults;
+        let columns = |name: String, keys: [String; 3]| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(div().w(px(132.)).child(name))
+                .children(keys.map(|label| div().w(px(90.)).child(label)))
+        };
+        let timings = [
+            lang.activation_delay(),
+            lang.key_down_delay(),
+            lang.clipboard_restore_delay(),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(lang.advanced_options()),
+            )
+            .child(
+                Checkbox::new("elevated-paste")
+                    .small()
+                    .label(lang.elevated_paste())
+                    .checked(self.draft.paste_keys.elevated)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.paste_keys.elevated = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.elevated_paste_hint()),
+            )
+            .children(
+                self.paste
+                    .timings
+                    .iter()
+                    .zip(timings)
+                    .map(|(input, label)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(280.)).child(label))
+                            .child(numeric_input(input, true))
+                    }),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(lang.paste_key_sequences()),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.paste_key_syntax()),
+            )
+            .child(columns(
+                lang.paste_key_executable(),
+                [
+                    lang.copy_buffer_copy(),
+                    lang.copy_buffer_cut(),
+                    lang.copy_buffer_paste(),
+                ],
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().w(px(132.)).child(lang.default_paste_keys()))
+                    .children([copy, cut, paste].map(paste_key_input)),
+            )
+            .children(
+                self.paste
+                    .executables
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(Input::new(&row.name).small().w(px(132.)))
+                            .children(row.keys.each_ref().map(paste_key_input))
+                            .child(
+                                dialog_button(
+                                    "remove-paste-executable",
+                                    lang.remove_paste_executable(),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.paste.executables.remove(index);
+                                        view.edited(cx);
+                                    },
+                                )),
+                            )
+                            .id(("paste-executable", index))
+                    }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.paste_executable_hint()),
+            )
+            .child(div().child(
+                dialog_button("add-paste-executable", lang.add_paste_executable(), cx).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.paste.executables.push(ExecutableInputs::new(
+                            "",
+                            &KeySequences::default(),
+                            window,
+                            cx,
+                        ));
+                        view.edited(cx);
+                    }),
+                ),
+            ))
     }
 
     fn render_capture(&self, cx: &Context<Self>) -> Div {
@@ -1329,6 +1495,7 @@ impl Render for OptionsWindow {
                             .track_scroll(&self.scroll)
                             .child(match self.tab {
                                 Tab::General => self.render_general(cx),
+                                Tab::Advanced => self.render_advanced(cx),
                                 Tab::Capture => self.render_capture(cx),
                                 Tab::QuickPaste => self.render_quick_paste(cx),
                                 Tab::Shortcuts => self.render_shortcuts(window, cx),
@@ -1371,6 +1538,129 @@ impl Render for OptionsWindow {
                     ),
             )
     }
+}
+
+impl PasteInputs {
+    fn new(
+        settings: &PasteKeySettings,
+        window: &mut Window,
+        cx: &mut Context<OptionsWindow>,
+    ) -> Self {
+        let timings = [
+            settings.activation_delay_ms,
+            settings.key_down_delay_ms,
+            settings.clipboard_restore_delay_ms,
+        ]
+        .map(|value| numeric_state(value, window, cx));
+        let defaults = sequence_states(&settings.defaults, window, cx);
+        let subscriptions = timings
+            .iter()
+            .chain(&defaults)
+            .map(|input| cx.subscribe_in(input, window, OptionsWindow::input_changed))
+            .collect();
+        let executables = settings
+            .executables
+            .iter()
+            .map(|entry| ExecutableInputs::new(&entry.executable, &entry.keys, window, cx))
+            .collect();
+        Self {
+            timings,
+            defaults,
+            executables,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn read_into(&self, settings: &mut PasteKeySettings, lang: &Language, cx: &App) -> Result<()> {
+        let [activation, hold, restore] = &self.timings;
+        let delay = |input: &Entity<InputState>, label: String, max| -> Result<u32> {
+            let value = whole_number(&input.read(cx).value(), &label, lang)?;
+            ensure!(value <= max, "{}", lang.capture_delay_error(&label, max));
+            Ok(value)
+        };
+        settings.activation_delay_ms =
+            delay(activation, lang.activation_delay(), MAX_ACTIVATION_DELAY_MS)?;
+        settings.key_down_delay_ms = delay(hold, lang.key_down_delay(), MAX_KEY_DOWN_DELAY_MS)?;
+        settings.clipboard_restore_delay_ms = delay(
+            restore,
+            lang.clipboard_restore_delay(),
+            MAX_RESTORE_DELAY_MS,
+        )?;
+        settings.defaults = read_sequences(&self.defaults, cx);
+        let validate = |keys: &KeySequences, label: &str, allow_blank| -> Result<()> {
+            for (sequence, action) in keys.iter().zip([
+                lang.copy_buffer_copy(),
+                lang.copy_buffer_cut(),
+                lang.copy_buffer_paste(),
+            ]) {
+                ensure!(
+                    (allow_blank && sequence.is_empty()) || parse_sequence(sequence).is_some(),
+                    "{}",
+                    lang.paste_sequence_error(label, &action)
+                );
+            }
+            Ok(())
+        };
+        validate(&settings.defaults, &lang.default_paste_keys(), false)?;
+        settings.executables = self
+            .executables
+            .iter()
+            .map(|row| ExecutableKeys {
+                executable: row.name.read(cx).value().trim().to_owned(),
+                keys: read_sequences(&row.keys, cx),
+            })
+            .collect();
+        for (index, entry) in settings.executables.iter().enumerate() {
+            ensure!(
+                settings.valid_executable(index),
+                "{}",
+                lang.paste_executable_error(index + 1)
+            );
+            validate(&entry.keys, &entry.executable, true)?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutableInputs {
+    fn new(
+        name: &str,
+        sequences: &KeySequences,
+        window: &mut Window,
+        cx: &mut Context<OptionsWindow>,
+    ) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
+        let keys = sequence_states(sequences, window, cx);
+        let subscriptions = std::iter::once(&name)
+            .chain(&keys)
+            .map(|input| cx.subscribe_in(input, window, OptionsWindow::input_changed))
+            .collect();
+        Self {
+            name,
+            keys,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+fn sequence_states(
+    sequences: &KeySequences,
+    window: &mut Window,
+    cx: &mut Context<OptionsWindow>,
+) -> [Entity<InputState>; 3] {
+    [&sequences.copy, &sequences.cut, &sequences.paste]
+        .map(|sequence| cx.new(|cx| InputState::new(window, cx).default_value(sequence.clone())))
+}
+
+fn read_sequences(inputs: &[Entity<InputState>; 3], cx: &App) -> KeySequences {
+    let [copy, cut, paste] = inputs
+        .each_ref()
+        .map(|input| input.read(cx).value().trim().to_owned());
+    KeySequences { copy, cut, paste }
+}
+
+fn paste_key_input(input: &Entity<InputState>) -> Input {
+    Input::new(input).small().w(px(90.))
 }
 
 fn popup_position_choices(

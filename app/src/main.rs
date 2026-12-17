@@ -15,6 +15,8 @@ mod options;
 #[cfg(windows)]
 mod paste;
 #[cfg(windows)]
+mod paste_input;
+#[cfg(windows)]
 mod popup;
 #[cfg(windows)]
 mod preview;
@@ -29,6 +31,9 @@ mod win32;
 
 #[cfg(windows)]
 fn main() {
+    if let Some(success) = paste_input::run_helper() {
+        std::process::exit(if success { 0 } else { 1 });
+    }
     popup::run();
 }
 

@@ -66,6 +66,7 @@ impl Format {
 pub type Formats = BTreeMap<Format, Vec<u8>>;
 
 pub mod paste;
+pub mod paste_keys;
 pub mod rich_text;
 pub mod search;
 mod settings;

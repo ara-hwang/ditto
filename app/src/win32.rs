@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
 use ditto_core::capture::{CaptureFilters, CaptureSettings};
+use ditto_core::paste_keys::{PasteAction, PasteKeySettings};
 use ditto_core::{
     Format, Formats, Hotkey, QuickPasteBounds, QuickPastePosition, QuickPasteSettings,
 };
@@ -43,6 +44,7 @@ use windows::core::{Error, Interface as _, PCWSTR, PWSTR, w};
 
 use crate::language::Language;
 use crate::options::DatabaseAction;
+use crate::paste_input;
 
 const CLASS: PCWSTR = w!("DittoRustClipboardListener");
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
@@ -54,7 +56,6 @@ const CAPTURE_TIMER: usize = 1;
 const CAPTURE_ATTEMPTS: u8 = 10;
 const BUFFER_TIMER: usize = 2;
 const BUFFER_CAPTURE_TIMEOUT: u32 = 1500;
-const BUFFER_RESTORE_DELAY: u32 = 750;
 const COPY_SAVE_TIMER: usize = 3;
 const MANUAL_SAVE_TIMER: usize = 4;
 const SHOW: u32 = 1;
@@ -184,7 +185,7 @@ thread_local! {
     static CAPTURE_QUEUE: RefCell<CaptureQueue> = RefCell::new(CaptureQueue::default());
     static CAPTURE_OPTIONS: RefCell<CaptureSettings> = RefCell::new(CaptureSettings::default());
     static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
-    static COPY_SAVE: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
+    static COPY_SAVE: Cell<Option<(u32, Option<Instant>)>> = const { Cell::new(None) };
     static MANUAL_SAVE: Cell<Option<(u32, u8)>> = const { Cell::new(None) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
@@ -195,6 +196,7 @@ thread_local! {
 pub struct Listener {
     window: HWND,
     instance: HINSTANCE,
+    paste_keys: RefCell<PasteKeySettings>,
 }
 
 impl Listener {
@@ -236,7 +238,11 @@ impl Listener {
                     return Err(error.into());
                 }
             };
-            let listener = Self { window, instance };
+            let listener = Self {
+                window,
+                instance,
+                paste_keys: RefCell::default(),
+            };
             EVENTS.replace(Some(sender));
             TRAY_LABELS.replace(tray.0);
             SHOW_TRAY_ICON.set(false);
@@ -357,22 +363,23 @@ impl Listener {
         request_manual_save(self.window);
     }
 
+    pub fn update_paste_keys(&self, settings: &PasteKeySettings) {
+        self.paste_keys.borrow_mut().clone_from(settings);
+    }
+
     pub fn copy_and_save(&self, target: HWND, lang: &Language) -> Result<()> {
-        ensure!(
-            focus_external(target),
-            "{}",
-            lang.shortcut_target_unavailable()
-        );
+        validate_paste_target(target, lang)?;
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let delay = CAPTURE_OPTIONS.with_borrow(|options| options.copy_and_save_delay_ms);
-        let due = Instant::now() + Duration::from_millis(delay.into());
-        COPY_SAVE.set(Some((sequence, due)));
-        unsafe { SetTimer(Some(self.window), COPY_SAVE_TIMER, delay, None) };
-        if !send_control_key(b'C') {
+        let _ = unsafe { KillTimer(Some(self.window), COPY_SAVE_TIMER) };
+        COPY_SAVE.set(Some((sequence, None)));
+        if let Err(error) = self.send_clipboard_keys(target, PasteAction::Copy, lang) {
             COPY_SAVE.set(None);
-            let _ = unsafe { KillTimer(Some(self.window), COPY_SAVE_TIMER) };
-            bail!("{}", lang.shortcut_input_blocked());
+            return Err(error);
         }
+        let due = Instant::now() + Duration::from_millis(delay.into());
+        COPY_SAVE.set(Some((sequence, Some(due))));
+        unsafe { SetTimer(Some(self.window), COPY_SAVE_TIMER, delay, None) };
         cancel_automatic(self.window);
         Ok(())
     }
@@ -384,11 +391,7 @@ impl Listener {
         cut: bool,
         lang: &Language,
     ) -> Result<()> {
-        ensure!(
-            focus_external(target),
-            "{}",
-            lang.shortcut_target_unavailable()
-        );
+        validate_paste_target(target, lang)?;
         finish_buffer_action(self.window, false);
         let (snapshot, sequence) = {
             let clipboard =
@@ -402,27 +405,31 @@ impl Listener {
             sequence,
             snapshot,
         }));
-        unsafe {
-            SetTimer(
-                Some(self.window),
-                BUFFER_TIMER,
-                BUFFER_CAPTURE_TIMEOUT,
-                None,
-            )
+        let action = if cut {
+            PasteAction::Cut
+        } else {
+            PasteAction::Copy
         };
-        if !send_control_key(if cut { b'X' } else { b'C' }) {
+        if let Err(error) = self.send_clipboard_keys(target, action, lang) {
             finish_buffer_action(self.window, false);
-            bail!("{}", lang.shortcut_input_blocked());
+            return Err(error);
+        }
+        if BUFFER_ACTION.with_borrow(|action| matches!(action, Some(BufferAction::Capture { .. })))
+        {
+            unsafe {
+                SetTimer(
+                    Some(self.window),
+                    BUFFER_TIMER,
+                    BUFFER_CAPTURE_TIMEOUT,
+                    None,
+                )
+            };
         }
         Ok(())
     }
 
     pub fn paste_buffer(&self, target: HWND, clip: &Formats, lang: &Language) -> Result<()> {
-        ensure!(
-            focus_external(target),
-            "{}",
-            lang.shortcut_target_unavailable()
-        );
+        validate_paste_target(target, lang)?;
         finish_buffer_action(self.window, false);
         let (snapshot, result) = {
             let formats = FORMATS
@@ -438,14 +445,19 @@ impl Listener {
             snapshot,
             attempts: CAPTURE_ATTEMPTS,
         }));
-        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|()| {
-            ensure!(send_control_key(b'V'), "{}", lang.shortcut_input_blocked());
-            Ok(())
-        }) {
+        if let Err(error) = result
+            .map_err(anyhow::Error::from)
+            .and_then(|()| self.send_clipboard_keys(target, PasteAction::Paste, lang))
+        {
             finish_buffer_action(self.window, true);
             return Err(error);
         }
-        unsafe { SetTimer(Some(self.window), BUFFER_TIMER, BUFFER_RESTORE_DELAY, None) };
+        let delay = self.paste_keys.borrow().clipboard_restore_delay_ms;
+        if delay == 0 {
+            finish_buffer_action(self.window, true);
+        } else {
+            unsafe { SetTimer(Some(self.window), BUFFER_TIMER, delay, None) };
+        }
         Ok(())
     }
 
@@ -458,56 +470,31 @@ impl Listener {
         Ok(clipboard.write(clip, formats)?)
     }
 
-    pub fn paste(&self, target: HWND, clip: &Formats) -> Result<()> {
-        unsafe {
-            ensure!(
-                !target.is_invalid() && IsWindow(Some(target)).as_bool(),
-                "The previous window is no longer available."
-            );
-            self.copy_clip(clip)?;
+    pub fn paste(&self, target: HWND, clip: &Formats, lang: &Language) -> Result<()> {
+        validate_paste_target(target, lang)?;
+        self.copy_clip(clip)?;
+        self.send_clipboard_keys(target, PasteAction::Paste, lang)
+            .with_context(|| lang.paste_clip_available())
+    }
 
-            ensure!(
-                focus_window(target),
-                "Windows did not restore the previous window. The clip is on the clipboard."
-            );
-        }
-        ensure!(
-            send_control_key(b'V'),
-            "Windows blocked the paste. The clip is on the clipboard."
-        );
-        Ok(())
+    fn send_clipboard_keys(
+        &self,
+        target: HWND,
+        action: PasteAction,
+        lang: &Language,
+    ) -> Result<()> {
+        let settings = self.paste_keys.borrow().clone();
+        paste_input::send(target, action, &settings, lang)
     }
 }
 
-fn focus_external(target: HWND) -> bool {
-    !target.is_invalid() && unsafe { IsWindow(Some(target)).as_bool() } && focus_window(target)
-}
-
-fn send_control_key(letter: u8) -> bool {
-    unsafe {
-        let mut inputs = Vec::with_capacity(12);
-        for modifier in [
-            VK_LSHIFT,
-            VK_RSHIFT,
-            VK_LCONTROL,
-            VK_RCONTROL,
-            VK_LMENU,
-            VK_RMENU,
-            VK_LWIN,
-            VK_RWIN,
-        ] {
-            if GetAsyncKeyState(modifier.0.into()) < 0 {
-                inputs.push(key(modifier, KEYEVENTF_KEYUP));
-            }
-        }
-        inputs.extend([
-            key(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
-            key(VIRTUAL_KEY(letter.into()), KEYBD_EVENT_FLAGS::default()),
-            key(VIRTUAL_KEY(letter.into()), KEYEVENTF_KEYUP),
-            key(VK_CONTROL, KEYEVENTF_KEYUP),
-        ]);
-        SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32
-    }
+fn validate_paste_target(target: HWND, lang: &Language) -> Result<()> {
+    ensure!(
+        !target.is_invalid() && unsafe { IsWindow(Some(target)).as_bool() },
+        "{}",
+        lang.shortcut_target_unavailable()
+    );
+    Ok(())
 }
 
 impl Drop for Listener {
@@ -1021,19 +1008,6 @@ pub fn choose_backup_destination(
     Ok(None)
 }
 
-fn key(key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: key,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
-}
-
 fn send(event: Event) {
     EVENTS.with_borrow(|sender| {
         if let Some(sender) = sender {
@@ -1052,7 +1026,7 @@ fn clipboard_source() -> String {
     }
 }
 
-fn window_executable(window: HWND) -> Option<String> {
+pub(crate) fn window_executable(window: HWND) -> Option<String> {
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(window, Some(&mut pid));
@@ -1260,7 +1234,7 @@ fn finish_manual_save(window: HWND) {
 }
 
 fn finish_copy_and_save(window: HWND) {
-    let Some((sequence, due)) = COPY_SAVE.get() else {
+    let Some((sequence, Some(due))) = COPY_SAVE.get() else {
         return;
     };
     if Instant::now() < due {

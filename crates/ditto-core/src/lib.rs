@@ -17,7 +17,7 @@ const GROUP_SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
     WHERE Main.bIsGroup = 1
 )";
 const PRUNABLE_CLIP: &str = "bIsGroup = 0 AND lParentID <= 0 AND
-    stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL AND retentionProtected = 0";
+    stickyClipOrder IS NULL AND stickyClipGroupOrder IS NULL AND retentionProtected = 0 AND starred = 0";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
@@ -64,6 +64,7 @@ pub type Formats = BTreeMap<Format, Vec<u8>>;
 
 pub mod paste;
 pub mod rich_text;
+pub mod search;
 mod settings;
 
 pub use settings::{Hotkey, HotkeyModifiers, Settings};
@@ -185,6 +186,15 @@ impl History {
         if !has_main_column("retentionProtected")? {
             transaction.execute(
                 "ALTER TABLE Main ADD COLUMN retentionProtected INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_main_column("quickPasteText")? {
+            transaction.execute("ALTER TABLE Main ADD COLUMN quickPasteText TEXT", [])?;
+        }
+        if !has_main_column("starred")? {
+            transaction.execute(
+                "ALTER TABLE Main ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -365,30 +375,7 @@ impl History {
     }
 
     pub fn search_in_group(&self, group_id: i64, query: &str, limit: u32) -> Result<Vec<Clip>> {
-        let sticky = sticky_column(group_id)?;
-        let parent = (group_id != ROOT_GROUP_ID || query.is_empty()).then_some(group_id);
-        let scope = if parent.is_some() {
-            "lParentID = ?3"
-        } else {
-            "?3 IS NULL"
-        };
-        self.0
-            .prepare_cached(&format!(
-                "SELECT lID, mText, thumbnail, bIsGroup, lParentID, {sticky} IS NOT NULL
-                 FROM Main WHERE {scope} AND instr(searchText, ?1) > 0
-                 ORDER BY {sticky} DESC NULLS LAST, bIsGroup ASC, clipOrder DESC LIMIT ?2",
-            ))?
-            .query_map(params![query.to_lowercase(), limit, parent], |row| {
-                Ok(Clip {
-                    id: row.get(0)?,
-                    preview: row.get(1)?,
-                    thumbnail: row.get(2)?,
-                    is_group: row.get(3)?,
-                    parent_id: row.get(4)?,
-                    is_sticky: row.get(5)?,
-                })
-            })?
-            .collect()
+        self.search_rows(group_id, query, limit, None)
     }
 
     pub fn create_group(&mut self, name: &str, parent_id: i64) -> Result<i64> {

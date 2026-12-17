@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use async_channel::Sender;
-use ditto_core::{History, ImportSummary, default_legacy_database};
+use ditto_core::{History, ImportSummary};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 
@@ -11,6 +11,7 @@ use crate::win32::{self, Event};
 
 pub fn offer_on_first_run(
     directory: &Path,
+    source: Option<PathBuf>,
     history: &History,
     sender: Sender<Event>,
     cx: &mut App,
@@ -19,7 +20,7 @@ pub fn offer_on_first_run(
     if marker.try_exists()? || !history.is_empty()? {
         return Ok(());
     }
-    if let Some(path) = default_legacy_database() {
+    if let Some(path) = source {
         cx.spawn(async move |cx| {
             let window = cx.update(|cx| {
                 let bounds = Bounds::centered(None, size(px(420.), px(200.)), cx);

@@ -39,6 +39,18 @@ Run `target\release\ditto.exe`. The app starts in the system tray.
 3. Type to search recent clips, use **↑ / ↓** to select one, then press **Enter** to paste into the previous window. **Esc** closes the popup without pasting.
 4. To stop recording clipboard changes, choose **Quit Ditto** from the tray icon.
 
+In Quick Paste, open the **Search** menu to choose which fields to search
+(description, full text, or Quick Paste text), choose **Contains Text**,
+**Wildcard**, or **Regular Expression**, and filter to starred clips.
+Wildcard searches support `*`, `_` (one character), quoted phrases, and
+`AND`, `OR`, and `NOT`. Prefix a query with `/f ` for full text or
+`/q ` for Quick Paste text. Right-click a clip to star it or set its Quick Paste text.
+
+For **portable mode**, put `ditto.exe` in a writable folder and create an
+extensionless file named `portable` beside it before launching. Ditto creates
+`settings.json`, `history.sqlite3`, and any automatic backups in that folder
+instead of `%LOCALAPPDATA%\DittoRust`. Quit Ditto before moving the folder.
+
 In **Options → General → Theme**, choose **Follow Windows theme**, **(Ditto)**, or
 one of the original Ditto themes. **Apply** updates Quick Paste without restarting.
 To use another original Ditto theme, click **Open Themes Folder**, copy its

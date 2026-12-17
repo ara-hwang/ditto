@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
+use ditto_core::search::SearchMode;
 use ditto_core::{Clip, Format, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
@@ -79,8 +80,9 @@ impl OptionsState {
         )?)
     }
 
-    fn apply(&self, settings: Settings) -> Result<()> {
+    fn apply(&self, mut settings: Settings) -> Result<()> {
         let previous = self.settings.borrow().clone();
+        settings.search = previous.search;
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
@@ -131,12 +133,18 @@ impl OptionsState {
 }
 
 fn start(cx: &mut App) -> Result<()> {
-    let directory =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
-            .join("DittoRust");
+    let (directory, portable) = crate::data_directory::resolve(&std::env::current_exe()?, || {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    })
+    .context("Could not resolve the Ditto data folder")?;
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
     let path = directory.join("settings.json");
     let settings = Settings::load(&path).context("Could not load Ditto settings")?;
+    if portable && !path.try_exists()? {
+        settings
+            .save(&path)
+            .context("Could not create portable Ditto settings")?;
+    }
     let themes = Themes::new(directory.join("Themes"));
     let (dark, accent) = win32::theme_preferences();
     let palette = themes
@@ -167,9 +175,19 @@ fn start(cx: &mut App) -> Result<()> {
         eprintln!("Could not back up clipboard history: {error}");
     }
     state.prune().context("Could not prune clipboard history")?;
-    if let Err(error) =
-        legacy_import::offer_on_first_run(&directory, &state.history.borrow(), sender.clone(), cx)
-    {
+    let legacy_database = if portable {
+        let path = directory.join("Ditto.db");
+        path.is_file().then_some(path)
+    } else {
+        default_legacy_database()
+    };
+    if let Err(error) = legacy_import::offer_on_first_run(
+        &directory,
+        legacy_database,
+        &state.history.borrow(),
+        sender.clone(),
+        cx,
+    ) {
         win32::report_startup_error(&error.context("Could not check for a legacy Ditto database"));
     }
     let background = cx.background_executor().clone();
@@ -263,8 +281,9 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::ChooseLegacyDatabase(owner) => {
-                    let default = default_legacy_database();
-                    match win32::choose_legacy_database(owner, default.as_deref().and_then(|path| path.parent())) {
+                    let default = (!portable).then(default_legacy_database).flatten();
+                    let folder = if portable { Some(directory.as_path()) } else { default.as_deref().and_then(Path::parent) };
+                    match win32::choose_legacy_database(owner, folder) {
                         Ok(Some(path)) => {
                             let _ = sender.try_send(Event::ImportLegacyDatabase(path, Some(owner)));
                         }
@@ -310,10 +329,7 @@ fn start(cx: &mut App) -> Result<()> {
                         continue;
                     }
 
-                    let history = state.history.clone();
-                    let listener = state.listener.clone();
-                    let settings = state.settings.clone();
-                    let palette = state.palette.clone();
+                    let popup_state = state.clone();
                     let events = sender.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
@@ -328,7 +344,7 @@ fn start(cx: &mut App) -> Result<()> {
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title("Ditto Quick Paste");
                             cx.new(|cx| {
-                                QuickPaste::new(history, listener, settings, palette, (target, events), window, cx)
+                                QuickPaste::new(&popup_state, (target, events), window, cx)
                             })
                         })
                     });
@@ -479,6 +495,8 @@ struct QuickPaste {
     all_loaded: bool,
     list_focus: FocusHandle,
     settings: Rc<RefCell<Settings>>,
+    settings_path: PathBuf,
+    starred_only: bool,
     scroll: ScrollHandle,
     current_group: Option<Group>,
     panel: Panel,
@@ -492,6 +510,7 @@ struct QuickPaste {
 
 enum Panel {
     Closed,
+    Search,
     Context {
         id: Option<i64>,
         position: Point<Pixels>,
@@ -511,6 +530,16 @@ enum Panel {
 enum GroupEdit {
     Create,
     Rename(i64),
+    QuickPasteText(i64),
+}
+
+#[derive(Clone, Copy)]
+enum SearchAction {
+    Description,
+    FullText,
+    QuickPaste,
+    Mode(SearchMode),
+    Starred,
 }
 
 #[derive(Clone, Copy)]
@@ -520,6 +549,7 @@ enum MenuAction {
     SpecialPaste,
     BackToContext,
     Sticky(i64),
+    Star(i64),
     Move(i64),
     Edit(GroupEdit),
     Delete(i64),
@@ -554,10 +584,7 @@ impl From<Clip> for HistoryRow {
 
 impl QuickPaste {
     fn new(
-        history: Rc<RefCell<History>>,
-        listener: Rc<Listener>,
-        settings: Rc<RefCell<Settings>>,
-        palette: Rc<Cell<Palette>>,
+        state: &OptionsState,
         (target, events): (HWND, async_channel::Sender<Event>),
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -590,9 +617,9 @@ impl QuickPaste {
         })
         .detach();
         let mut view = Self {
-            history,
-            listener,
-            palette,
+            history: state.history.clone(),
+            listener: state.listener.clone(),
+            palette: state.palette.clone(),
             target,
             events,
             input,
@@ -600,7 +627,9 @@ impl QuickPaste {
             selection: Selection::default(),
             all_loaded: false,
             list_focus: cx.focus_handle(),
-            settings,
+            settings: state.settings.clone(),
+            settings_path: state.path.clone(),
+            starred_only: false,
             scroll: ScrollHandle::new(),
             current_group: None,
             panel: Panel::Closed,
@@ -627,18 +656,14 @@ impl QuickPaste {
         };
         let previous = self.row_ids();
         let query = self.input.read(cx).value();
-        match self
-            .history
-            .borrow()
-            .search_in_group(self.group_id(), &query, limit)
-        {
+        match self.matching_rows(&query, limit) {
             Ok(rows) => {
                 self.rows = rows.into_iter().map(HistoryRow::from).collect();
                 self.error = None;
             }
             Err(error) => {
                 self.rows.clear();
-                self.error = Some(format!("Could not read clipboard history: {error}"));
+                self.error = Some(format!("Could not search clipboard history: {error}"));
             }
         }
         self.selection.refresh(&previous, &self.row_ids(), reset);
@@ -648,6 +673,53 @@ impl QuickPaste {
             self.scroll.scroll_to_item(self.selection.cursor);
         }
         cx.notify();
+    }
+
+    fn matching_rows(&self, query: &str, limit: u32) -> Result<Vec<Clip>> {
+        Ok(self.history.borrow().quick_paste_search(
+            self.group_id(),
+            query,
+            self.settings.borrow().search,
+            self.starred_only,
+            limit,
+        )?)
+    }
+
+    fn literal_search(&self, cx: &App, description_only: bool) -> String {
+        let query = self.input.read(cx).value();
+        let (targets, query) = self.settings.borrow().search.targets(&query);
+        if targets.mode == SearchMode::Contains
+            && (targets.description || (!description_only && targets.full_text))
+        {
+            query.to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+
+    fn change_search(&mut self, action: SearchAction, cx: &mut Context<Self>) {
+        if matches!(action, SearchAction::Starred) {
+            self.starred_only = !self.starred_only;
+        } else {
+            let mut settings = self.settings.borrow().clone();
+            match action {
+                SearchAction::Description => {
+                    settings.search.description = !settings.search.description
+                }
+                SearchAction::FullText => settings.search.full_text = !settings.search.full_text,
+                SearchAction::QuickPaste => {
+                    settings.search.quick_paste = !settings.search.quick_paste
+                }
+                SearchAction::Mode(mode) => settings.search.mode = mode,
+                SearchAction::Starred => unreachable!(),
+            }
+            if let Err(error) = settings.save(&self.settings_path) {
+                self.show_error(format!("Could not save search settings: {error}"), cx);
+                return;
+            }
+            self.settings.replace(settings);
+        }
+        self.refresh(true, cx);
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
@@ -750,10 +822,7 @@ impl QuickPaste {
 
     fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value();
-        let result = self
-            .history
-            .borrow()
-            .search_in_group(self.group_id(), &query, u32::MAX);
+        let result = self.matching_rows(&query, u32::MAX);
         match result {
             Ok(rows) => {
                 self.all_loaded = true;
@@ -967,7 +1036,7 @@ impl QuickPaste {
             };
         let anchor = window.bounds().origin
             + point(px(0.), row_y.clamp(px(0.), window.viewport_size().height));
-        let query = self.input.read(cx).value().to_lowercase();
+        let query = self.literal_search(cx, false);
         self.opening_description = true;
         let task = DescriptionWindow::open(
             content,
@@ -1081,6 +1150,7 @@ impl QuickPaste {
             Ok(None) if id != ROOT_GROUP_ID => self.show_error("The group no longer exists.", cx),
             Ok(group) => {
                 self.current_group = group;
+                self.starred_only = false;
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.close_panel(window, cx);
@@ -1091,8 +1161,10 @@ impl QuickPaste {
     }
 
     fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.panel, Panel::Search) {
+            self.error = None;
+        }
         self.panel = Panel::Closed;
-        self.error = None;
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1162,10 +1234,25 @@ impl QuickPaste {
                     }
                 }
             }
+            GroupEdit::QuickPasteText(id) => {
+                let result = self.history.borrow().clip_search_metadata(id);
+                match result {
+                    Ok(Some((_, text))) => text.unwrap_or_default(),
+                    Ok(None) => return self.show_error("The clip no longer exists.", cx),
+                    Err(error) => {
+                        return self
+                            .show_error(format!("Could not read Quick Paste text: {error}"), cx);
+                    }
+                }
+            }
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Group name")
+                .placeholder(if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                    "Quick Paste Text"
+                } else {
+                    "Group name"
+                })
                 .default_value(name)
         });
         window.focus(&input.read(cx).focus_handle(cx), cx);
@@ -1180,7 +1267,7 @@ impl QuickPaste {
         };
         let name = input.read(cx).value();
         let name = name.trim();
-        if name.is_empty() {
+        if name.is_empty() && !matches!(edit, GroupEdit::QuickPasteText(_)) {
             self.show_error("Enter a group name.", cx);
             return;
         }
@@ -1192,6 +1279,11 @@ impl QuickPaste {
                 .create_group(name, self.group_id())
                 .map(|_| true),
             GroupEdit::Rename(id) => self.history.borrow_mut().rename_group(id, name),
+            GroupEdit::QuickPasteText(id) => self
+                .history
+                .borrow()
+                .set_quick_paste_text(id, name)
+                .map(|_| true),
         };
         match result {
             Ok(true) => {
@@ -1205,7 +1297,14 @@ impl QuickPaste {
                 self.refresh(false, cx);
             }
             Ok(false) => self.show_error("The group no longer exists.", cx),
-            Err(error) => self.show_error(format!("Could not save group: {error}"), cx),
+            Err(error) => {
+                let what = if matches!(edit, GroupEdit::QuickPasteText(_)) {
+                    "Quick Paste text"
+                } else {
+                    "group"
+                };
+                self.show_error(format!("Could not save {what}: {error}"), cx);
+            }
         }
     }
 
@@ -1249,6 +1348,15 @@ impl QuickPaste {
             MenuAction::Paste(mode) => self.paste_selection(mode, window, cx),
             MenuAction::SpecialPaste | MenuAction::BackToContext => unreachable!(),
             MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
+            MenuAction::Star(id) => {
+                let result = self.history.borrow().toggle_starred(id);
+                match result {
+                    Ok(()) => self.refresh(false, cx),
+                    Err(error) => {
+                        self.show_error(format!("Could not change starred status: {error}"), cx)
+                    }
+                }
+            }
             MenuAction::Move(id) => self.show_groups(Some(id), cx),
             MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
             MenuAction::Delete(id) => self.delete_group(id, window, cx),
@@ -1265,6 +1373,102 @@ impl QuickPaste {
             special: false,
         };
         cx.notify();
+    }
+
+    fn search_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.palette.get();
+        let options = self.settings.borrow().search;
+        let choices = [
+            (
+                "Search Description",
+                options.description,
+                SearchAction::Description,
+            ),
+            (
+                "Search Full Text",
+                options.full_text,
+                SearchAction::FullText,
+            ),
+            (
+                "Search Quick Paste",
+                options.quick_paste,
+                SearchAction::QuickPaste,
+            ),
+            (
+                "Contains Text Search",
+                options.mode == SearchMode::Contains,
+                SearchAction::Mode(SearchMode::Contains),
+            ),
+            (
+                "Regular Expression Search",
+                options.mode == SearchMode::Regex,
+                SearchAction::Mode(SearchMode::Regex),
+            ),
+            (
+                "Wildcard Search",
+                options.mode == SearchMode::Wildcard,
+                SearchAction::Mode(SearchMode::Wildcard),
+            ),
+            (
+                "Show Starred Clips",
+                self.starred_only,
+                SearchAction::Starred,
+            ),
+        ];
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("dismiss-search-menu")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| view.close_panel(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("search-menu")
+                    .absolute()
+                    .right(px(32.))
+                    .bottom(px(32.))
+                    .w(px(218.))
+                    .p_1()
+                    .occlude()
+                    .bg(rgb(theme.main_bg))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .shadow_md()
+                    .children(choices.into_iter().enumerate().map(
+                        |(index, (label, checked, action))| {
+                            div()
+                                .when(index == 3 || index == 6, |item| {
+                                    item.mt_1()
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(rgb(theme.border))
+                                })
+                                .child(
+                                    button(theme, ("search-option", index), "")
+                                        .w_full()
+                                        .justify_start()
+                                        .gap_1()
+                                        .child(div().w(px(16.)).child(if checked {
+                                            "✓"
+                                        } else {
+                                            ""
+                                        }))
+                                        .child(label)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.change_search(action, cx)
+                                        })),
+                                )
+                        },
+                    )),
+            )
     }
 
     fn context_menu(
@@ -1295,6 +1499,13 @@ impl QuickPaste {
             ]
         } else if let Some(row) = row {
             let id = row.id;
+            let starred = self
+                .history
+                .borrow()
+                .clip_search_metadata(id)
+                .ok()
+                .flatten()
+                .is_some_and(|(starred, _)| starred);
             vec![
                 ("Paste", MenuAction::Paste(PasteMode::Normal)),
                 ("View Full Description", MenuAction::Description(id)),
@@ -1306,6 +1517,14 @@ impl QuickPaste {
                         "Make Top Sticky Clip"
                     },
                     MenuAction::Sticky(id),
+                ),
+                (
+                    if starred { "Unstar Clip" } else { "Star Clip" },
+                    MenuAction::Star(id),
+                ),
+                (
+                    "Quick Paste Text...",
+                    MenuAction::Edit(GroupEdit::QuickPasteText(id)),
                 ),
                 ("Move to Group", MenuAction::Move(id)),
                 ("New Group...", MenuAction::Edit(GroupEdit::Create)),
@@ -1555,6 +1774,7 @@ impl QuickPaste {
                     match edit {
                         GroupEdit::Create => "Create",
                         GroupEdit::Rename(_) => "Rename",
+                        GroupEdit::QuickPasteText(_) => "Save",
                     },
                 )
                 .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
@@ -1648,7 +1868,8 @@ pub(crate) fn search_ranges(text: &str, lowercase_query: &str) -> Vec<std::ops::
 impl Render for QuickPaste {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.palette.get();
-        let query = self.input.read(cx).value().to_lowercase();
+        let has_query = !self.input.read(cx).value().trim().is_empty();
+        let query = self.literal_search(cx, true);
         let search_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let active = window.is_window_active()
             && !matches!(self.panel, Panel::Groups { .. } | Panel::Name { .. });
@@ -1679,8 +1900,10 @@ impl Render for QuickPaste {
                 }),
             )
             .when(self.rows.is_empty(), |list| {
-                list.child(div().p_2().child(if !query.is_empty() {
+                list.child(div().p_2().child(if has_query {
                     "No search results."
+                } else if self.starred_only {
+                    "There are no starred clips."
                 } else if self.current_group.is_some() {
                     "This group is empty."
                 } else {
@@ -1886,8 +2109,32 @@ impl Render for QuickPaste {
                                 .appearance(false)
                                 .cleanable(true),
                         ),
+                    )
+                    .child(
+                        button(theme, "search-options", "▾")
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .when(
+                                matches!(self.panel, Panel::Search) || self.starred_only,
+                                |button| {
+                                    button
+                                        .bg(rgb(theme.selected_bg))
+                                        .text_color(rgb(theme.selected_text))
+                                },
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if matches!(view.panel, Panel::Search) {
+                                    view.close_panel(window, cx);
+                                } else if !view.editing() {
+                                    view.panel = Panel::Search;
+                                    cx.notify();
+                                }
+                            })),
                     ),
             )
+            .when(matches!(self.panel, Panel::Search), |body| {
+                body.child(self.search_menu(cx))
+            })
             .children(match &self.panel {
                 Panel::Context {
                     id,

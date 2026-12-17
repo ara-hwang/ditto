@@ -253,13 +253,14 @@ fn dispatch_shortcut(
     group: i64,
     action: ShortcutAction,
 ) -> Result<()> {
-    let lang = state.language.borrow();
     if action == ShortcutAction::SaveCurrent {
-        return state.listener.save_current(&lang);
+        state.listener.save_current();
+        return Ok(());
     }
     if target.is_invalid() {
         return Ok(());
     }
+    let lang = state.language.borrow();
     let (clip, buffer, move_to_top) = match action {
         ShortcutAction::Show | ShortcutAction::SaveCurrent => return Ok(()),
         ShortcutAction::CopyAndSave => return state.listener.copy_and_save(target, &lang),
@@ -569,12 +570,9 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::SaveCurrent => {
-                    let lang = state.language.borrow();
-                    if let Err(error) = state.listener.save_current(&lang) {
-                        win32::report_message(None, &lang.shortcut_action_error(&error), true);
-                    }
+                    state.listener.save_current();
                 }
-                Event::CopySaveFailed => {
+                Event::ManualSaveFailed => {
                     let lang = state.language.borrow();
                     win32::report_message(
                         None,

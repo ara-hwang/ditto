@@ -45,6 +45,7 @@ const BUFFER_TIMER: usize = 2;
 const BUFFER_CAPTURE_TIMEOUT: u32 = 1500;
 const BUFFER_RESTORE_DELAY: u32 = 750;
 const COPY_SAVE_TIMER: usize = 3;
+const MANUAL_SAVE_TIMER: usize = 4;
 const SHOW: u32 = 1;
 const QUIT: u32 = 2;
 const OPTIONS: u32 = 3;
@@ -60,7 +61,7 @@ pub enum Event {
     OpenOptions,
     ToggleCapture,
     SaveCurrent,
-    CopySaveFailed,
+    ManualSaveFailed,
     HistoryChanged,
     ChooseLegacyDatabase(HWND),
     ImportLegacyDatabase(PathBuf, Option<HWND>),
@@ -172,6 +173,7 @@ thread_local! {
     static CAPTURE_OPTIONS: RefCell<CaptureSettings> = RefCell::new(CaptureSettings::default());
     static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
     static COPY_SAVE: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
+    static MANUAL_SAVE: Cell<Option<(u32, u8)>> = const { Cell::new(None) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
     static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
@@ -325,8 +327,8 @@ impl Listener {
         Ok(())
     }
 
-    pub fn save_current(&self, lang: &Language) -> Result<()> {
-        save_current(self.window).with_context(|| lang.shortcut_clipboard_busy())
+    pub fn save_current(&self) {
+        request_manual_save(self.window);
     }
 
     pub fn copy_and_save(&self, target: HWND, lang: &Language) -> Result<()> {
@@ -489,7 +491,9 @@ impl Drop for Listener {
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.window));
             let _ = KillTimer(Some(self.window), CAPTURE_TIMER);
             let _ = KillTimer(Some(self.window), COPY_SAVE_TIMER);
+            let _ = KillTimer(Some(self.window), MANUAL_SAVE_TIMER);
             COPY_SAVE.set(None);
+            MANUAL_SAVE.set(None);
             CAPTURE_QUEUE.with_borrow_mut(|queue| *queue = CaptureQueue::default());
             finish_buffer_action(self.window, false);
             let _ = RemoveClipboardFormatListener(self.window);
@@ -811,6 +815,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp.0 == CAPTURE_TIMER => capture(window),
         WM_TIMER if wp.0 == BUFFER_TIMER => finish_buffer_action(window, true),
         WM_TIMER if wp.0 == COPY_SAVE_TIMER => finish_copy_and_save(window),
+        WM_TIMER if wp.0 == MANUAL_SAVE_TIMER => finish_manual_save(window),
         WM_HOTKEY => {
             if let Some((_, hotkey, action)) = REGISTERED_HOTKEYS
                 .with_borrow(|keys| keys.iter().find(|(id, _, _)| wp.0 == *id as usize).copied())
@@ -850,7 +855,12 @@ fn clipboard_changed(window: HWND) {
     }
     let buffer_pending = is_buffer_capture(sequence);
     if !buffer_pending {
-        if !CAPTURE_QUEUE.with_borrow(|queue| queue.connected) || COPY_SAVE.get().is_some() {
+        if !CAPTURE_QUEUE.with_borrow(|queue| queue.connected)
+            || COPY_SAVE.get().is_some()
+            || MANUAL_SAVE
+                .get()
+                .is_some_and(|(pending, _)| pending == sequence)
+        {
             LAST_CAPTURE.set(Some(sequence));
             return;
         }
@@ -955,11 +965,31 @@ fn emit_clipboard(window: HWND, clipboard: &Clipboard, source: &str) {
     }
 }
 
-fn save_current(window: HWND) -> windows::core::Result<()> {
-    let clipboard = Clipboard::open(window)?;
+fn request_manual_save(window: HWND) {
     cancel_automatic(window);
-    emit_clipboard(window, &clipboard, "");
-    Ok(())
+    MANUAL_SAVE.set(Some((
+        unsafe { GetClipboardSequenceNumber() },
+        CAPTURE_ATTEMPTS,
+    )));
+    finish_manual_save(window);
+}
+
+fn finish_manual_save(window: HWND) {
+    let _ = unsafe { KillTimer(Some(window), MANUAL_SAVE_TIMER) };
+    let Some((sequence, retries)) = MANUAL_SAVE.take() else {
+        return;
+    };
+    match Clipboard::open(window) {
+        Ok(clipboard) if unsafe { GetClipboardSequenceNumber() } == sequence => {
+            emit_clipboard(window, &clipboard, "");
+        }
+        Ok(_) => {}
+        Err(_) if retries > 0 => {
+            MANUAL_SAVE.set(Some((sequence, retries - 1)));
+            unsafe { SetTimer(Some(window), MANUAL_SAVE_TIMER, 35, None) };
+        }
+        Err(_) => send(Event::ManualSaveFailed),
+    }
 }
 
 fn finish_copy_and_save(window: HWND) {
@@ -971,8 +1001,8 @@ fn finish_copy_and_save(window: HWND) {
     }
     let _ = unsafe { KillTimer(Some(window), COPY_SAVE_TIMER) };
     COPY_SAVE.set(None);
-    if unsafe { GetClipboardSequenceNumber() } != sequence && save_current(window).is_err() {
-        send(Event::CopySaveFailed);
+    if unsafe { GetClipboardSequenceNumber() } != sequence {
+        request_manual_save(window);
     }
 }
 

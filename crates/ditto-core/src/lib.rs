@@ -60,6 +60,7 @@ impl Format {
 
 pub type Formats = BTreeMap<Format, Vec<u8>>;
 
+pub mod paste;
 mod settings;
 
 pub use settings::{Hotkey, HotkeyModifiers, Settings};
@@ -447,6 +448,18 @@ impl History {
     pub fn formats(&self, id: i64) -> Result<Formats> {
         load_formats(&self.0, id)
     }
+
+    pub fn bump_pasted_clips(&mut self, ids: &[i64]) -> Result<()> {
+        let transaction = self.0.transaction()?;
+        for id in ids {
+            transaction.execute(
+                "UPDATE Main SET clipOrder = (SELECT MAX(clipOrder) + 1 FROM Main)
+                 WHERE lID = ?1 AND bIsGroup = 0",
+                [id],
+            )?;
+        }
+        transaction.commit()
+    }
 }
 
 fn sticky_column(group_id: i64) -> Result<&'static str> {
@@ -520,6 +533,29 @@ fn save_formats(connection: &Connection, id: i64, formats: &Formats) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_clips_move_to_the_front_in_selection_order_without_moving_groups() -> Result<()> {
+        let mut history = History::initialize(Connection::open_in_memory()?)?;
+        history.capture("old")?;
+        history.capture("middle")?;
+        history.capture("new")?;
+        let group = history.create_group("group", ROOT_GROUP_ID)?;
+        let rows = history.search("", 10)?;
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.is_group)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        history.bump_pasted_clips(&[ids[1], group, ids[2]])?;
+        let rows = history.search("", 10)?;
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [ids[2], ids[1], ids[0], group]
+        );
+        Ok(())
+    }
 
     #[test]
     fn migrates_rich_formats_history_to_group_schema_without_losing_data() -> Result<()> {

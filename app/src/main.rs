@@ -5,9 +5,13 @@ mod legacy_import;
 #[cfg(windows)]
 mod options;
 #[cfg(windows)]
+mod paste;
+#[cfg(windows)]
 mod popup;
 #[cfg(windows)]
 mod preview;
+#[cfg(windows)]
+mod selection;
 #[cfg(windows)]
 mod win32;
 

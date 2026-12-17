@@ -23,35 +23,7 @@ pub fn description(formats: &Formats) -> String {
 }
 
 fn describe_files(data: &[u8]) -> Option<String> {
-    let offset = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    let wide = data.get(16..20)? != [0; 4];
-    if offset < 20 {
-        return None;
-    }
-    let files = data.get(offset..)?;
-    let paths: Vec<_> = if wide {
-        let units: Vec<_> = files
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        units
-            .split(|&unit| unit == 0)
-            .take_while(|path| !path.is_empty())
-            .take(5)
-            .map(String::from_utf16_lossy)
-            .collect()
-    } else {
-        files
-            .split(|&byte| byte == 0)
-            .take_while(|path| !path.is_empty())
-            .take(5)
-            .filter_map(decode_ansi_path)
-            .collect()
-    };
-    let mut paths = paths.into_iter().peekable();
+    let mut paths = file_paths(data)?.into_iter().take(5).peekable();
     let first = paths.next()?;
     let mut description = if paths.peek().is_some() {
         String::from("Copied Files - ")
@@ -66,6 +38,35 @@ fn describe_files(data: &[u8]) -> Option<String> {
         description.push('\n');
     }
     Some(description)
+}
+
+pub fn file_paths(data: &[u8]) -> Option<Vec<String>> {
+    let offset = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let wide = data.get(16..20)? != [0; 4];
+    if offset < 20 {
+        return None;
+    }
+    let files = data.get(offset..)?;
+    Some(if wide {
+        let units: Vec<_> = files
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        units
+            .split(|&unit| unit == 0)
+            .take_while(|path| !path.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    } else {
+        files
+            .split(|&byte| byte == 0)
+            .take_while(|path| !path.is_empty())
+            .filter_map(decode_ansi_path)
+            .collect()
+    })
 }
 
 fn decode_ansi_path(bytes: &[u8]) -> Option<String> {
@@ -101,10 +102,20 @@ fn decode_ansi(bytes: &[u8], code_page: u32) -> Option<String> {
 }
 
 pub fn thumbnail(formats: &Formats) -> Option<Vec<u8>> {
+    let image = clipboard_image(formats)?;
+    let mut output = Cursor::new(Vec::new());
+    image
+        .thumbnail(128, 64)
+        .write_to(&mut output, ImageFormat::Png)
+        .ok()?;
+    Some(output.into_inner())
+}
+
+pub fn clipboard_image(formats: &Formats) -> Option<DynamicImage> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    let image = formats
+    formats
         .get(&Format::Dib)
         .and_then(|bytes| {
             let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes)).ok()?;
@@ -115,13 +126,7 @@ pub fn thumbnail(formats: &Formats) -> Option<Vec<u8>> {
             let bytes = formats.get(&Format::Png)?;
             let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits.clone()).ok()?;
             decode(decoder, &limits)
-        })?;
-    let mut output = Cursor::new(Vec::new());
-    image
-        .thumbnail(128, 64)
-        .write_to(&mut output, ImageFormat::Png)
-        .ok()?;
-    Some(output.into_inner())
+        })
 }
 
 fn decode(decoder: impl ImageDecoder, limits: &Limits) -> Option<DynamicImage> {

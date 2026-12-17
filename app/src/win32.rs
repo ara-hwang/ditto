@@ -153,12 +153,27 @@ impl Listener {
                 focus_window(target),
                 "Windows did not restore the previous window. The clip is on the clipboard."
             );
-            let inputs = [
+            let mut inputs = Vec::with_capacity(12);
+            for modifier in [
+                VK_LSHIFT,
+                VK_RSHIFT,
+                VK_LCONTROL,
+                VK_RCONTROL,
+                VK_LMENU,
+                VK_RMENU,
+                VK_LWIN,
+                VK_RWIN,
+            ] {
+                if GetAsyncKeyState(modifier.0.into()) < 0 {
+                    inputs.push(key(modifier, KEYEVENTF_KEYUP));
+                }
+            }
+            inputs.extend([
                 key(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
                 key(VIRTUAL_KEY(b'V'.into()), KEYBD_EVENT_FLAGS::default()),
                 key(VIRTUAL_KEY(b'V'.into()), KEYEVENTF_KEYUP),
                 key(VK_CONTROL, KEYEVENTF_KEYUP),
-            ];
+            ]);
             ensure!(
                 SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32,
                 "Windows blocked the paste. The clip is on the clipboard."

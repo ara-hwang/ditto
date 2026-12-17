@@ -21,12 +21,13 @@ pub struct OptionsWindow {
     tab: Tab,
     maximum: Entity<InputState>,
     expiration: Entity<InputState>,
+    separator: Entity<InputState>,
     shortcut_focus: FocusHandle,
     recording: bool,
     status: Option<(String, bool)>,
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl OptionsWindow {
@@ -39,8 +40,12 @@ impl OptionsWindow {
     ) -> Self {
         let maximum = numeric_state(settings.max_saved_copies, window, cx);
         let expiration = numeric_state(settings.expire_after_days, window, cx);
+        let separator = cx.new(|cx| {
+            InputState::new(window, cx).default_value(settings.multi_paste_separator.clone())
+        });
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
+        let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
         let shortcut_focus = cx.focus_handle().tab_stop(true);
         let shortcut_blur = cx.on_blur(&shortcut_focus, window, |view, _, cx| {
             view.recording = false;
@@ -58,12 +63,19 @@ impl OptionsWindow {
             tab: Tab::General,
             maximum,
             expiration,
+            separator,
             shortcut_focus,
             recording: false,
             status: None,
             apply_settings: Box::new(apply_settings),
             import_legacy: Box::new(import_legacy),
-            _subscriptions: [maximum_edits, expiration_edits, shortcut_blur, keys],
+            _subscriptions: [
+                maximum_edits,
+                expiration_edits,
+                separator_edits,
+                shortcut_blur,
+                keys,
+            ],
         }
     }
 
@@ -151,7 +163,8 @@ impl OptionsWindow {
     }
 
     fn candidate(&self, cx: &App) -> Result<Settings> {
-        let mut settings = self.draft;
+        let mut settings = self.draft.clone();
+        settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         if settings.max_saved_copies_enabled {
             settings.max_saved_copies =
                 whole_number(&self.maximum.read(cx).value(), "Maximum saved copies")?;
@@ -170,7 +183,7 @@ impl OptionsWindow {
     fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.recording = false;
         let result = self.candidate(cx).and_then(|settings| {
-            (self.apply_settings)(settings)?;
+            (self.apply_settings)(settings.clone())?;
             Ok(settings)
         });
         match result {
@@ -263,6 +276,28 @@ impl OptionsWindow {
                         self.draft.expire_after_enabled,
                     ))
                     .child("Days"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(236.))
+                            .child("Multi-paste clip separator ([LF] = line feed)"),
+                    )
+                    .child(Input::new(&self.separator).small().w(px(116.))),
+            )
+            .child(
+                Checkbox::new("multi-paste-reverse")
+                    .small()
+                    .label("Multi-paste in reverse order")
+                    .checked(self.draft.multi_paste_reverse)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.multi_paste_reverse = *checked;
+                        view.edited(cx);
+                    })),
             )
             .child(
                 div().pt_2().child(

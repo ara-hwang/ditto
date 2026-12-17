@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use ditto_core::paste::TextTransform;
 use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
@@ -14,6 +15,8 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
 use crate::options::OptionsWindow;
+use crate::paste::{self, PasteMode};
+use crate::selection::Selection;
 use crate::win32::{self, Event, Listener};
 use crate::{legacy_import, preview};
 
@@ -48,7 +51,7 @@ pub fn run() {
 }
 
 struct OptionsState {
-    settings: Cell<Settings>,
+    settings: Rc<RefCell<Settings>>,
     path: PathBuf,
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
@@ -56,7 +59,7 @@ struct OptionsState {
 
 impl OptionsState {
     fn prune(&self) -> Result<()> {
-        let settings = self.settings.get();
+        let settings = self.settings.borrow();
         self.history.borrow_mut().prune(
             settings
                 .max_saved_copies_enabled
@@ -69,7 +72,7 @@ impl OptionsState {
     }
 
     fn apply(&self, settings: Settings) -> Result<()> {
-        let previous = self.settings.get();
+        let previous = self.settings.borrow().clone();
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
         self.listener.update_hotkey(settings.hotkey)?;
         if startup_changed
@@ -93,7 +96,7 @@ impl OptionsState {
             };
             return self.restore_hotkey(previous, error);
         }
-        self.settings.set(settings);
+        self.settings.replace(settings);
         self.prune()
             .context("Settings saved, but could not prune clipboard history")
     }
@@ -122,7 +125,7 @@ fn start(cx: &mut App) -> Result<()> {
     let (sender, receiver) = async_channel::unbounded();
     let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
     let state = Rc::new(OptionsState {
-        settings: Cell::new(settings),
+        settings: Rc::new(RefCell::new(settings)),
         path,
         history,
         listener,
@@ -216,6 +219,7 @@ fn start(cx: &mut App) -> Result<()> {
 
                     let history = state.history.clone();
                     let listener = state.listener.clone();
+                    let settings = state.settings.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
@@ -228,7 +232,9 @@ fn start(cx: &mut App) -> Result<()> {
                         };
                         gpui_kit::open_window(options, cx, move |window, cx| {
                             window.set_window_title("Ditto Quick Paste");
-                            cx.new(|cx| QuickPaste::new(history, listener, target, window, cx))
+                            cx.new(|cx| {
+                                QuickPaste::new(history, listener, settings, target, window, cx)
+                            })
                         })
                     });
                     match task.await {
@@ -258,6 +264,7 @@ fn start(cx: &mut App) -> Result<()> {
                     }
 
                     let state = state.clone();
+                    let settings = state.settings.borrow().clone();
                     let sender = sender.clone();
                     let import_sender = sender.clone();
                     let task = cx.update(|cx| {
@@ -273,7 +280,7 @@ fn start(cx: &mut App) -> Result<()> {
                             window.set_window_title("Ditto Options");
                             cx.new(|cx| {
                                 OptionsWindow::new(
-                                    state.settings.get(),
+                                    settings,
                                     move |settings| {
                                         state.apply(settings)?;
                                         let _ = sender.try_send(Event::HistoryChanged);
@@ -334,7 +341,10 @@ struct QuickPaste {
     target: HWND,
     input: Entity<InputState>,
     rows: Vec<HistoryRow>,
-    selected: usize,
+    selection: Selection,
+    all_loaded: bool,
+    list_focus: FocusHandle,
+    settings: Rc<RefCell<Settings>>,
     scroll: ScrollHandle,
     current_group: Option<Group>,
     panel: Panel,
@@ -348,6 +358,7 @@ enum Panel {
     Context {
         id: i64,
         position: Point<Pixels>,
+        special: bool,
     },
     Groups {
         moving: Option<i64>,
@@ -368,6 +379,9 @@ enum GroupEdit {
 #[derive(Clone, Copy)]
 enum MenuAction {
     Activate(i64),
+    Paste(PasteMode),
+    SpecialPaste,
+    BackToContext,
     Sticky(i64),
     Move(i64),
     Edit(GroupEdit),
@@ -402,6 +416,7 @@ impl QuickPaste {
     fn new(
         history: Rc<RefCell<History>>,
         listener: Rc<Listener>,
+        settings: Rc<RefCell<Settings>>,
         target: HWND,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -425,7 +440,10 @@ impl QuickPaste {
             target,
             input,
             rows: Vec::new(),
-            selected: 0,
+            selection: Selection::default(),
+            all_loaded: false,
+            list_focus: cx.focus_handle(),
+            settings,
             scroll: ScrollHandle::new(),
             current_group: None,
             panel: Panel::Closed,
@@ -439,21 +457,22 @@ impl QuickPaste {
     }
 
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {
-        let selected_id = self.rows.get(self.selected).map(|row| row.id);
+        if reset {
+            self.all_loaded = false;
+        }
+        let limit = if self.all_loaded {
+            u32::MAX
+        } else {
+            MATCH_LIMIT
+        };
+        let previous = self.row_ids();
         let query = self.input.read(cx).value();
         match self
             .history
             .borrow()
-            .search_in_group(self.group_id(), &query, MATCH_LIMIT)
+            .search_in_group(self.group_id(), &query, limit)
         {
             Ok(rows) => {
-                self.selected = if reset {
-                    0
-                } else {
-                    rows.iter()
-                        .position(|clip| Some(clip.id) == selected_id)
-                        .unwrap_or(0)
-                };
                 self.rows = rows.into_iter().map(HistoryRow::from).collect();
                 self.error = None;
             }
@@ -462,45 +481,79 @@ impl QuickPaste {
                 self.error = Some(format!("Could not read clipboard history: {error}"));
             }
         }
+        self.selection.refresh(&previous, &self.row_ids(), reset);
         if reset {
             self.scroll.set_offset(point(px(0.), px(0.)));
         } else {
-            self.scroll.scroll_to_item(self.selected);
+            self.scroll.scroll_to_item(self.selection.cursor);
         }
         cx.notify();
     }
 
     fn key_down(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if key.modifiers.alt || key.modifiers.platform || key.modifiers.shift {
+        if key.modifiers.alt || key.modifiers.platform {
             return;
         }
-        let editing = matches!(self.panel, Panel::Name { .. });
-        match (key.modifiers.control, key.key.as_str()) {
-            (true, "g") if !editing => self.toggle_groups(cx),
-            (true, "p") if !editing => {
+        let editing = self.editing();
+        let cursor = self.selection.cursor;
+        match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
+            (true, false, "g") if !editing => self.toggle_groups(cx),
+            (true, false, "p") if !editing => {
                 if let Some(id) = self.selected_id() {
                     self.toggle_sticky(id, cx);
                 }
             }
-            (false, "escape") if !matches!(self.panel, Panel::Closed) => {
+            (true, false, "a")
+                if !editing
+                    && (self.list_focus.is_focused(window)
+                        || self.input.read(cx).value().is_empty()) =>
+            {
+                self.select_all(window, cx);
+            }
+            (false, false, "escape")
+                if matches!(self.panel, Panel::Context { special: true, .. }) =>
+            {
+                if let Panel::Context { special, .. } = &mut self.panel {
+                    *special = false;
+                }
+                cx.notify();
+            }
+            (false, false, "escape") if !matches!(self.panel, Panel::Closed) => {
                 self.close_panel(window, cx)
             }
-            (false, "escape") => {
+            (false, false, "escape") => {
                 if let Some(group) = &self.current_group {
                     self.browse(group.parent_id, window, cx);
                 } else {
                     window.remove_window();
                 }
             }
-            (false, "up") if !editing => self.select(self.selected.saturating_sub(1), cx),
-            (false, "down") if !editing => self.select(
-                (self.selected + 1).min(self.rows.len().saturating_sub(1)),
+            (false, shift, "up") if !editing => {
+                self.select(cursor.saturating_sub(1), false, shift, cx)
+            }
+            (false, shift, "down") if !editing => self.select(
+                (cursor + 1).min(self.rows.len().saturating_sub(1)),
+                false,
+                shift,
                 cx,
             ),
-            (false, "enter") if editing => self.submit_name(window, cx),
-            (false, "enter") => {
+            (false, true, "home") if !editing => self.select(0, false, true, cx),
+            (false, true, "end") if !editing => {
+                self.select(self.rows.len().saturating_sub(1), false, true, cx)
+            }
+            (false, false, "enter") if editing => self.submit_name(window, cx),
+            (false, shift, "enter") if !editing => self.paste_selection(
+                if shift {
+                    PasteMode::Text(TextTransform::Plain)
+                } else {
+                    PasteMode::Normal
+                },
+                window,
+                cx,
+            ),
+            (false, false, "menu") | (false, true, "f10") if !editing => {
                 if let Some(id) = self.selected_id() {
-                    self.activate(id, window, cx);
+                    self.open_context(id, point(px(24.), px(30.)), cx);
                 }
             }
             _ => return,
@@ -509,14 +562,46 @@ impl QuickPaste {
         window.prevent_default();
     }
 
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.selected = index;
+    fn editing(&self) -> bool {
+        matches!(self.panel, Panel::Name { .. })
+    }
+
+    fn row_ids(&self) -> Vec<i64> {
+        self.rows.iter().map(|row| row.id).collect()
+    }
+
+    fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value();
+        let result = self
+            .history
+            .borrow()
+            .search_in_group(self.group_id(), &query, u32::MAX);
+        match result {
+            Ok(rows) => {
+                self.all_loaded = true;
+                self.rows = rows.into_iter().map(HistoryRow::from).collect();
+                self.selection.select_all(self.row_ids());
+                window.focus(&self.list_focus, cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.show_error(format!("Could not select clipboard history: {error}"), cx)
+            }
+        }
+    }
+
+    fn select(&mut self, index: usize, control: bool, shift: bool, cx: &mut Context<Self>) {
+        self.selection
+            .update(&self.row_ids(), index, control, shift);
         self.scroll.scroll_to_item(index);
         cx.notify();
     }
 
     fn selected_id(&self) -> Option<i64> {
-        self.rows.get(self.selected).map(|row| row.id)
+        self.rows
+            .get(self.selection.cursor)
+            .filter(|row| self.selection.contains(row.id))
+            .map(|row| row.id)
     }
 
     fn group_id(&self) -> i64 {
@@ -525,26 +610,53 @@ impl QuickPaste {
             .map_or(ROOT_GROUP_ID, |group| group.id)
     }
 
-    fn activate(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        match self.rows.iter().find(|row| row.id == id) {
-            Some(row) if row.is_group => self.browse(id, window, cx),
-            Some(_) => self.paste(id, window, cx),
-            None => self.show_error("The selected item no longer exists.", cx),
+    fn paste_selection(&mut self, mode: PasteMode, window: &mut Window, cx: &mut Context<Self>) {
+        let mut selected = self
+            .rows
+            .iter()
+            .filter(|row| self.selection.contains(row.id));
+        if let Some(row) = selected.next()
+            && row.is_group
+            && selected.next().is_none()
+        {
+            if mode == PasteMode::Normal {
+                self.browse(row.id, window, cx);
+            }
+            return;
         }
-    }
-
-    fn paste(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self
-            .history
-            .borrow()
-            .formats(id)
-            .context("Could not read the selected clip")
-            .and_then(|formats| {
-                anyhow::ensure!(!formats.is_empty(), "The selected clip no longer exists.");
-                self.listener.paste(self.target, &formats)
-            });
+        let ids: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| !row.is_group && self.selection.contains(row.id))
+            .map(|row| row.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let result = (|| {
+            let clips = {
+                let history = self.history.borrow();
+                ids.iter()
+                    .map(|&id| history.formats(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .context("Could not read the selected clips")?
+            };
+            let formats = paste::prepare(clips, mode, &self.settings.borrow())?;
+            anyhow::ensure!(
+                !formats.is_empty(),
+                "The selected clips have no data for this paste mode."
+            );
+            self.listener.paste(self.target, &formats)
+        })();
         match result {
-            Ok(()) => window.remove_window(),
+            Ok(()) => {
+                if mode != PasteMode::KeepOrder
+                    && let Err(error) = self.history.borrow_mut().bump_pasted_clips(&ids)
+                {
+                    eprintln!("Could not update clip order: {error}");
+                }
+                window.remove_window();
+            }
             Err(error) => self.show_error(format!("{error:#}"), cx),
         }
     }
@@ -717,11 +829,20 @@ impl QuickPaste {
     }
 
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, MenuAction::SpecialPaste | MenuAction::BackToContext) {
+            if let Panel::Context { special, .. } = &mut self.panel {
+                *special = matches!(action, MenuAction::SpecialPaste);
+                cx.notify();
+            }
+            return;
+        }
         if !matches!(action, MenuAction::Delete(_)) {
             self.close_panel(window, cx);
         }
         match action {
-            MenuAction::Activate(id) => self.activate(id, window, cx),
+            MenuAction::Activate(id) => self.browse(id, window, cx),
+            MenuAction::Paste(mode) => self.paste_selection(mode, window, cx),
+            MenuAction::SpecialPaste | MenuAction::BackToContext => unreachable!(),
             MenuAction::Sticky(id) => self.toggle_sticky(id, cx),
             MenuAction::Move(id) => self.show_groups(Some(id), cx),
             MenuAction::Edit(edit) => self.edit_group(edit, window, cx),
@@ -729,15 +850,33 @@ impl QuickPaste {
         }
     }
 
+    fn open_context(&mut self, id: i64, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.panel = Panel::Context {
+            id,
+            position,
+            special: false,
+        };
+        cx.notify();
+    }
+
     fn context_menu(
         &self,
         id: i64,
         position: Point<Pixels>,
+        special: bool,
         viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let row = self.rows.iter().find(|row| row.id == id)?;
-        let actions = if row.is_group {
+        let actions = if special {
+            std::iter::once(("‹ Special Paste", MenuAction::BackToContext))
+                .chain(
+                    PasteMode::SPECIAL
+                        .iter()
+                        .map(|&(label, mode)| (label, MenuAction::Paste(mode))),
+                )
+                .collect()
+        } else if row.is_group {
             vec![
                 ("Open Group", MenuAction::Activate(id)),
                 ("Rename Group...", MenuAction::Edit(GroupEdit::Rename(id))),
@@ -745,7 +884,8 @@ impl QuickPaste {
             ]
         } else {
             vec![
-                ("Paste", MenuAction::Activate(id)),
+                ("Paste", MenuAction::Paste(PasteMode::Normal)),
+                ("Special Paste  ›", MenuAction::SpecialPaste),
                 (
                     if row.is_sticky {
                         "Remove Sticky Setting"
@@ -758,8 +898,8 @@ impl QuickPaste {
                 ("New Group...", MenuAction::Edit(GroupEdit::Create)),
             ]
         };
-        let width = px(174.);
-        let height = px(24. * actions.len() as f32 + 2.);
+        let width = px(if special { 237. } else { 179. });
+        let height = px(24. * actions.len() as f32 + 2.).min(viewport.height - px(6.));
         Some(
             div()
                 .absolute()
@@ -781,7 +921,11 @@ impl QuickPaste {
                 )
                 .child(
                     div()
-                        .id("context-menu")
+                        .id(if special {
+                            "special-paste-menu"
+                        } else {
+                            "context-menu"
+                        })
                         .absolute()
                         .left(position.x.min(viewport.width - width - px(26.)).max(px(0.)))
                         .top(
@@ -791,6 +935,8 @@ impl QuickPaste {
                                 .max(px(0.)),
                         )
                         .w(width)
+                        .max_h(height)
+                        .overflow_y_scroll()
                         .bg(rgb(0xffffff))
                         .border_1()
                         .border_color(rgb(0xaaaaaa))
@@ -802,6 +948,19 @@ impl QuickPaste {
                                     .w_full()
                                     .justify_start()
                                     .rounded_none()
+                                    .when(
+                                        special && matches!(index, 2 | 11 | 15 | 17 | 18 | 21),
+                                        |button| button.border_t_1().border_color(rgb(0xd7d7d7)),
+                                    )
+                                    .when(
+                                        matches!(
+                                            action,
+                                            MenuAction::Paste(PasteMode::Text(
+                                                TextTransform::Plain
+                                            ))
+                                        ),
+                                        |button| button.justify_between().child("Shift+Enter"),
+                                    )
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.menu_action(action, window, cx)
                                     }))
@@ -1019,6 +1178,7 @@ impl Render for QuickPaste {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let history = div()
             .id("clipboard-history")
+            .track_focus(&self.list_focus)
             .flex_1()
             .min_h_0()
             .bg(rgb(0xffffff))
@@ -1043,7 +1203,7 @@ impl Render for QuickPaste {
                     .id(("clip", id as u64))
                     .flex()
                     .h(px(36.))
-                    .bg(rgb(if index == self.selected {
+                    .bg(rgb(if self.selection.contains(id) {
                         0xcccccc
                     } else if index % 2 == 0 {
                         0xffffff
@@ -1051,22 +1211,25 @@ impl Render for QuickPaste {
                         0xf3f3f3
                     }))
                     .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                        if !matches!(view.panel, Panel::Name { .. }) {
-                            view.select(index, cx);
-                            if event.click_count() == 2 {
-                                view.activate(id, window, cx);
+                        if !view.editing() {
+                            window.focus(&view.list_focus, cx);
+                            let mods = event.modifiers();
+                            if event.click_count() == 2 && !mods.control && !mods.shift {
+                                view.paste_selection(PasteMode::Normal, window, cx);
+                            } else {
+                                view.select(index, mods.control, mods.shift, cx);
                             }
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                            if !matches!(view.panel, Panel::Name { .. }) {
-                                view.select(index, cx);
-                                view.panel = Panel::Context {
-                                    id,
-                                    position: event.position,
-                                };
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            if !view.editing() {
+                                window.focus(&view.list_focus, cx);
+                                if !view.selection.contains(id) {
+                                    view.select(index, false, false, cx);
+                                }
+                                view.open_context(id, event.position, cx);
                             }
                         }),
                     )
@@ -1185,7 +1348,7 @@ impl Render for QuickPaste {
                                 |button| button.bg(rgb(0xcccccc)),
                             )
                             .on_click(cx.listener(|view, _, _, cx| {
-                                if !matches!(view.panel, Panel::Name { .. }) {
+                                if !view.editing() {
                                     view.toggle_groups(cx);
                                 }
                             })),
@@ -1203,9 +1366,11 @@ impl Render for QuickPaste {
                     ),
             )
             .children(match &self.panel {
-                Panel::Context { id, position } => {
-                    self.context_menu(*id, *position, window.viewport_size(), cx)
-                }
+                Panel::Context {
+                    id,
+                    position,
+                    special,
+                } => self.context_menu(*id, *position, *special, window.viewport_size(), cx),
                 _ => None,
             })
             .children(match &self.panel {

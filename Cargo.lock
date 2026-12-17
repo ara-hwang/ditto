@@ -1250,6 +1250,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "image",
+ "rand 0.10.5",
  "raw-window-handle",
  "windows 0.101.0",
 ]

@@ -5,6 +5,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::paste::{DEFAULT_REVERSE, DEFAULT_SEPARATOR};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HotkeyModifiers {
     pub ctrl: bool,
@@ -102,7 +104,7 @@ impl fmt::Display for Hotkey {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub hotkey: Hotkey,
@@ -111,6 +113,8 @@ pub struct Settings {
     pub max_saved_copies: u32,
     pub expire_after_enabled: bool,
     pub expire_after_days: u32,
+    pub multi_paste_separator: String,
+    pub multi_paste_reverse: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +126,8 @@ impl Default for Settings {
             max_saved_copies: 500,
             expire_after_enabled: false,
             expire_after_days: 5,
+            multi_paste_separator: DEFAULT_SEPARATOR.into(),
+            multi_paste_reverse: DEFAULT_REVERSE,
         }
     }
 }
@@ -180,6 +186,8 @@ mod tests {
         assert_eq!(settings.max_saved_copies, 500);
         assert!(!settings.expire_after_enabled);
         assert_eq!(settings.expire_after_days, 5);
+        assert_eq!(settings.multi_paste_separator, "[LF]");
+        assert!(settings.multi_paste_reverse);
         Ok(())
     }
 
@@ -202,10 +210,24 @@ mod tests {
             max_saved_copies: 12,
             expire_after_enabled: true,
             expire_after_days: 2,
+            multi_paste_separator: " | [lf] ".into(),
+            multi_paste_reverse: false,
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);
         assert_eq!(settings.hotkey.to_string(), "Ctrl+Shift+V");
+        Ok(())
+    }
+
+    #[test]
+    fn settings_from_before_multi_paste_keep_the_original_defaults() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        fs::write(&path, br#"{"start_with_windows":true}"#)?;
+        let settings = Settings::load(&path)?;
+        assert!(settings.start_with_windows);
+        assert_eq!(settings.multi_paste_separator, "[LF]");
+        assert!(settings.multi_paste_reverse);
         Ok(())
     }
 

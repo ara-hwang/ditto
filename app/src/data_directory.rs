@@ -1,6 +1,41 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub fn database_path(directory: &Path, configured: Option<&str>) -> PathBuf {
+    database_path_with(directory, configured, |name| std::env::var(name).ok())
+}
+
+fn database_path_with(
+    directory: &Path,
+    configured: Option<&str>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    let Some(path) = configured.map(str::trim).filter(|path| !path.is_empty()) else {
+        return directory.join("history.sqlite3");
+    };
+    let mut expanded = String::new();
+    let mut remaining = path;
+    while let Some((prefix, after_percent)) = remaining.split_once('%') {
+        expanded.push_str(prefix);
+        if let Some((name, rest)) = after_percent.split_once('%') {
+            if let Some(value) = (!name.is_empty()).then(|| variable(name)).flatten() {
+                expanded.push_str(&value);
+            } else {
+                expanded.push('%');
+                expanded.push_str(name);
+                expanded.push('%');
+            }
+            remaining = rest;
+        } else {
+            expanded.push('%');
+            remaining = after_percent;
+            break;
+        }
+    }
+    expanded.push_str(remaining);
+    directory.join(expanded)
+}
+
 pub fn resolve(
     exe: &Path,
     local_app_data: impl FnOnce() -> Option<PathBuf>,
@@ -21,6 +56,32 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_paths_expand_windows_variables_and_default_when_blank() {
+        let directory = Path::new("data");
+        for configured in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                database_path_with(directory, configured, |_| None),
+                directory.join("history.sqlite3")
+            );
+        }
+        let path =
+            database_path_with(
+                directory,
+                Some(r"%LocalAppData%\%DB%\history.db"),
+                |key| match key {
+                    "LocalAppData" => Some(r"C:\User Data".into()),
+                    "DB" => Some("Ditto".into()),
+                    _ => None,
+                },
+            );
+        assert_eq!(path, Path::new(r"C:\User Data\Ditto\history.db"));
+        assert_eq!(
+            database_path_with(directory, Some("unknown%MISSING%-100%"), |_| None),
+            directory.join("unknown%MISSING%-100%")
+        );
+    }
 
     #[test]
     fn portable_marker_uses_executable_folder_without_appdata() -> io::Result<()> {

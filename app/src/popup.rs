@@ -24,11 +24,14 @@ use windows::Win32::Foundation::HWND;
 use crate::clip_editor::{ClipEditor, Draft};
 use crate::description_window::DescriptionWindow;
 use crate::language::{Language, Languages};
-use crate::options::{DatabaseAction, OptionsWindow, shortcut_field, shortcut_from_key};
+use crate::options::{
+    DatabaseAction, OptionsWindow, database_path_row, dialog_button, shortcut_field,
+    shortcut_from_key,
+};
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
-use crate::win32::{self, Event, Listener, ShortcutAction, TrayLabels};
+use crate::win32::{self, Event, GroupCaptureTarget, Listener, ShortcutAction, TrayLabels};
 use crate::{legacy_import, preview};
 
 const MATCH_LIMIT: u32 = 50;
@@ -69,8 +72,11 @@ struct OptionsState {
     languages: Languages,
     language: Rc<RefCell<Language>>,
     path: PathBuf,
+    directory: PathBuf,
     backup_directory: PathBuf,
+    history_path: RefCell<PathBuf>,
     history: Rc<RefCell<History>>,
+    database_generation: Rc<Cell<u64>>,
     listener: Rc<Listener>,
 }
 
@@ -106,6 +112,13 @@ impl OptionsState {
         prune_history(&mut self.history.borrow_mut(), &self.settings.borrow())
     }
 
+    fn database_changed(&self, history: History) {
+        self.history.replace(history);
+        self.settings.borrow_mut().last_toggled_group = None;
+        self.database_generation
+            .set(self.database_generation.get().wrapping_add(1));
+    }
+
     fn apply(&self, mut settings: Settings) -> Result<()> {
         let previous = self.settings.borrow().clone();
         settings.search = previous.search;
@@ -115,8 +128,26 @@ impl OptionsState {
         let (dark, accent) = win32::theme_preferences();
         let palette = self.themes.load(settings.theme.as_deref(), dark, accent)?;
         let language = self.languages.load(settings.language.as_deref())?;
+        let path = if settings.database_path != previous.database_path {
+            crate::data_directory::database_path(&self.directory, settings.database_path.as_deref())
+        } else {
+            self.history_path.borrow().clone()
+        };
+        let next_history = if path != *self.history_path.borrow() {
+            settings.last_toggled_group = None;
+            Some(
+                History::open_working_database(&path)
+                    .with_context(|| language.database_open_error(&path))?,
+            )
+        } else {
+            None
+        };
         let startup_changed = settings.start_with_windows != previous.start_with_windows;
-        self.update_hotkeys(&settings, &language)?;
+        if let Some(history) = &next_history {
+            update_hotkeys(&self.listener, history, &settings, &language)?;
+        } else {
+            self.update_hotkeys(&settings, &language)?;
+        }
         if startup_changed
             && let Err(error) = win32::set_start_with_windows(settings.start_with_windows)
         {
@@ -139,6 +170,10 @@ impl OptionsState {
             return self.restore_hotkey(previous, error);
         }
         let enable_backups = settings.automatic_backups && !previous.automatic_backups;
+        if let Some(history) = next_history {
+            self.history_path.replace(path);
+            self.database_changed(history);
+        }
         self.listener.update_capture_settings(&settings.capture);
         self.listener.update_paste_keys(&settings.paste_keys);
         let tray = (settings.quick_paste.show_tray_icon, settings.hotkey);
@@ -320,9 +355,14 @@ fn dispatch_shortcut(
             if target.is_invalid() || state.history.borrow().group(id)?.is_none() {
                 return Ok(());
             }
-            return state
-                .listener
-                .copy_and_save_to_group(target, Some(id), &lang);
+            return state.listener.copy_and_save_to_group(
+                target,
+                Some(GroupCaptureTarget {
+                    id,
+                    database_generation: state.database_generation.get(),
+                }),
+                &lang,
+            );
         }
         ShortcutAction::Copy(slot) | ShortcutAction::Cut(slot) => {
             if target.is_invalid() {
@@ -375,6 +415,17 @@ fn dispatch_shortcut(
     Ok(())
 }
 
+struct Startup {
+    directory: PathBuf,
+    portable: bool,
+    path: PathBuf,
+    settings: Settings,
+    themes: Themes,
+    palette: Palette,
+    languages: Languages,
+    language: Language,
+}
+
 fn start(cx: &mut App) -> Result<()> {
     let (directory, portable) = crate::data_directory::resolve(&std::env::current_exe()?, || {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -395,10 +446,240 @@ fn start(cx: &mut App) -> Result<()> {
         .unwrap_or_default();
     let languages = Languages::new(directory.join("Language"));
     let language = languages.load_or_default(settings.language.as_deref());
-    let history_path = directory.join("history.sqlite3");
-    let history = Rc::new(RefCell::new(
-        History::open(&history_path).context("Could not open Ditto history")?,
-    ));
+    let history_path =
+        crate::data_directory::database_path(&directory, settings.database_path.as_deref());
+    let startup = Startup {
+        directory,
+        portable,
+        path,
+        settings,
+        themes,
+        palette,
+        languages,
+        language,
+    };
+    match History::open_working_database(&history_path) {
+        Ok(history) => start_with_history(startup, history_path, history, cx),
+        Err(error) => {
+            DatabaseRecovery::open(startup, history_path, error, cx);
+            Ok(())
+        }
+    }
+}
+
+struct DatabaseRecovery {
+    startup: Option<Startup>,
+    configured_path: Option<String>,
+    path: PathBuf,
+    error: String,
+    input: Entity<InputState>,
+}
+
+impl DatabaseRecovery {
+    fn open(startup: Startup, path: PathBuf, error: std::io::Error, cx: &mut App) {
+        let bounds = Bounds::centered(None, size(px(550.), px(325.)), cx);
+        let task = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                is_minimizable: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title(&startup.language.database_recovery());
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    true
+                });
+                cx.new(|cx| {
+                    let configured_path = startup.settings.database_path.clone();
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .default_value(configured_path.clone().unwrap_or_default())
+                    });
+                    Self {
+                        startup: Some(startup),
+                        configured_path,
+                        path,
+                        error: error.to_string(),
+                        input,
+                    }
+                })
+            },
+        );
+        cx.spawn(async move |cx| match task.await {
+            Ok((handle, _)) => {
+                if let Ok(Some(owner)) = handle.update(cx, |_, window, _| native_window(window)) {
+                    win32::focus_window(owner);
+                }
+            }
+            Err(error) => {
+                win32::report_startup_error(&error);
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = &self.startup else { return };
+        let value = self.input.read(cx).value();
+        self.configured_path = match value.trim() {
+            "" => None,
+            path => Some(path.to_owned()),
+        };
+        self.path = crate::data_directory::database_path(
+            &startup.directory,
+            self.configured_path.as_deref(),
+        );
+        self.retry(window, cx);
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = &mut self.startup else {
+            return;
+        };
+        let history = match History::open_working_database(&self.path) {
+            Ok(history) => history,
+            Err(error) => {
+                self.error = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        if startup.settings.database_path != self.configured_path {
+            let mut settings = startup.settings.clone();
+            settings.database_path.clone_from(&self.configured_path);
+            settings.last_toggled_group = None;
+            if let Err(error) = settings.save(&startup.path) {
+                self.error = format!("{}: {error}", startup.language.database_path_save_error());
+                cx.notify();
+                return;
+            }
+            startup.settings = settings;
+        }
+        let Some(startup) = self.startup.take() else {
+            return;
+        };
+        window.remove_window();
+        if let Err(error) = start_with_history(startup, self.path.clone(), history, cx) {
+            win32::report_startup_error(&error);
+            cx.quit();
+        }
+    }
+
+    fn confirm_restore(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = &self.startup else { return };
+        let lang = startup.language.clone();
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .centered()
+                .title(lang.restore_backup())
+                .description(lang.restore_database_prompt())
+                .ok_text(lang.ok())
+                .cancel_text(lang.cancel())
+                .on_ok(move |_, window, cx| {
+                    let view = view.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |view, cx| view.restore(window, cx));
+                    });
+                    true
+                })
+        });
+    }
+
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(startup), Some(owner)) = (&self.startup, native_window(window)) else {
+            return;
+        };
+        let language = &startup.language;
+        let result = pick_restore_backup(owner, &startup.directory, language).and_then(|backup| {
+            let Some(backup) = backup else {
+                return Ok(false);
+            };
+            restore_backup(&self.path, &backup, language)?;
+            Ok(true)
+        });
+        match result {
+            Ok(true) => self.retry(window, cx),
+            Ok(false) => {}
+            Err(error) => {
+                self.error = format!("{error:#}");
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for DatabaseRecovery {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div().id("database-recovery");
+        let Some(startup) = &self.startup else {
+            return root;
+        };
+        let lang = &startup.language;
+        root.size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(0xf5f5f5))
+            .text_color(rgb(0x202020))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(lang.database_open_error(&self.path)),
+            )
+            .child(div().text_sm().child(self.error.clone()))
+            .child(lang.database_path())
+            .child(database_path_row(&self.input, &startup.directory, lang, cx))
+            .child(div().text_sm().child(lang.database_path_hint()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        dialog_button("retry-database", lang.database_retry(), cx)
+                            .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx))),
+                    )
+                    .child(
+                        dialog_button("choose-database", lang.choose_working_database(), cx)
+                            .on_click(cx.listener(|view, _, window, cx| view.choose(window, cx))),
+                    )
+                    .child(
+                        dialog_button("restore-backup", lang.restore_backup(), cx).on_click(
+                            cx.listener(|view, _, window, cx| view.confirm_restore(window, cx)),
+                        ),
+                    )
+                    .child(
+                        dialog_button("exit-recovery", lang.database_exit(), cx)
+                            .on_click(|_, _, cx| cx.quit()),
+                    ),
+            )
+    }
+}
+
+fn start_with_history(
+    startup: Startup,
+    history_path: PathBuf,
+    history: History,
+    cx: &mut App,
+) -> Result<()> {
+    let Startup {
+        directory,
+        portable,
+        path,
+        settings,
+        themes,
+        palette,
+        languages,
+        language,
+    } = startup;
     let (sender, receiver) = async_channel::unbounded();
     let listener = Rc::new(Listener::new(
         sender.clone(),
@@ -416,8 +697,11 @@ fn start(cx: &mut App) -> Result<()> {
         languages,
         language: Rc::new(RefCell::new(language)),
         path,
+        directory: directory.clone(),
         backup_directory: directory.join("Backups"),
-        history,
+        history_path: RefCell::new(history_path),
+        history: Rc::new(RefCell::new(history)),
+        database_generation: Rc::new(Cell::new(0)),
         listener,
     });
     if let Err(error) = state.update_hotkeys(&state.settings.borrow(), &state.language.borrow()) {
@@ -468,6 +752,9 @@ fn start(cx: &mut App) -> Result<()> {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
+            if matches!(&event, Event::GroupCapture(group, _) if group.database_generation != state.database_generation.get()) {
+                continue;
+            }
             if let Event::Clipboard(formats) | Event::BufferCapture(_, formats) | Event::GroupCapture(_, formats) = &event
                 && state.settings.borrow().allows_clip(formats)
             {
@@ -485,7 +772,7 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                     result
                 } else if let Event::GroupCapture(group, _) = &event {
-                    state.history.borrow_mut().capture_into_group(*group, formats, &description, thumbnail.as_deref())
+                    state.history.borrow_mut().capture_into_group(group.id, formats, &description, thumbnail.as_deref())
                 } else {
                     state.history.borrow_mut().capture_with_policy(
                         formats,
@@ -529,10 +816,28 @@ fn start(cx: &mut App) -> Result<()> {
             {
                 continue;
             }
+            if let Event::Hotkey(_, hotkey, action) = event {
+                let entry = match action {
+                    ShortcutAction::Clip(id) => Some((id, false)),
+                    ShortcutAction::MoveToGroup(id) => Some((id, true)),
+                    _ => None,
+                };
+                if let Some((id, move_to_group)) = entry {
+                    match state.history.borrow().entry_shortcut(id, move_to_group) {
+                        Ok(Some(shortcut)) if shortcut == (ClipShortcut { hotkey, global: true }) => {}
+                        Ok(_) => continue,
+                        Err(error) => {
+                            let message = state.language.borrow().shortcut_action_error(&error);
+                            win32::report_message(None, &message, true);
+                            continue;
+                        }
+                    }
+                }
+            }
             match event {
                 Event::AutomaticMaintenance => {
                     if state.settings.borrow().automatic_backups {
-                        let path = history_path.clone();
+                        let path = state.history_path.borrow().clone();
                         let directory = state.backup_directory.clone();
                         let result = background
                             .spawn(async move {
@@ -554,6 +859,82 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::DatabaseMaintenance(action, owner) => {
+                    if matches!(action, DatabaseAction::Restore) {
+                        let lang = state.language.borrow().clone();
+                        let backup = match pick_restore_backup(owner, &state.directory, &lang) {
+                            Ok(Some(path)) => path,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                win32::report_message(Some(owner), &format!("{error:#}"), true);
+                                continue;
+                            }
+                        };
+                        let placeholder = match History::open(":memory:") {
+                            Ok(history) => history,
+                            Err(error) => {
+                                win32::report_message(
+                                    Some(owner),
+                                    &format!("{}: {error}", lang.database_restore_error()),
+                                    true,
+                                );
+                                continue;
+                            }
+                        };
+                        let path = state.history_path.borrow().clone();
+                        drop(state.history.replace(placeholder));
+                        let result = restore_backup(&path, &backup, &lang);
+                        let reopened = std::fs::metadata(&path)
+                            .and_then(|_| History::open_working_database(&path));
+                        match reopened {
+                            Ok(history) if result.is_ok() => {
+                                let forget_group = state.settings.borrow().last_toggled_group.is_some();
+                                state.database_changed(history);
+                                if forget_group && let Err(error) = state.settings.borrow().save(&state.path) {
+                                    win32::report_message(Some(owner), &lang.err_save_last_group(&error), true);
+                                }
+                                let _ = sender.try_send(Event::HistoryChanged);
+                                if let Err(error) =
+                                    state.update_hotkeys(&state.settings.borrow(), &lang)
+                                {
+                                    let fallback = state.listener.update_hotkeys(
+                                        &configured_hotkeys(&state.settings.borrow()),
+                                        &lang,
+                                    );
+                                    let message = match fallback {
+                                        Ok(()) => lang.shortcut_action_error(&error),
+                                        Err(fallback) => format!(
+                                            "{}\n{fallback:#}",
+                                            lang.shortcut_action_error(&error)
+                                        ),
+                                    };
+                                    win32::report_message(Some(owner), &message, true);
+                                }
+                                win32::report_message(
+                                    Some(owner),
+                                    &lang.database_restored(),
+                                    false,
+                                );
+                            }
+                            Ok(history) => {
+                                state.history.replace(history);
+                                let _ = sender.try_send(Event::HistoryChanged);
+                                if let Err(error) = result {
+                                    win32::report_message(Some(owner), &format!("{error:#}"), true);
+                                }
+                            }
+                            Err(error) => {
+                                let message = lang.database_open_error(&path);
+                                let message = match result {
+                                    Ok(()) => format!("{message}\n{error}"),
+                                    Err(restore) => format!("{restore:#}\n\n{message}\n{error}"),
+                                };
+                                win32::report_message(Some(owner), &message, true);
+                                cx.update(|cx| cx.quit());
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let destination = if matches!(action, DatabaseAction::Backup) {
                         let (title, filter) = {
                             let lang = state.language.borrow();
@@ -570,7 +951,7 @@ fn start(cx: &mut App) -> Result<()> {
                     } else {
                         None
                     };
-                    let path = history_path.clone();
+                    let path = state.history_path.borrow().clone();
                     let lang = state.language.borrow().clone();
                     let result = background
                         .spawn(async move { maintain_database(&path, action, destination, &lang) })
@@ -619,7 +1000,7 @@ fn start(cx: &mut App) -> Result<()> {
                     }
                 }
                 Event::ImportLegacyDatabase(source, owner) => {
-                    let destination = history_path.clone();
+                    let destination = state.history_path.borrow().clone();
                     let result = background
                         .spawn(async move { legacy_import::import(&destination, &source) })
                         .await;
@@ -696,11 +1077,17 @@ fn start(cx: &mut App) -> Result<()> {
                                     return true;
                                 }
                                 if window.is_window_active() && let ShortcutAction::MoveToGroup(id) = action {
-                                    let _ = view.update(cx, |view, cx| view.move_selection_to_group(id, window, cx));
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.database_generation.get() == view.loaded_generation {
+                                            view.move_selection_to_group(id, window, cx);
+                                        }
+                                    });
                                     return true;
                                 }
                                 let _ = view.update(cx, |view, _| {
-                                    group = view.group_id();
+                                    if view.database_generation.get() == view.loaded_generation {
+                                        group = view.group_id();
+                                    }
                                     if target.is_invalid() && window.is_window_active() {
                                         target = view.target;
                                     }
@@ -801,7 +1188,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let import_sender = sender.clone();
                     let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
-                        let bounds = Bounds::centered(None, size(px(550.), px(550.)), cx);
+                        let bounds = Bounds::centered(None, size(px(600.), px(550.)), cx);
                         let window_options = WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             kind: WindowKind::Normal,
@@ -818,6 +1205,7 @@ fn start(cx: &mut App) -> Result<()> {
                                     state.languages.clone(),
                                     state.language.clone(),
                                     state.history.clone(),
+                                    state.directory.clone(),
                                     move |settings| {
                                         let result = state.apply(settings);
                                         let _ = sender.try_send(Event::HistoryChanged);
@@ -883,6 +1271,7 @@ fn maintain_database(
 ) -> Result<String> {
     let mut history = History::open(path).context("Could not open Ditto history")?;
     match action {
+        DatabaseAction::Restore => unreachable!(),
         DatabaseAction::Backup => {
             let destination = destination.context("No backup destination selected")?;
             history
@@ -915,6 +1304,32 @@ fn maintain_database(
     }
 }
 
+fn pick_restore_backup(owner: HWND, directory: &Path, lang: &Language) -> Result<Option<PathBuf>> {
+    let backups = directory.join("Backups");
+    let folder = if backups.is_dir() {
+        &backups
+    } else {
+        directory
+    };
+    win32::choose_database_file(
+        owner,
+        Some(folder),
+        &lang.restore_backup(),
+        (&lang.restore_database_filter(), "*.sqlite3;*.zdb;*.gz;*.z"),
+        &lang.file_filter_all(),
+    )
+    .with_context(|| lang.database_picker_error())
+}
+
+fn restore_backup(target: &Path, backup: &Path, lang: &Language) -> Result<()> {
+    History::restore_with_legacy(target, backup, |source, destination| {
+        legacy_import::import(destination, source)
+            .map(drop)
+            .map_err(std::io::Error::other)
+    })
+    .with_context(|| lang.database_restore_error())
+}
+
 fn native_window(window: &Window) -> Option<HWND> {
     match raw_window_handle::HasWindowHandle::window_handle(window)
         .ok()?
@@ -927,6 +1342,8 @@ fn native_window(window: &Window) -> Option<HWND> {
 
 struct QuickPaste {
     history: Rc<RefCell<History>>,
+    database_generation: Rc<Cell<u64>>,
+    loaded_generation: u64,
     listener: Rc<Listener>,
     palette: Rc<Cell<Palette>>,
     language: Rc<RefCell<Language>>,
@@ -1134,6 +1551,8 @@ impl QuickPaste {
         .detach();
         let mut view = Self {
             history: state.history.clone(),
+            database_generation: state.database_generation.clone(),
+            loaded_generation: state.database_generation.get(),
             listener: state.listener.clone(),
             palette: state.palette.clone(),
             language: state.language.clone(),
@@ -1205,6 +1624,14 @@ impl QuickPaste {
     }
 
     fn refresh(&mut self, reset: bool, cx: &mut Context<Self>) {
+        let database_changed = self.database_generation.get() != self.loaded_generation;
+        if database_changed {
+            self.loaded_generation = self.database_generation.get();
+            self.close_description(cx);
+            self.current_group = None;
+            self.panel = Panel::Closed;
+        }
+        let reset = reset || database_changed;
         if reset {
             self.all_loaded = false;
         }
@@ -1830,6 +2257,7 @@ impl QuickPaste {
         let parent = window.window_handle();
         let task = ClipEditor::open(
             self.history.clone(),
+            (self.database_generation.clone(), self.loaded_generation),
             self.listener.clone(),
             self.events.clone(),
             self.group_id(),

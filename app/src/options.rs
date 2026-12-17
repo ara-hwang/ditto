@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
@@ -176,6 +176,7 @@ impl SelectItem for ThemeChoice {
 #[derive(Clone, Copy)]
 pub enum DatabaseAction {
     Backup,
+    Restore,
     Compact,
     Repair,
     DeleteUnusedClips,
@@ -199,6 +200,8 @@ pub struct OptionsWindow {
     theme_catalog: Themes,
     theme_directory: PathBuf,
     clip_size: Entity<InputState>,
+    database_path: Entity<InputState>,
+    data_directory: PathBuf,
     capture: CaptureInputs,
     paste: PasteInputs,
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
@@ -210,7 +213,7 @@ pub struct OptionsWindow {
     apply_settings: Box<dyn Fn(Settings) -> Result<()>>,
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
-    _subscriptions: [Subscription; 10],
+    _subscriptions: [Subscription; 11],
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -222,6 +225,7 @@ impl OptionsWindow {
         language_catalog: Languages,
         language: Rc<RefCell<Language>>,
         history: Rc<RefCell<History>>,
+        data_directory: PathBuf,
         apply_settings: impl Fn(Settings) -> Result<()> + 'static,
         import_legacy: impl Fn(&Window) + 'static,
         database_action: impl Fn(DatabaseAction, &Window) + 'static,
@@ -237,6 +241,11 @@ impl OptionsWindow {
             InputState::new(window, cx).default_value(settings.slugify_separator.clone())
         });
         let clip_size = numeric_state(settings.max_clip_size_bytes, window, cx);
+        let database_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings.database_path.clone().unwrap_or_default())
+        });
+        let path_edits = cx.subscribe_in(&database_path, window, Self::input_changed);
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
@@ -381,6 +390,8 @@ impl OptionsWindow {
             theme_catalog,
             theme_directory,
             clip_size,
+            database_path,
+            data_directory,
             capture,
             paste,
             popup_position,
@@ -400,6 +411,7 @@ impl OptionsWindow {
                 language_edits,
                 theme_edits,
                 size_edits,
+                path_edits,
                 position_edits,
                 transparency_edits,
                 keys,
@@ -531,6 +543,10 @@ impl OptionsWindow {
         let lang = self.language.borrow();
         let mut settings = self.draft.clone();
         self.paste.read_into(&mut settings.paste_keys, &lang, cx)?;
+        settings.database_path = match self.database_path.read(cx).value().trim() {
+            "" => None,
+            path => Some(path.to_owned()),
+        };
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         settings.slugify_separator = self.slugify_separator.read(cx).value().to_string();
         if settings.max_saved_copies_enabled {
@@ -1392,6 +1408,14 @@ impl OptionsWindow {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .child(lang.database_path())
+            .child(database_path_row(
+                &self.database_path,
+                &self.data_directory,
+                &lang,
+                cx,
+            ))
+            .child(div().text_sm().child(lang.database_path_hint()))
             .child(
                 div()
                     .flex()
@@ -1433,10 +1457,19 @@ impl OptionsWindow {
                     }),
                 ),
             )
+            .child(div().child(
+                dialog_button("restore-database", lang.restore_database(), cx).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.confirm_database_action(DatabaseAction::Restore, window, cx)
+                    }),
+                ),
+            ))
             .child(lang.repair_database_hint())
             .child(div().child(
                 dialog_button("delete-unused-clips", lang.delete_unused_clips(), cx).on_click(
-                    cx.listener(|view, _, window, cx| view.confirm_delete_unused_clips(window, cx)),
+                    cx.listener(|view, _, window, cx| {
+                        view.confirm_database_action(DatabaseAction::DeleteUnusedClips, window, cx)
+                    }),
                 ),
             ))
             .child(div().child(
@@ -1510,21 +1543,34 @@ impl OptionsWindow {
         });
     }
 
-    fn confirm_delete_unused_clips(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_database_action(
+        &self,
+        action: DatabaseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.language.borrow().clone();
+        let (title, prompt) = match action {
+            DatabaseAction::Restore => (lang.restore_database(), lang.restore_database_prompt()),
+            DatabaseAction::DeleteUnusedClips => (
+                lang.delete_unused_clips(),
+                lang.delete_unused_clips_prompt(),
+            ),
+            _ => return,
+        };
         let view = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
             alert
                 .confirm()
                 .centered()
-                .title(lang.delete_unused_clips())
-                .description(lang.delete_unused_clips_prompt())
+                .title(title.clone())
+                .description(prompt.clone())
                 .ok_text(lang.ok())
                 .cancel_text(lang.cancel())
                 .on_ok(move |_, window, cx| {
                     let _ = view.update(cx, |view, _| {
-                        (view.database_action)(DatabaseAction::DeleteUnusedClips, window);
+                        (view.database_action)(action, window);
                     });
                     true
                 })
@@ -1847,7 +1893,63 @@ pub(crate) fn shortcut_field(
         })
 }
 
-fn dialog_button(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Button {
+pub(crate) fn database_path_row(
+    input: &Entity<InputState>,
+    directory: &Path,
+    lang: &Language,
+    cx: &App,
+) -> Div {
+    let browse = input.clone();
+    let use_default = input.clone();
+    let directory = directory.to_path_buf();
+    let default_label = lang.use_default_database();
+    let lang = lang.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+        .child(
+            dialog_button("browse-database", lang.database_browse(), cx).on_click(
+                move |_, window, cx| {
+                    let Some(owner) = native_window(window) else {
+                        return;
+                    };
+                    let value = browse.read(cx).value();
+                    let path = crate::data_directory::database_path(&directory, Some(&value));
+                    let result = win32::choose_database_file(
+                        owner,
+                        path.parent()
+                            .filter(|path| path.is_dir())
+                            .or(Some(&directory)),
+                        &lang.choose_working_database(),
+                        (&lang.working_database_filter(), "*.sqlite3;*.db"),
+                        &lang.file_filter_all(),
+                    );
+                    match result {
+                        Ok(Some(path)) => browse.update(cx, |input, cx| {
+                            input.set_value(path.to_string_lossy().into_owned(), window, cx);
+                        }),
+                        Ok(None) => {}
+                        Err(error) => {
+                            win32::report_message(
+                                Some(owner),
+                                &format!("{}: {error:#}", lang.database_picker_error()),
+                                true,
+                            );
+                        }
+                    }
+                },
+            ),
+        )
+        .child(
+            dialog_button("default-database", default_label, cx).on_click(move |_, window, cx| {
+                use_default.update(cx, |input, cx| input.set_value("", window, cx));
+            }),
+        )
+}
+
+pub(crate) fn dialog_button(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Button {
     Button::new(id)
         .small()
         .h(px(25.))

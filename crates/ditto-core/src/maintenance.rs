@@ -1,7 +1,10 @@
 use std::fs;
-use std::io;
+use std::io::{self, BufRead as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::bufread::MultiGzDecoder;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::History;
 
@@ -10,6 +13,109 @@ const BACKUP_SUFFIX: &str = ".sqlite3";
 const AUTOMATIC_BACKUP_LIMIT: usize = 50;
 
 impl History {
+    pub fn open_working_database(path: &Path) -> io::Result<Self> {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {}
+            Ok(_) => {
+                let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(io::Error::other)?;
+                check_tables(&database)?;
+                database
+                    .prepare("SELECT lID, mText, searchText, CRC, clipOrder FROM Main")
+                    .map_err(io::Error::other)?;
+                database
+                    .prepare("SELECT lParentID, strClipBoardFormat, ooData FROM Data")
+                    .map_err(io::Error::other)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let history = Self::open(path).map_err(io::Error::other)?;
+        history.search("", 1).map_err(io::Error::other)?;
+        history.buffer_clip(0).map_err(io::Error::other)?;
+        Ok(history)
+    }
+
+    /// Restore a standalone snapshot. All connections to the target must be closed.
+    pub fn restore_from(target: &Path, backup: &Path) -> io::Result<()> {
+        Self::restore_with_legacy(target, backup, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "This backup requires the original Ditto database importer",
+            ))
+        })
+    }
+
+    pub fn restore_with_legacy(
+        target: &Path,
+        backup: &Path,
+        convert_legacy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let staging = tempfile::Builder::new()
+            .prefix(".ditto-restore-")
+            .tempdir_in(parent)?;
+        let snapshot = staging.path().join("snapshot.sqlite3");
+        let mut source = io::BufReader::new(fs::File::open(backup)?);
+        let mut copy = fs::File::create(&snapshot)?;
+        if source.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            io::copy(&mut MultiGzDecoder::new(source), &mut copy)?;
+        } else {
+            let [_, wal, _, journal] = database_files(backup);
+            for journal in [wal, journal] {
+                match fs::metadata(journal) {
+                    Ok(metadata) if metadata.len() > 0 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "The backup must be a standalone SQLite snapshot without an active journal",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            io::copy(&mut source, &mut copy)?;
+        }
+        copy.sync_all()?;
+        drop(copy);
+
+        let original_ditto = {
+            let database = open_snapshot(&snapshot)?;
+            check_tables(&database)?;
+            check_integrity(&database)?;
+            database
+                .query_row(
+                    "SELECT
+                        EXISTS(SELECT 1 FROM pragma_table_info('Main') WHERE name = 'lShortCut' COLLATE NOCASE)
+                        AND NOT EXISTS(SELECT 1 FROM pragma_table_info('Main') WHERE name = 'searchText' COLLATE NOCASE)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(io::Error::other)?
+        };
+        let candidate = if original_ditto {
+            let converted = staging.path().join("converted.sqlite3");
+            convert_legacy(&snapshot, &converted)?;
+            check_integrity(&open_snapshot(&converted)?)?;
+            converted
+        } else {
+            snapshot
+        };
+        Self::open_working_database(&candidate)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&candidate)?
+            .sync_all()?;
+
+        swap_database(target, &candidate, staging, |target| {
+            Self::open_working_database(target).map(drop)
+        })
+    }
+
     pub fn backup_to(&self, path: &Path) -> io::Result<()> {
         let directory = path
             .parent()
@@ -105,12 +211,257 @@ impl History {
     }
 }
 
+fn open_snapshot(path: &Path) -> io::Result<Connection> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io::Error::other)
+}
+
+fn check_tables(database: &Connection) -> io::Result<()> {
+    let tables: u32 = database
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND lower(name) IN ('main', 'data')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    if tables != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The database does not contain Ditto history tables",
+        ));
+    }
+    Ok(())
+}
+
+fn check_integrity(database: &Connection) -> io::Result<()> {
+    let integrity: String = database
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    if integrity != "ok" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, integrity));
+    }
+    if database
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(io::Error::other)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Clipboard history has invalid foreign-key references",
+        ));
+    }
+    Ok(())
+}
+
+fn database_files(path: &Path) -> [PathBuf; 4] {
+    ["", "-wal", "-shm", "-journal"].map(|suffix| {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        file.into()
+    })
+}
+
+fn swap_database(
+    target: &Path,
+    candidate: &Path,
+    staging: tempfile::TempDir,
+    verify: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let files = database_files(target);
+    let originals = database_files(&staging.path().join("previous.sqlite3"));
+    let mut saved = Vec::new();
+    let mut installed = false;
+    let result = (|| {
+        for (file, original) in files.iter().zip(&originals) {
+            match fs::symlink_metadata(file) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Database path is not a regular file",
+                    ));
+                }
+                Ok(_) => {
+                    fs::rename(file, original)?;
+                    saved.push((file, original));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        fs::rename(candidate, target)?;
+        installed = true;
+        verify(target)
+    })();
+    if let Err(error) = result {
+        let mut rollback_error = None;
+        if installed {
+            for file in &files {
+                match fs::remove_file(file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        rollback_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        for (file, original) in saved.into_iter().rev() {
+            if let Err(error) = fs::rename(original, file) {
+                rollback_error.get_or_insert(error);
+            }
+        }
+        if let Some(rollback_error) = rollback_error {
+            let recovery_folder = staging.keep();
+            return Err(io::Error::other(format!(
+                "{error}; rollback failed: {rollback_error}. Recovery files: {}",
+                recovery_folder.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
     use crate::{Format, Formats, ROOT_GROUP_ID};
+
+    #[test]
+    fn restore_replaces_history_and_removes_previous_sidecars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("working.db");
+        let backup = dir.path().join("backup.sqlite3");
+        let mut history = History::open(&target)?;
+        history.capture("old")?;
+        drop(history);
+        let mut history = History::open(":memory:")?;
+        history.capture("restored")?;
+        history.backup_to(&backup)?;
+        for sidecar in &database_files(&target)[1..3] {
+            fs::write(sidecar, b"old WAL files")?;
+        }
+        History::restore_from(&target, &backup)?;
+        assert_eq!(
+            History::open(&target)?.search("", 10)?[0].preview,
+            "restored"
+        );
+        assert!(
+            database_files(&target)[1..]
+                .iter()
+                .all(|file| !file.exists())
+        );
+        assert!(backup.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_invalid_backups_without_touching_original()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("working.db");
+        let backup = dir.path().join("backup.sqlite3");
+        let mut history = History::open(&target)?;
+        history.capture("old")?;
+        drop(history);
+        let original = fs::read(&target)?;
+        fs::write(&backup, b"not a SQLite database")?;
+        assert!(History::restore_from(&target, &backup).is_err());
+        fs::remove_file(&backup)?;
+        Connection::open(&backup)?.execute_batch("CREATE TABLE Other (id INTEGER);")?;
+        assert!(History::restore_from(&target, &backup).is_err());
+        fs::remove_file(&backup)?;
+        let snapshot = History::open(&backup)?;
+        snapshot.0.execute_batch(
+            "PRAGMA foreign_keys = OFF; INSERT INTO Data VALUES (42, 'text', X'00');",
+        )?;
+        drop(snapshot);
+        assert!(History::restore_from(&target, &backup).is_err());
+        assert_eq!(fs::read(&target)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_verification_restores_database_and_sidecars() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("working.db");
+        let files = database_files(&target);
+        for (file, bytes) in files.iter().zip([b"old", b"wal", b"shm", b"jrn"]) {
+            fs::write(file, bytes)?;
+        }
+        let staging = tempfile::tempdir_in(dir.path())?;
+        let candidate = staging.path().join("replacement");
+        fs::write(&candidate, b"new")?;
+        let error = swap_database(&target, &candidate, staging, |path| {
+            assert_eq!(fs::read(path)?, b"new");
+            fs::write(&files[1], b"replacement sidecar")?;
+            Err(io::Error::other("verification failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "verification failed");
+        for (file, bytes) in files.iter().zip([b"old", b"wal", b"shm", b"jrn"]) {
+            assert_eq!(fs::read(file)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_accepts_a_gzipped_empty_snapshot_into_a_new_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("new.db");
+        let snapshot = dir.path().join("empty.sqlite3");
+        let backup = dir.path().join("backup.zdb");
+        History::open(":memory:")?.backup_to(&snapshot)?;
+        let mut compressed = flate2::write::GzEncoder::new(
+            fs::File::create(&backup)?,
+            flate2::Compression::default(),
+        );
+        io::copy(&mut fs::File::open(snapshot)?, &mut compressed)?;
+        compressed.finish()?;
+        History::restore_from(&target, &backup)?;
+        assert!(History::open(&target)?.is_empty()?);
+        Ok(())
+    }
+
+    #[test]
+    fn restores_a_gzipped_original_ditto_backup_without_merging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("working.db");
+        let legacy = dir.path().join("Ditto.db");
+        let backup = dir.path().join("original.zdb");
+        History::open(&target)?.capture("current")?;
+        Connection::open(&legacy)?.execute_batch(
+            "CREATE TABLE Main (lID INTEGER PRIMARY KEY, lDate INTEGER, mText TEXT,
+                                lShortCut INTEGER, bIsGroup INTEGER, lParentID INTEGER);
+             CREATE TABLE Data (lID INTEGER PRIMARY KEY, lParentID INTEGER,
+                                strClipBoardFormat TEXT, ooData BLOB);
+             INSERT INTO Main VALUES (1, 1, 'original', 0, 0, -1);
+             INSERT INTO Data VALUES (1, 1, 'CF_UNICODETEXT', X'6F006C0064000000');",
+        )?;
+        let mut compressed = flate2::write::GzEncoder::new(
+            fs::File::create(&backup)?,
+            flate2::Compression::default(),
+        );
+        io::copy(&mut fs::File::open(legacy)?, &mut compressed)?;
+        compressed.finish()?;
+        History::restore_with_legacy(&target, &backup, |source, destination| {
+            History::open(destination)
+                .map_err(io::Error::other)?
+                .import_legacy(source, |_, _| unreachable!(), |_| None)
+                .map(drop)
+                .map_err(io::Error::other)
+        })?;
+        let history = History::open(&target)?;
+        let clips = history.search("", 10)?;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].preview, "original");
+        assert_eq!(history.text(clips[0].id)?.as_deref(), Some("old"));
+        Ok(())
+    }
 
     #[test]
     fn snapshot_includes_uncheckpointed_changes_and_is_not_overwritten()

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
-use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
+use ditto_core::{Clip, Format, Group, History, ROOT_GROUP_ID, Settings, default_legacy_database};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder;
@@ -662,7 +662,8 @@ impl QuickPaste {
             (true, _, "e") if !editing => self.edit_clip(false, window, cx),
             (false, shift, "f3") if !editing => {
                 let search = !self.input.read(cx).value().is_empty();
-                if !(search && self.with_description(cx, |view, _, cx| view.find(shift, cx)))
+                if !(search
+                    && self.with_description(cx, |view, window, cx| view.find(shift, window, cx)))
                     && !self.close_description(cx)
                     && let Some(id) = self.selected_id()
                 {
@@ -857,11 +858,21 @@ impl QuickPaste {
                     .iter()
                     .filter(|row| !row.is_group && self.selection.contains(row.id))
                     .map(|row| {
-                        Ok(history.text(row.id)?.map(|text| Draft {
-                            id: Some(row.id),
-                            label: row.preview.chars().take(30).collect(),
-                            text,
-                        }))
+                        let mut formats = history.formats(row.id)?;
+                        let text = formats.remove(&Format::UnicodeText);
+                        let rtf = formats.remove(&Format::Rtf);
+                        let html = formats.remove(&Format::Html);
+                        Ok(
+                            (text.is_some() || rtf.is_some() || html.is_some()).then(|| Draft {
+                                id: Some(row.id),
+                                label: row.preview.chars().take(30).collect(),
+                                text: text.map_or_else(String::new, |text| {
+                                    String::from_utf8_lossy(&text).into_owned()
+                                }),
+                                rtf,
+                                html,
+                            }),
+                        )
                     })
                     .collect::<Result<Vec<_>>>()
             };

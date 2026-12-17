@@ -1,5 +1,6 @@
 use std::io::Cursor;
 
+use ditto_core::rich_text::RichDocument;
 use ditto_core::{Format, Formats};
 use image::codecs::{bmp::BmpDecoder, png::PngDecoder};
 use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
@@ -25,12 +26,23 @@ pub fn description(formats: &Formats) -> String {
 pub struct FullContent {
     pub text: String,
     pub image: Option<(Vec<u8>, u32, u32)>,
+    pub rtf: Option<RichDocument>,
+    pub html: Option<RichDocument>,
 }
 
 pub fn full_content(formats: &Formats, fallback: &str) -> FullContent {
+    let rtf = formats
+        .get(&Format::Rtf)
+        .map(|bytes| RichDocument::from_rtf(bytes))
+        .filter(|doc| !doc.runs.is_empty());
+    let html = formats
+        .get(&Format::Html)
+        .map(|bytes| RichDocument::from_html(bytes))
+        .filter(|doc| !doc.runs.is_empty());
     let text = formats
         .get(&Format::UnicodeText)
         .map(|text| String::from_utf8_lossy(text).into_owned())
+        .or_else(|| rtf.as_ref().or(html.as_ref()).map(RichDocument::plain_text))
         .or_else(|| file_paths(formats.get(&Format::FileDrop)?).map(|paths| paths.join("\n")))
         .unwrap_or_else(|| fallback.to_owned());
     let image = clipboard_image(formats).and_then(|image| {
@@ -38,7 +50,12 @@ pub fn full_content(formats: &Formats, fallback: &str) -> FullContent {
         image.write_to(&mut output, ImageFormat::Png).ok()?;
         Some((output.into_inner(), image.width(), image.height()))
     });
-    FullContent { text, image }
+    FullContent {
+        text,
+        image,
+        rtf,
+        html,
+    }
 }
 
 fn describe_files(data: &[u8]) -> Option<String> {
@@ -158,6 +175,29 @@ fn decode(decoder: impl ImageDecoder, limits: &Limits) -> Option<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_content_exposes_both_rich_formats_and_a_plain_fallback() {
+        let mut formats = Formats::from([
+            (Format::Rtf, br"{\rtf1\b RTF}".to_vec()),
+            (Format::Html, b"<em>HTML</em>".to_vec()),
+        ]);
+        let content = full_content(&formats, "fallback");
+        assert_eq!(content.text, "RTF");
+        assert!(content.rtf.unwrap().runs[0].style.bold);
+        assert!(content.html.unwrap().runs[0].style.italic);
+        formats.insert(Format::UnicodeText, b"plain".to_vec());
+        assert_eq!(full_content(&formats, "fallback").text, "plain");
+        formats.remove(&Format::UnicodeText);
+        formats.insert(Format::Rtf, b"not RTF".to_vec());
+        let content = full_content(&formats, "fallback");
+        assert!(content.rtf.is_none());
+        assert_eq!(content.text, "HTML");
+        formats.insert(Format::Html, Vec::new());
+        let content = full_content(&formats, "fallback");
+        assert!(content.html.is_none());
+        assert_eq!(content.text, "fallback");
+    }
 
     #[test]
     fn decodes_legacy_ansi_with_the_stored_clipboard_locale() {

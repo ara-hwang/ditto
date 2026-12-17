@@ -1,21 +1,33 @@
 use std::sync::Arc;
 
+use ditto_core::rich_text::RichDocument;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::popup::{button, search_ranges};
 use crate::preview::FullContent;
+use crate::rich_view::rich_view;
 use crate::theme::Palette;
 use crate::win32;
 
 pub type Navigate = Box<dyn Fn(bool, &mut App) -> Option<FullContent>>;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ViewMode {
+    Image,
+    Rtf,
+    Html,
+    Text,
+}
+
 pub struct DescriptionWindow {
     theme: Palette,
     text: Entity<TextareaState>,
     image: Option<(Arc<Image>, u32, u32)>,
-    showing_image: bool,
+    rtf: Option<RichDocument>,
+    html: Option<RichDocument>,
+    mode: ViewMode,
     fit_image: bool,
     wrap: bool,
     options: bool,
@@ -86,7 +98,9 @@ impl DescriptionWindow {
                         theme,
                         text,
                         image: None,
-                        showing_image: false,
+                        rtf: None,
+                        html: None,
+                        mode: ViewMode::Text,
                         fit_image: true,
                         wrap: true,
                         options: false,
@@ -111,21 +125,42 @@ impl DescriptionWindow {
                 height,
             )
         });
-        self.showing_image = self.image.is_some();
+        self.rtf = content.rtf;
+        self.html = content.html;
+        let mode = if self.image.is_some() {
+            ViewMode::Image
+        } else if self.rtf.is_some() {
+            ViewMode::Rtf
+        } else if self.html.is_some() {
+            ViewMode::Html
+        } else {
+            ViewMode::Text
+        };
         self.text
             .update(cx, |text, cx| text.set_value(content.text, window, cx));
-        if self.showing_image {
-            window.focus(&self.focus, cx);
-        } else {
+        self.set_mode(mode, window, cx);
+        if mode == ViewMode::Text {
+            self.find(false, window, cx);
+        }
+    }
+
+    fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.options = false;
+        if mode == ViewMode::Text {
             window.focus(&self.text.read(cx).focus_handle(cx), cx);
-            self.find(false, cx);
+        } else {
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
 
-    pub fn find(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        if self.query.is_empty() || self.showing_image {
+    pub fn find(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.is_empty() || self.mode == ViewMode::Image {
             return;
+        }
+        if self.mode != ViewMode::Text {
+            self.set_mode(ViewMode::Text, window, cx);
         }
         self.text.update(cx, |input, cx| {
             let matches = search_ranges(&input.value(), &self.query);
@@ -168,7 +203,9 @@ impl DescriptionWindow {
         }
         match (mods.shift, key.key.as_str()) {
             (false, "escape") => window.remove_window(),
-            (shift, "f3") if !self.query.is_empty() && !self.showing_image => self.find(shift, cx),
+            (shift, "f3") if !self.query.is_empty() && self.mode != ViewMode::Image => {
+                self.find(shift, window, cx)
+            }
             (false, "f3") => window.remove_window(),
             (false, "n") => self.navigate(false, window, cx),
             (false, "p") => self.navigate(true, window, cx),
@@ -183,8 +220,14 @@ impl DescriptionWindow {
 impl Render for DescriptionWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let text = self.text.read(cx).value();
-        let footer = match self.image.as_ref().filter(|_| self.showing_image) {
+        let rich = match self.mode {
+            ViewMode::Rtf => self.rtf.as_ref(),
+            ViewMode::Html => self.html.as_ref(),
+            _ => None,
+        };
+        let text = rich.map_or_else(|| self.text.read(cx).value(), |doc| doc.plain_text().into());
+        let image = self.mode == ViewMode::Image;
+        let footer = match self.image.as_ref().filter(|_| image) {
             Some((_, width, height)) => format!("{width} × {height}"),
             None => format!(
                 "Length: {}  |  Words: {}",
@@ -216,7 +259,7 @@ impl Render for DescriptionWindow {
                             .flex_1()
                             .min_h_0()
                             .when_some(
-                                self.image.as_ref().filter(|_| self.showing_image),
+                                self.image.as_ref().filter(|_| image),
                                 |body, (image, width, height)| {
                                     if self.fit_image {
                                         body.child(
@@ -233,7 +276,13 @@ impl Render for DescriptionWindow {
                                     }
                                 },
                             )
-                            .when(!self.showing_image, |body| {
+                            .when_some(rich, |body, doc| {
+                                body.when(self.wrap, |body| body.overflow_y_scroll())
+                                    .when(!self.wrap, |body| body.overflow_scroll())
+                                    .p_2()
+                                    .child(rich_view(doc, self.wrap, theme.description_text))
+                            })
+                            .when(self.mode == ViewMode::Text, |body| {
                                 body.child(
                                     Textarea::new(&self.text)
                                         .aria_label("Full clip text")
@@ -279,27 +328,28 @@ impl Render for DescriptionWindow {
                                 .border_color(rgb(theme.border))
                                 .text_color(rgb(theme.odd_text))
                                 .shadow_sm()
-                                .when(self.image.is_some() && !text.is_empty(), |menu| {
-                                    menu.child(
-                                        button(
-                                            theme,
-                                            "description-format",
-                                            if self.showing_image {
-                                                "View Text"
-                                            } else {
-                                                "View Image"
-                                            },
-                                        )
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.showing_image = !view.showing_image;
-                                                view.options = false;
-                                                cx.notify();
-                                            }),
+                                .children(
+                                    [
+                                        (ViewMode::Rtf, "View RTF", self.rtf.is_some()),
+                                        (ViewMode::Html, "View HTML", self.html.is_some()),
+                                        (
+                                            ViewMode::Text,
+                                            "View Text",
+                                            !self.text.read(cx).value().is_empty(),
                                         ),
-                                    )
-                                })
-                                .when(self.showing_image, |menu| {
+                                        (ViewMode::Image, "View Image", self.image.is_some()),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(mode, _, available)| *available && *mode != self.mode)
+                                    .map(|(mode, label, _)| {
+                                        button(theme, label, label).on_click(cx.listener(
+                                            move |view, _, window, cx| {
+                                                view.set_mode(mode, window, cx)
+                                            },
+                                        ))
+                                    }),
+                                )
+                                .when(image, |menu| {
                                     menu.child(
                                         button(
                                             theme,
@@ -319,7 +369,7 @@ impl Render for DescriptionWindow {
                                         ),
                                     )
                                 })
-                                .when(!self.showing_image, |menu| {
+                                .when(!image, |menu| {
                                     menu.child(
                                         button(
                                             theme,

@@ -63,6 +63,7 @@ impl Format {
 pub type Formats = BTreeMap<Format, Vec<u8>>;
 
 pub mod paste;
+pub mod rich_text;
 mod settings;
 
 pub use settings::{Hotkey, HotkeyModifiers, Settings};
@@ -246,10 +247,28 @@ impl History {
         text: &str,
         update_description: bool,
     ) -> Result<i64> {
+        self.save_clip_rich(id, group_id, text, None, None, update_description)
+    }
+
+    /// Save an editor draft and its rich clipboard representations atomically.
+    pub fn save_clip_rich(
+        &mut self,
+        id: Option<i64>,
+        group_id: i64,
+        text: &str,
+        rtf: Option<Vec<u8>>,
+        html: Option<Vec<u8>>,
+        update_description: bool,
+    ) -> Result<i64> {
         if text.is_empty() {
             return Err(Error::InvalidQuery);
         }
-        let formats = Formats::from([(Format::UnicodeText, text.as_bytes().to_vec())]);
+        let mut formats = Formats::from([(Format::UnicodeText, text.as_bytes().to_vec())]);
+        formats.extend(
+            [(Format::Rtf, rtf), (Format::Html, html)]
+                .into_iter()
+                .filter_map(|(format, data)| data.map(|data| (format, data))),
+        );
         let crc = format_crc(&formats);
         let description = short_description(text);
         let search = text.to_lowercase();
@@ -607,6 +626,49 @@ fn save_formats(connection: &Connection, id: i64, formats: &Formats) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_editor_saves_and_replaces_all_text_formats_in_place() -> Result<()> {
+        let mut history = History::initialize(Connection::open_in_memory()?)?;
+        let group = history.create_group("Work", ROOT_GROUP_ID)?;
+        let first =
+            history.save_clip_rich(None, group, "First", Some(vec![1]), Some(vec![2]), true)?;
+        assert_eq!(
+            history.formats(first)?,
+            Formats::from([
+                (Format::UnicodeText, b"First".to_vec()),
+                (Format::Rtf, vec![1]),
+                (Format::Html, vec![2]),
+            ])
+        );
+        let updated = history.save_clip_rich(
+            Some(first),
+            ROOT_GROUP_ID,
+            "Second",
+            Some(vec![3]),
+            Some(vec![4]),
+            false,
+        )?;
+        assert_eq!(updated, first);
+        assert!(
+            history
+                .save_clip_rich(Some(first), group, "", Some(vec![5]), None, true)
+                .is_err()
+        );
+        assert_eq!(
+            history.formats(updated)?,
+            Formats::from([
+                (Format::UnicodeText, b"Second".to_vec()),
+                (Format::Rtf, vec![3]),
+                (Format::Html, vec![4]),
+            ])
+        );
+        assert_eq!(
+            history.search_in_group(group, "second", 10)?[0].preview,
+            "First"
+        );
+        Ok(())
+    }
 
     #[test]
     fn editing_replaces_clip_formats_without_moving_the_clip_or_group() -> Result<()> {

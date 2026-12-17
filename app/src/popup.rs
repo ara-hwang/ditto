@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -294,7 +294,6 @@ fn start(cx: &mut App) -> Result<()> {
                         gpui_kit::open_window(window_options, cx, move |window, cx| {
                             window.set_window_title("Ditto Options");
                             cx.new(|cx| {
-                                let settings = state.settings.borrow().clone();
                                 OptionsWindow::new(
                                     settings,
                                     state.themes.clone(),

@@ -151,6 +151,75 @@ pub struct Settings {
     pub automatic_backups: bool,
     pub search: SearchOptions,
     pub capture: CaptureSettings,
+    pub quick_paste: QuickPasteSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickPastePosition {
+    #[default]
+    Caret,
+    Cursor,
+    Previous,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QuickPasteBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct QuickPasteSettings {
+    pub position: QuickPastePosition,
+    pub bounds: Option<QuickPasteBounds>,
+    pub always_on_top: bool,
+    pub transparency_enabled: bool,
+    pub transparency_percent: u8,
+    pub keep_on_deactivate: bool,
+    pub show_tray_icon: bool,
+    pub show_in_taskbar: bool,
+    pub hide_taskbar_icon_on_close: bool,
+}
+
+impl Default for QuickPasteSettings {
+    fn default() -> Self {
+        Self {
+            position: QuickPastePosition::Caret,
+            bounds: None,
+            always_on_top: false,
+            transparency_enabled: false,
+            transparency_percent: 14,
+            keep_on_deactivate: false,
+            show_tray_icon: true,
+            show_in_taskbar: false,
+            hide_taskbar_icon_on_close: true,
+        }
+    }
+}
+
+impl QuickPasteSettings {
+    pub const MAX_TRANSPARENCY: u8 = 99;
+
+    pub fn opacity(self) -> u8 {
+        if self.transparency_enabled {
+            (255 - u16::from(self.transparency_percent.min(Self::MAX_TRANSPARENCY)) * 255 / 100)
+                as u8
+        } else {
+            255
+        }
+    }
+
+    pub fn hides_on_deactivate(self) -> bool {
+        !self.always_on_top && !self.keep_on_deactivate
+    }
+
+    pub fn minimizes_on_close(self) -> bool {
+        self.show_in_taskbar && !self.hide_taskbar_icon_on_close
+    }
 }
 
 pub const POSITION_COUNT: usize = 10;
@@ -186,6 +255,7 @@ impl Default for Settings {
             automatic_backups: true,
             search: SearchOptions::default(),
             capture: CaptureSettings::default(),
+            quick_paste: QuickPasteSettings::default(),
         }
     }
 }
@@ -345,10 +415,52 @@ mod tests {
                 save_current: Some(Hotkey::default()),
                 ..Default::default()
             },
+            quick_paste: QuickPasteSettings {
+                position: QuickPastePosition::Previous,
+                bounds: Some(QuickPasteBounds {
+                    x: -600,
+                    y: 280,
+                    width: 500,
+                    height: 420,
+                }),
+                always_on_top: true,
+                transparency_enabled: true,
+                transparency_percent: 30,
+                keep_on_deactivate: true,
+                show_tray_icon: false,
+                show_in_taskbar: true,
+                hide_taskbar_icon_on_close: false,
+            },
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);
         assert_eq!(settings.hotkey.to_string(), "Ctrl+Shift+V");
+        Ok(())
+    }
+
+    #[test]
+    fn quick_paste_defaults_and_window_behavior() -> io::Result<()> {
+        let settings: Settings = serde_json::from_str("{}")?;
+        let mut popup = settings.quick_paste;
+        assert_eq!(popup.position, QuickPastePosition::Caret);
+        assert_eq!(popup.bounds, None);
+        assert!(popup.show_tray_icon);
+        assert!(popup.hides_on_deactivate());
+        assert!(!popup.minimizes_on_close());
+        assert_eq!(popup.opacity(), 255);
+        popup.always_on_top = true;
+        assert!(!popup.hides_on_deactivate());
+        popup.always_on_top = false;
+        popup.keep_on_deactivate = true;
+        assert!(!popup.hides_on_deactivate());
+        popup.show_in_taskbar = true;
+        assert!(!popup.minimizes_on_close());
+        popup.hide_taskbar_icon_on_close = false;
+        assert!(popup.minimizes_on_close());
+        popup.transparency_enabled = true;
+        assert_eq!(popup.opacity(), 220);
+        popup.transparency_percent = u8::MAX;
+        assert!(popup.opacity() > 0);
         Ok(())
     }
 

@@ -3,8 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use ditto_core::Hotkey;
 use ditto_core::paste::TextTransform;
+use ditto_core::{Hotkey, QuickPastePosition};
 use roxmltree::Document;
 
 use crate::paste::PasteMode;
@@ -445,7 +445,7 @@ impl Language {
     // --- Quick Paste ---
 
     pub fn quick_paste_title(&self) -> String {
-        let qp = self.ui_string("QuickPasteTitle", "Quick Paste");
+        let qp = self.tab_quick_paste();
         format!("Ditto {qp}")
     }
 
@@ -797,6 +797,97 @@ impl Language {
 
     pub fn tab_database(&self) -> String {
         self.fallback("Database", "데이터베이스")
+    }
+
+    pub fn tab_quick_paste(&self) -> String {
+        self.ui_string(
+            "QuickPasteTitle",
+            &self.fallback("Quick Paste", "빠른 붙여넣기"),
+        )
+    }
+
+    pub fn popup_position_label(&self) -> String {
+        self.ui_english(
+            "Ditto_Options_General",
+            "Popup Position",
+            &self.fallback("Popup Position", "팝업 위치"),
+        )
+    }
+
+    pub fn popup_position(&self, position: QuickPastePosition) -> String {
+        let (key, en, ko) = match position {
+            QuickPastePosition::Caret => ("AtCaret", "At Caret", "캐럿 위치"),
+            QuickPastePosition::Cursor => ("AtCursor", "At Cursor", "커서 위치"),
+            QuickPastePosition::Previous => {
+                ("AtPreviousPosition", "At Previous Position", "이전 위치")
+            }
+        };
+        self.ui_string(key, &self.fallback(en, ko))
+    }
+
+    pub fn popup_always_on_top(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32784,
+            "Always on Top",
+            "항상 위로",
+        )
+    }
+
+    pub fn popup_transparency(&self) -> String {
+        self.ui_string(
+            "EnableQuickPasteTransparency",
+            &self.fallback(
+                "Enable Quick Paste Transparency",
+                "빠른 붙여넣기 투명도 사용",
+            ),
+        )
+    }
+
+    pub fn popup_keep_on_deactivate(&self) -> String {
+        self.ui_string(
+            "DoNotHideOnDeactivate",
+            &self.fallback("Do not hide when inactive", "비활성 상태일 때 숨기지 않기"),
+        )
+    }
+
+    pub fn show_tray_icon(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_General",
+            2003,
+            "Display Icon in System Tray",
+            "시스템 트레이 아이콘 표시",
+        )
+    }
+
+    pub fn popup_show_in_taskbar(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32885,
+            "Show In Taskbar",
+            "작업 표시줄에 표시",
+        )
+    }
+
+    pub fn popup_hide_taskbar_icon_on_close(&self) -> String {
+        self.ui_string(
+            "HideTaskbarIconOnClose",
+            &self.fallback(
+                "Hide taskbar icon on close",
+                "닫을 때 작업 표시줄 아이콘 숨기기",
+            ),
+        )
+    }
+
+    pub fn invalid_transparency(&self, max: u8) -> String {
+        let template = self.ui_string(
+            "InvalidQuickPasteTransparency",
+            &self.fallback(
+                "Transparency must be between 0 and {max}%.",
+                "투명도는 0~{max}%여야 합니다.",
+            ),
+        );
+        template.replace("{max}", &max.to_string())
     }
 
     pub fn tab_copy_buffers(&self) -> String {
@@ -1688,6 +1779,26 @@ mod tests {
         assert_eq!(ko.clip_properties(), "클립 속성");
         assert_eq!(ko.global_clip_shortcut(), "전역 핫키 사용 가능");
         assert!(ko.shortcut_in_use(Hotkey::default()).contains("이미 지정"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_quick_paste_window_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ko = Languages::new(dir.path().to_path_buf()).load(Some("Korean"))?;
+        assert_eq!(ko.popup_position(QuickPastePosition::Caret), "캐럿 위치");
+        assert_eq!(ko.popup_position(QuickPastePosition::Cursor), "커서 위치");
+        assert_eq!(ko.popup_position(QuickPastePosition::Previous), "이전 위치");
+        assert_eq!(ko.popup_transparency(), "빠른 붙여넣기 투명도 사용");
+        assert_eq!(
+            ko.popup_keep_on_deactivate(),
+            "비활성 상태일 때 숨기지 않기"
+        );
+        assert_eq!(
+            ko.popup_hide_taskbar_icon_on_close(),
+            "닫을 때 작업 표시줄 아이콘 숨기기"
+        );
+        assert!(ko.invalid_transparency(99).contains("99%"));
         Ok(())
     }
 

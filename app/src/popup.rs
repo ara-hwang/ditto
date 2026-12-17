@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use ditto_core::paste::TextTransform;
@@ -15,7 +16,7 @@ use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
-use crate::options::OptionsWindow;
+use crate::options::{DatabaseAction, OptionsWindow};
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
@@ -25,6 +26,7 @@ use crate::{legacy_import, preview};
 const MATCH_LIMIT: u32 = 50;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
 const FOLDER_ASSET: &str = "icons/folder.svg";
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 struct PopupAssets;
 
@@ -57,22 +59,22 @@ struct OptionsState {
     themes: Themes,
     palette: Rc<Cell<Palette>>,
     path: PathBuf,
+    backup_directory: PathBuf,
     history: Rc<RefCell<History>>,
     listener: Rc<Listener>,
 }
 
 impl OptionsState {
-    fn prune(&self) -> Result<()> {
+    fn prune(&self) -> Result<usize> {
         let settings = self.settings.borrow();
-        self.history.borrow_mut().prune(
+        Ok(self.history.borrow_mut().prune(
             settings
                 .max_saved_copies_enabled
                 .then_some(settings.max_saved_copies),
             settings
                 .expire_after_enabled
                 .then_some(settings.expire_after_days),
-        )?;
-        Ok(())
+        )?)
     }
 
     fn apply(&self, settings: Settings) -> Result<()> {
@@ -102,9 +104,17 @@ impl OptionsState {
             };
             return self.restore_hotkey(previous, error);
         }
+        let enable_backups = settings.automatic_backups && !previous.automatic_backups;
         self.settings.replace(settings);
         self.palette.set(palette);
+        if enable_backups {
+            self.history
+                .borrow()
+                .backup_daily(&self.backup_directory, SystemTime::now())
+                .context("Settings saved, but could not back up clipboard history")?;
+        }
         self.prune()
+            .map(|_| ())
             .context("Settings saved, but could not prune clipboard history")
     }
 
@@ -136,14 +146,24 @@ fn start(cx: &mut App) -> Result<()> {
     ));
     let (sender, receiver) = async_channel::unbounded();
     let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
+    let automatic_backups = settings.automatic_backups;
     let state = Rc::new(OptionsState {
         settings: Rc::new(RefCell::new(settings)),
         themes,
         palette: Rc::new(Cell::new(palette)),
         path,
+        backup_directory: directory.join("Backups"),
         history,
         listener,
     });
+    if automatic_backups
+        && let Err(error) = state
+            .history
+            .borrow()
+            .backup_daily(&state.backup_directory, SystemTime::now())
+    {
+        eprintln!("Could not back up clipboard history: {error}");
+    }
     state.prune().context("Could not prune clipboard history")?;
     if let Err(error) =
         legacy_import::offer_on_first_run(&directory, &state.history.borrow(), sender.clone(), cx)
@@ -151,11 +171,28 @@ fn start(cx: &mut App) -> Result<()> {
         win32::report_startup_error(&error.context("Could not check for a legacy Ditto database"));
     }
     let background = cx.background_executor().clone();
+    let timer = background.clone();
+    let timer_sender = sender.clone();
+    cx.spawn(async move |_| {
+        loop {
+            timer.timer(MAINTENANCE_INTERVAL).await;
+            if timer_sender
+                .send(Event::AutomaticMaintenance)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
-            if let Event::Clipboard(formats) = &event {
+            if let Event::Clipboard(formats) = &event
+                && state.settings.borrow().allows_clip(formats)
+            {
                 let description = preview::description(formats);
                 let thumbnail = preview::thumbnail(formats);
                 if let Err(error) = state.history.borrow_mut().capture_formats(
@@ -183,6 +220,46 @@ fn start(cx: &mut App) -> Result<()> {
                 continue;
             }
             match event {
+                Event::AutomaticMaintenance => {
+                    if state.settings.borrow().automatic_backups {
+                        let path = history_path.clone();
+                        let directory = state.backup_directory.clone();
+                        let result = background.spawn(async move {
+                            History::open(path)?.backup_daily(&directory, SystemTime::now())
+                                .map_err(anyhow::Error::from)
+                        }).await;
+                        if let Err(error) = result {
+                            eprintln!("Could not back up clipboard history: {error:#}");
+                        }
+                    }
+                    match state.prune() {
+                        Ok(removed) if removed > 0 => {
+                            let _ = sender.try_send(Event::HistoryChanged);
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("Could not prune clipboard history: {error:#}"),
+                    }
+                }
+                Event::DatabaseMaintenance(action, owner) => {
+                    let destination = if matches!(action, DatabaseAction::Backup) {
+                        match win32::choose_backup_destination(owner) {
+                            Ok(Some(path)) => Some(path),
+                            Ok(None) => continue,
+                            Err(error) => {
+                                win32::report_message(Some(owner), &format!("{error:#}"), true);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let path = history_path.clone();
+                    let result = background.spawn(async move { maintain_database(&path, action, destination) }).await;
+                    match result {
+                        Ok(message) => win32::report_message(Some(owner), &message, false),
+                        Err(error) => win32::report_message(Some(owner), &format!("{error:#}"), true),
+                    }
+                }
                 Event::ChooseLegacyDatabase(owner) => {
                     let default = default_legacy_database();
                     match win32::choose_legacy_database(owner, default.as_deref().and_then(|path| path.parent())) {
@@ -282,6 +359,7 @@ fn start(cx: &mut App) -> Result<()> {
                     let settings = state.settings.borrow().clone();
                     let sender = sender.clone();
                     let import_sender = sender.clone();
+                    let maintenance_sender = sender.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(460.), px(410.)), cx);
                         let window_options = WindowOptions {
@@ -305,6 +383,11 @@ fn start(cx: &mut App) -> Result<()> {
                                     move |window| {
                                         if let Some(owner) = native_window(window) {
                                             let _ = import_sender.try_send(Event::ChooseLegacyDatabase(owner));
+                                        }
+                                    },
+                                    move |action, window| {
+                                        if let Some(owner) = native_window(window) {
+                                            let _ = maintenance_sender.try_send(Event::DatabaseMaintenance(action, owner));
                                         }
                                     },
                                     window,
@@ -339,6 +422,36 @@ fn start(cx: &mut App) -> Result<()> {
     })
     .detach();
     Ok(())
+}
+
+fn maintain_database(
+    path: &Path,
+    action: DatabaseAction,
+    destination: Option<PathBuf>,
+) -> Result<String> {
+    let mut history = History::open(path).context("Could not open Ditto history")?;
+    match action {
+        DatabaseAction::Backup => {
+            let destination = destination.context("No backup destination selected")?;
+            history
+                .backup_to(&destination)
+                .context("Could not back up the database. Choose a new file name if the file already exists.")?;
+            Ok(format!(
+                "Database backup created:\n\n{}",
+                destination.display()
+            ))
+        }
+        DatabaseAction::Compact => {
+            history
+                .compact()
+                .context("Could not compact the database")?;
+            Ok("Database compacted.".into())
+        }
+        DatabaseAction::Repair => {
+            history.repair().context("Could not repair the database")?;
+            Ok("Database indexes rebuilt and integrity checks passed.".into())
+        }
+    }
 }
 
 fn native_window(window: &Window) -> Option<HWND> {
@@ -672,10 +785,14 @@ impl QuickPaste {
         })();
         match result {
             Ok(()) => {
-                if mode != PasteMode::KeepOrder
-                    && let Err(error) = self.history.borrow_mut().bump_pasted_clips(&ids)
-                {
-                    eprintln!("Could not update clip order: {error}");
+                let mut history = self.history.borrow_mut();
+                let updated = if mode == PasteMode::KeepOrder {
+                    history.record_paste(&ids)
+                } else {
+                    history.bump_pasted_clips(&ids)
+                };
+                if let Err(error) = updated {
+                    eprintln!("Could not update pasted clips: {error}");
                 }
                 window.remove_window();
             }

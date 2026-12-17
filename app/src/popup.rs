@@ -1,18 +1,19 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use ditto_core::{Clip, Group, History, ROOT_GROUP_ID};
+use ditto_core::{Clip, Group, History, ROOT_GROUP_ID, Settings};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
+use crate::options::OptionsWindow;
 use crate::preview;
 use crate::win32::{self, Event, Listener};
 
@@ -46,37 +47,126 @@ pub fn run() {
     });
 }
 
+struct OptionsState {
+    settings: Cell<Settings>,
+    path: PathBuf,
+    history: Rc<RefCell<History>>,
+    listener: Rc<Listener>,
+}
+
+impl OptionsState {
+    fn prune(&self) -> Result<()> {
+        let settings = self.settings.get();
+        self.history.borrow_mut().prune(
+            settings
+                .max_saved_copies_enabled
+                .then_some(settings.max_saved_copies),
+            settings
+                .expire_after_enabled
+                .then_some(settings.expire_after_days),
+        )?;
+        Ok(())
+    }
+
+    fn apply(&self, settings: Settings) -> Result<()> {
+        let previous = self.settings.get();
+        let startup_changed = settings.start_with_windows != previous.start_with_windows;
+        self.listener.update_hotkey(settings.hotkey)?;
+        if startup_changed
+            && let Err(error) = win32::set_start_with_windows(settings.start_with_windows)
+        {
+            return self.restore_hotkey(previous, error);
+        }
+        if let Err(error) = settings
+            .save(&self.path)
+            .context("Could not save Ditto settings")
+        {
+            let error = if startup_changed {
+                match win32::set_start_with_windows(previous.start_with_windows) {
+                    Ok(()) => error,
+                    Err(restore) => error.context(format!(
+                        "Could not restore Windows startup setting: {restore:#}"
+                    )),
+                }
+            } else {
+                error
+            };
+            return self.restore_hotkey(previous, error);
+        }
+        self.settings.set(settings);
+        self.prune()
+            .context("Settings saved, but could not prune clipboard history")
+    }
+
+    fn restore_hotkey(&self, previous: Settings, error: anyhow::Error) -> Result<()> {
+        Err(match self.listener.update_hotkey(previous.hotkey) {
+            Ok(()) => error,
+            Err(restore) => error.context(format!(
+                "Could not restore the previous shortcut: {restore:#}"
+            )),
+        })
+    }
+}
+
 fn start(cx: &mut App) -> Result<()> {
     let directory =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
             .join("DittoRust");
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
+    let path = directory.join("settings.json");
+    let settings = Settings::load(&path).context("Could not load Ditto settings")?;
     let history = Rc::new(RefCell::new(
         History::open(directory.join("history.sqlite3")).context("Could not open Ditto history")?,
     ));
     let (sender, receiver) = async_channel::unbounded();
-    let listener = Rc::new(Listener::new(sender)?);
+    let listener = Rc::new(Listener::new(sender.clone(), settings.hotkey)?);
+    let state = Rc::new(OptionsState {
+        settings: Cell::new(settings),
+        path,
+        history,
+        listener,
+    });
+    state.prune().context("Could not prune clipboard history")?;
     cx.spawn(async move |cx| {
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
+        let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
+            if let Event::Clipboard(formats) = &event {
+                let description = preview::description(formats);
+                let thumbnail = preview::thumbnail(formats);
+                if let Err(error) = state.history.borrow_mut().capture_formats(
+                    formats,
+                    &description,
+                    thumbnail.as_deref(),
+                ) {
+                    eprintln!("Could not save clipboard history: {error}");
+                }
+                if let Err(error) = state.prune() {
+                    eprintln!("Could not prune clipboard history: {error}");
+                }
+            }
+            if let Event::Hotkey(_, hotkey) = event
+                && let Some((handle, view)) = &options
+                && handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.capture_registered_shortcut(hotkey, window, cx)
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             match event {
-                Event::Clipboard(formats) => {
-                    let description = preview::description(&formats);
-                    let thumbnail = preview::thumbnail(&formats);
-                    if let Err(error) = history.borrow_mut().capture_formats(
-                        &formats,
-                        &description,
-                        thumbnail.as_deref(),
-                    ) {
-                        eprintln!("Could not save clipboard history: {error}");
-                    }
+                Event::Clipboard(_) | Event::HistoryChanged => {
                     if let Some((handle, view)) = &active {
                         let _ = handle.update(cx, |_, _, cx| {
                             let _ = view.update(cx, |view, cx| view.refresh(false, cx));
                         });
                     }
                 }
-                Event::Show(target) => {
+                Event::Show(target) | Event::Hotkey(target, _) => {
                     if let Some((handle, view)) = &active
                         && let Ok(Some(hwnd)) = handle.update(cx, |_, window, cx| {
                             if !target.is_invalid() {
@@ -89,8 +179,8 @@ fn start(cx: &mut App) -> Result<()> {
                         continue;
                     }
 
-                    let history = history.clone();
-                    let listener = listener.clone();
+                    let history = state.history.clone();
+                    let listener = state.listener.clone();
                     let task = cx.update(|cx| {
                         let bounds = Bounds::centered(None, size(px(300.), px(300.)), cx);
                         let options = WindowOptions {
@@ -119,6 +209,59 @@ fn start(cx: &mut App) -> Result<()> {
                             active = None;
                             win32::report_startup_error(
                                 &error.context("Could not open Quick Paste"),
+                            );
+                        }
+                    }
+                }
+                Event::OpenOptions => {
+                    if let Some((handle, _)) = &options
+                        && let Ok(Some(hwnd)) =
+                            handle.update(cx, |_, window, _| native_window(window))
+                    {
+                        win32::focus_window(hwnd);
+                        continue;
+                    }
+
+                    let state = state.clone();
+                    let sender = sender.clone();
+                    let task = cx.update(|cx| {
+                        let bounds = Bounds::centered(None, size(px(460.), px(340.)), cx);
+                        let window_options = WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            kind: WindowKind::Normal,
+                            is_resizable: false,
+                            is_minimizable: false,
+                            ..Default::default()
+                        };
+                        gpui_kit::open_window(window_options, cx, move |window, cx| {
+                            window.set_window_title("Ditto Options");
+                            cx.new(|cx| {
+                                OptionsWindow::new(
+                                    state.settings.get(),
+                                    move |settings| {
+                                        state.apply(settings)?;
+                                        let _ = sender.try_send(Event::HistoryChanged);
+                                        Ok(())
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })
+                        })
+                    });
+                    match task.await {
+                        Ok((handle, view)) => {
+                            if let Ok(Some(hwnd)) =
+                                handle.update(cx, |_, window, _| native_window(window))
+                            {
+                                win32::focus_window(hwnd);
+                            }
+                            options = Some((handle, view.downgrade()));
+                        }
+                        Err(error) => {
+                            options = None;
+                            win32::report_startup_error(
+                                &error.context("Could not open Ditto Options"),
                             );
                         }
                     }

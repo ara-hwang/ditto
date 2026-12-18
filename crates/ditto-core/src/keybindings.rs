@@ -251,6 +251,7 @@ pub enum QuickPasteAction {
     ForceCloseWindow,
     RefreshList,
     DeleteAllNonUsedClips,
+    SetDragFileName,
     PasteCamelCase,
     PasteMultiImageHorizontal,
     PasteMultiImageVertical,
@@ -340,6 +341,7 @@ impl QuickPasteAction {
         Self::ForceCloseWindow,
         Self::RefreshList,
         Self::DeleteAllNonUsedClips,
+        Self::SetDragFileName,
         Self::PasteCamelCase,
         Self::PasteMultiImageHorizontal,
         Self::PasteMultiImageVertical,
@@ -430,6 +432,7 @@ impl QuickPasteAction {
             Self::ForceCloseWindow => 117,
             Self::RefreshList => 118,
             Self::DeleteAllNonUsedClips => 119,
+            Self::SetDragFileName => 121,
             Self::PasteCamelCase => 122,
             Self::PasteMultiImageHorizontal => 123,
             Self::PasteMultiImageVertical => 124,
@@ -520,6 +523,7 @@ impl QuickPasteAction {
             Self::ForceCloseWindow => "Force Close Window",
             Self::RefreshList => "Refresh List",
             Self::DeleteAllNonUsedClips => "Delete all non used clips",
+            Self::SetDragFileName => "Set Drag File Name",
             Self::PasteCamelCase => "Paste CamelCase",
             Self::PasteMultiImageHorizontal => "Paste Multiple Images Horizontally",
             Self::PasteMultiImageVertical => "Paste Multiple Images Vertically",
@@ -645,6 +649,7 @@ impl QuickPasteAction {
             Self::CopySelection => vec![single(ActionInput::ctrl_key(b'C'.into()))],
             Self::ForceCloseWindow => vec![single(ActionInput::shift_key(0x1B))], // Shift+Esc
             Self::RefreshList => vec![single(ActionInput::key(0x74))],            // F5
+            Self::SetDragFileName => vec![single(ActionInput::key(0x73))],        // F4
             _ => Vec::new(),
         }
     }
@@ -913,6 +918,17 @@ mod tests {
         let bindings = action.default_bindings();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].to_string(), "Ctrl+F2");
+    }
+
+    #[test]
+    fn set_drag_file_name_keeps_its_original_id_and_shortcut() {
+        let action = QuickPasteAction::SetDragFileName;
+        assert!(QuickPasteAction::ALL.contains(&action));
+        assert_eq!(action.xml_id(), 121);
+        assert_eq!(action.default_english(), "Set Drag File Name");
+        let bindings = action.default_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].to_string(), "F4");
     }
 
     #[test]

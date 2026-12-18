@@ -12,6 +12,7 @@ use ditto_core::keybindings::{
 };
 use ditto_core::paste::TextTransform;
 use ditto_core::search::SearchMode;
+use ditto_core::transfer;
 use ditto_core::{
     Clip, ClipOrder, ClipShortcut, Format, Group, History, Hotkey, HotkeyModifiers, ROOT_GROUP_ID,
     Settings, StickyOrder, default_legacy_database,
@@ -36,7 +37,8 @@ use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
 use crate::win32::{
-    self, ClipExport, Event, GroupCaptureTarget, Listener, ShortcutAction, TrayLabels,
+    self, ClipExport, DragClips, DragOutcome, Event, GroupCaptureTarget, Listener, ShortcutAction,
+    TrayLabels,
 };
 use crate::{legacy_import, preview};
 
@@ -44,6 +46,10 @@ const MATCH_LIMIT: u32 = 50;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
 const FOLDER_ASSET: &str = "icons/folder.svg";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How far the mouse moves with the button down before a row is dragged,
+/// Windows' default drag rectangle.
+const DRAG_THRESHOLD: Pixels = px(4.);
+const DRAG_FILE_NAME_LIFETIME: Duration = Duration::from_secs(2 * 60);
 
 struct PopupAssets;
 
@@ -1229,6 +1235,41 @@ fn start_with_history(
                         ),
                     }
                 }
+                Event::DragClips(drag) => {
+                    let data = clip_transfer::drag_data(
+                        &state.history.borrow(),
+                        &drag.ids,
+                        &state.settings.borrow(),
+                        drag.files_only,
+                        drag.file_name.as_deref(),
+                        &clip_transfer::drag_folder(),
+                    );
+                    if data
+                        .as_ref()
+                        .is_ok_and(|data| data.formats.is_empty() && data.file_drop.is_none())
+                    {
+                        continue;
+                    }
+                    let outcome = data.and_then(|data| {
+                        win32::drag_out(drag.window, &data.formats, data.file_drop.as_deref())
+                    });
+                    match outcome {
+                        Ok(outcome) => {
+                            if let Some((handle, view)) = &active {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.finish_drag(&drag.ids, outcome, window, cx)
+                                    })
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            let message =
+                                state.language.borrow().err_drag_clips(&format!("{error:#}"));
+                            win32::report_message(Some(drag.window), &message, true);
+                        }
+                    }
+                }
                 Event::ToggleCapture => {
                     if let Err(error) = state.toggle_capture() {
                         let message = state.language.borrow().capture_toggle_error(&error);
@@ -1560,6 +1601,11 @@ fn native_window(window: &Window) -> Option<HWND> {
 struct QuickPaste {
     history: Rc<RefCell<History>>,
     compare_left: Rc<Cell<Option<i64>>>,
+    /// The row a left mouse press started on, until a drag starts or the
+    /// button is released.
+    drag_start: Option<(usize, i64, Point<Pixels>)>,
+    /// The name set with Set Drag File Name and when it was set.
+    drag_file_name: Option<(String, Instant)>,
     database_generation: Rc<Cell<u64>>,
     loaded_generation: u64,
     listener: Rc<Listener>,
@@ -1632,6 +1678,7 @@ enum GroupEdit {
     CreateWithSelection,
     Rename(i64),
     QuickPasteText(i64),
+    DragFileName,
 }
 
 #[derive(Clone, Copy)]
@@ -1670,6 +1717,7 @@ enum MenuAction {
     CompareSelected,
     ImportClips,
     Export(ClipExport),
+    SetDragFileName,
     Options,
     Quit,
 }
@@ -1779,6 +1827,8 @@ impl QuickPaste {
         let mut view = Self {
             history: state.history.clone(),
             compare_left: state.compare_left.clone(),
+            drag_start: None,
+            drag_file_name: None,
             database_generation: state.database_generation.clone(),
             loaded_generation: state.database_generation.get(),
             listener: state.listener.clone(),
@@ -2129,6 +2179,9 @@ impl QuickPaste {
             QuickPasteAction::ExportToTextFile => self.export_selection(ClipExport::Text, window),
             QuickPasteAction::ExportToImageFile => self.export_selection(ClipExport::Image, window),
             QuickPasteAction::ImportClip => self.import_clips(window),
+            QuickPasteAction::SetDragFileName => {
+                self.edit_group(GroupEdit::DragFileName, window, cx)
+            }
             QuickPasteAction::MoveClipUp => self.reorder_selection(ClipOrder::Up, cx),
             QuickPasteAction::MoveClipDown => self.reorder_selection(ClipOrder::Down, cx),
             QuickPasteAction::MoveClipTop => self.reorder_selection(ClipOrder::Top, cx),
@@ -3147,6 +3200,7 @@ impl QuickPaste {
     fn edit_group(&mut self, edit: GroupEdit, window: &mut Window, cx: &mut Context<Self>) {
         let name = match edit {
             GroupEdit::Create | GroupEdit::CreateWithSelection => String::new(),
+            GroupEdit::DragFileName => self.current_drag_file_name().unwrap_or_default(),
             GroupEdit::Rename(id) => {
                 let result = self.history.borrow().group(id);
                 match result {
@@ -3178,10 +3232,10 @@ impl QuickPaste {
         };
         let placeholder = {
             let lang = self.language.borrow();
-            if matches!(edit, GroupEdit::QuickPasteText(_)) {
-                lang.quick_paste_text()
-            } else {
-                lang.group_name_placeholder()
+            match edit {
+                GroupEdit::QuickPasteText(_) => lang.quick_paste_text(),
+                GroupEdit::DragFileName => lang.drag_file_name_placeholder(),
+                _ => lang.group_name_placeholder(),
             }
         };
         let input = cx.new(|cx| {
@@ -3201,6 +3255,12 @@ impl QuickPaste {
         };
         let name = input.read(cx).value();
         let name = name.trim();
+        if matches!(edit, GroupEdit::DragFileName) {
+            let name = transfer::drag_file_name(name);
+            self.drag_file_name = (!name.is_empty()).then(|| (name, Instant::now()));
+            self.close_panel(window, cx);
+            return;
+        }
         if name.is_empty() && !matches!(edit, GroupEdit::QuickPasteText(_)) {
             let message = self.language.borrow().err_enter_group_name();
             self.show_error(message, cx);
@@ -3228,7 +3288,7 @@ impl QuickPaste {
                 .borrow_mut()
                 .create_group(name, self.group_id())
                 .map(|_| true),
-            GroupEdit::CreateWithSelection => unreachable!(),
+            GroupEdit::CreateWithSelection | GroupEdit::DragFileName => unreachable!(),
             GroupEdit::Rename(id) => self.history.borrow_mut().rename_group(id, name),
             GroupEdit::QuickPasteText(id) => self
                 .history
@@ -3448,6 +3508,7 @@ impl QuickPaste {
             MenuAction::CompareSelected => self.compare_selected(cx),
             MenuAction::ImportClips => self.import_clips(window),
             MenuAction::Export(kind) => self.export_selection(kind, window),
+            MenuAction::SetDragFileName => self.edit_group(GroupEdit::DragFileName, window, cx),
             MenuAction::Options => {
                 let _ = self.events.try_send(Event::OpenOptions);
             }
@@ -3503,6 +3564,84 @@ impl QuickPaste {
         };
         drop(lang);
         self.show_error(message, cx);
+    }
+
+    /// The name set with Set Drag File Name; original Ditto uses it for two
+    /// minutes.
+    fn current_drag_file_name(&self) -> Option<String> {
+        self.drag_file_name
+            .as_ref()
+            .filter(|(_, set)| set.elapsed() < DRAG_FILE_NAME_LIFETIME)
+            .map(|(name, _)| name.clone())
+    }
+
+    fn drag_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((index, id, start)) = self.drag_start else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) || self.editing() {
+            self.drag_start = None;
+            return;
+        }
+        let distance = event.position - start;
+        if distance.x.abs() < DRAG_THRESHOLD && distance.y.abs() < DRAG_THRESHOLD {
+            return;
+        }
+        self.drag_start = None;
+        if !self.selection.contains(id) {
+            self.select(index, false, false, cx);
+        }
+        let ids = self.selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(owner) = native_window(window) {
+            let _ = self.events.try_send(Event::DragClips(DragClips {
+                window: owner,
+                ids,
+                files_only: event.modifiers.control,
+                file_name: self.current_drag_file_name(),
+            }));
+        }
+    }
+
+    /// Marks dropped clips as pasted, as original Ditto does, and brings the
+    /// window back or closes it if the drag hid it.
+    fn finish_drag(
+        &mut self,
+        ids: &[i64],
+        outcome: DragOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome.dropped {
+            let move_to_top = self.settings.borrow().update_order_on_paste;
+            let scope = if self.starred_only {
+                ROOT_GROUP_ID
+            } else {
+                self.group_id()
+            };
+            let result = if move_to_top {
+                self.history
+                    .borrow_mut()
+                    .bump_pasted_clips_in_group(ids, scope)
+            } else {
+                self.history.borrow_mut().record_paste(ids)
+            };
+            if let Err(error) = result {
+                eprintln!("Could not update dragged clips: {error}");
+            }
+        }
+        if outcome.hidden && !self.settings.borrow().quick_paste.always_on_top {
+            self.dismiss(window, cx, false);
+            return;
+        }
+        if outcome.hidden
+            && let Some(hwnd) = native_window(window)
+        {
+            win32::show_quick_paste(hwnd, None);
+        }
+        self.refresh(false, cx);
     }
 
     fn import_clips(&self, window: &Window) {
@@ -3768,6 +3907,7 @@ impl QuickPaste {
                     lang.export_clips_to_image(),
                     MenuAction::Export(ClipExport::Image),
                 ),
+                (lang.set_drag_file_name(), MenuAction::SetDragFileName),
             ]
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;
@@ -4191,6 +4331,7 @@ impl QuickPaste {
                         GroupEdit::Create | GroupEdit::CreateWithSelection => lang.create(),
                         GroupEdit::Rename(_) => lang.rename(),
                         GroupEdit::QuickPasteText(_) => lang.editor_save(),
+                        GroupEdit::DragFileName => lang.ok(),
                     },
                 )
                 .on_click(cx.listener(|view, _, window, cx| view.submit_name(window, cx))),
@@ -4347,6 +4488,13 @@ impl Render for QuickPaste {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+                view.drag_moved(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _: &MouseUpEvent, _, _| view.drag_start = None),
+            )
             .when(self.rows.is_empty(), |list| {
                 list.child(div().p_2().child(if has_query {
                     lang.no_search_results(&raw_query)
@@ -4403,6 +4551,13 @@ impl Render for QuickPaste {
                             }
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, _, _| {
+                            view.drag_start =
+                                (!view.editing()).then_some((index, id, event.position));
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -4823,6 +4978,7 @@ fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPasteAction> {
         MenuAction::ImportClips => QuickPasteAction::ImportClip,
         MenuAction::Export(ClipExport::Text) => QuickPasteAction::ExportToTextFile,
         MenuAction::Export(ClipExport::Image) => QuickPasteAction::ExportToImageFile,
+        MenuAction::SetDragFileName => QuickPasteAction::SetDragFileName,
         _ => return None,
     })
 }

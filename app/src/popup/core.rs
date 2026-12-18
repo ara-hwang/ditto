@@ -45,6 +45,25 @@ impl QuickPaste {
             }
         })
         .detach();
+        let (search, search_replies) = match SearchWorker::start() {
+            Ok((worker, replies)) => {
+                let task = cx.spawn(async move |view, cx| {
+                    while let Ok(reply) = replies.recv().await {
+                        if view
+                            .update(cx, |view, cx| view.search_finished(reply, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                (Some(worker), Some(task))
+            }
+            Err(error) => {
+                eprintln!("Could not start the search thread: {error}");
+                (None, None)
+            }
+        };
         let mut view = Self {
             history: state.history.clone(),
             compare_left: state.compare_left.clone(),
@@ -61,12 +80,16 @@ impl QuickPaste {
             rows: Vec::new(),
             selection: Selection::default(),
             all_loaded: false,
+            has_more: false,
+            search,
+            search_generation: 0,
+            pending: None,
             list_focus: cx.focus_handle(),
             shortcut_focus: cx.focus_handle().tab_stop(true),
             settings: state.settings.clone(),
             settings_path: state.path.clone(),
             starred_only: false,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             current_group: None,
             panel: Panel::Closed,
             description: None,
@@ -81,6 +104,7 @@ impl QuickPaste {
                 ImageFormat::Png,
                 include_bytes!("../../../res/yellow_star_16_16.png").to_vec(),
             )),
+            _search_replies: search_replies,
         };
         view.refresh(true, cx);
         window.focus(&view.input.read(cx).focus_handle(cx), cx);
@@ -143,36 +167,205 @@ impl QuickPaste {
         }
         let limit = if self.all_loaded {
             u32::MAX
+        } else if reset {
+            PAGE_SIZE
         } else {
-            MATCH_LIMIT
+            u32::try_from(self.rows.len())
+                .unwrap_or(u32::MAX)
+                .max(PAGE_SIZE)
         };
+        self.load(0, limit, reset, AfterLoad::Nothing, cx);
+    }
+
+    /// Reads the next page when the list nears the end of the rows read so far.
+    pub(super) fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.has_more && self.pending.is_none() {
+            let offset = u32::try_from(self.rows.len()).unwrap_or(u32::MAX);
+            self.load(offset, PAGE_SIZE, false, AfterLoad::Nothing, cx);
+        }
+    }
+
+    /// Reads every remaining row, then does `after`.
+    pub(super) fn load_all(&mut self, after: AfterLoad, cx: &mut Context<Self>) {
+        if self.has_more {
+            self.load(0, u32::MAX, false, after, cx);
+        } else {
+            self.after_load(after, cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads rows `offset..offset + limit` of the current search. A search
+    /// with text runs on the background thread; the plain list reads from
+    /// the database straight away, since it only walks an index.
+    pub(super) fn load(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        reset: bool,
+        after: AfterLoad,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_generation += 1;
+        let query = self.input.read(cx).value().to_string();
+        let (reset, after) = match self.pending.take() {
+            // A newer request replaces one still running; keep what the
+            // older one still had to do.
+            Some(older) => (
+                reset || older.reset,
+                if after == AfterLoad::Nothing {
+                    older.after
+                } else {
+                    after
+                },
+            ),
+            None => (reset, after),
+        };
+        if !query.trim().is_empty()
+            && let Some(request) = self.background_request(&query, offset, limit)
+        {
+            self.pending = Some(PendingSearch {
+                request,
+                reset,
+                after,
+            });
+            return;
+        }
+        let result = self
+            .matching_page(&query, offset, limit)
+            .map_err(|error| error.to_string());
+        self.apply_rows(offset, limit, result, reset, after, cx);
+    }
+
+    fn background_request(&self, query: &str, offset: u32, limit: u32) -> Option<SearchRequest> {
+        let worker = self.search.as_ref()?;
+        let database = PathBuf::from(self.history.borrow().database_file()?);
+        let request = SearchRequest {
+            generation: self.search_generation,
+            database,
+            database_generation: self.database_generation.get(),
+            group_id: self.group_id(),
+            query: query.to_owned(),
+            options: self.settings.borrow().search,
+            starred_only: self.starred_only,
+            offset,
+            limit,
+        };
+        worker.send(request.clone()).then_some(request)
+    }
+
+    /// Takes rows the background thread read, unless a newer search has
+    /// replaced the one they answer.
+    pub(super) fn search_finished(&mut self, reply: SearchReply, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .pending
+            .take_if(|pending| pending.request == reply.request)
+        else {
+            return;
+        };
+        let SearchRequest { offset, limit, .. } = reply.request;
+        self.apply_rows(
+            offset,
+            limit,
+            reply.result,
+            pending.reset,
+            pending.after,
+            cx,
+        );
+    }
+
+    /// Finishes a search still running in the background right here, so an
+    /// action such as paste acts on the rows the search box asks for, not
+    /// on the rows from before the last keystroke.
+    pub(super) fn finish_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending.take() {
+            self.search_generation += 1;
+            let request = pending.request;
+            let result = self
+                .matching_page(&request.query, request.offset, request.limit)
+                .map_err(|error| error.to_string());
+            self.apply_rows(
+                request.offset,
+                request.limit,
+                result,
+                pending.reset,
+                pending.after,
+                cx,
+            );
+        }
+    }
+
+    fn apply_rows(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        result: std::result::Result<Vec<Clip>, String>,
+        reset: bool,
+        after: AfterLoad,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.row_ids();
-        let query = self.input.read(cx).value();
-        match self.matching_rows(&query, limit) {
-            Ok(rows) => {
-                self.rows = rows.into_iter().map(HistoryRow::from).collect();
+        match result {
+            Ok(clips) => {
+                self.has_more = limit != u32::MAX && clips.len() >= limit as usize;
+                if limit == u32::MAX {
+                    self.all_loaded = true;
+                }
+                let rows = clips.into_iter().map(HistoryRow::from);
+                if offset == 0 {
+                    self.rows = rows.collect();
+                } else {
+                    self.rows.truncate(offset as usize);
+                    self.rows.extend(rows);
+                }
                 self.error = None;
             }
             Err(error) => {
-                self.rows.clear();
-                self.error = Some(self.language.borrow().err_read_history(&error));
+                self.has_more = false;
+                if offset == 0 {
+                    self.rows.clear();
+                }
+                let language = self.language.borrow();
+                self.error = Some(if after == AfterLoad::SelectAll {
+                    language.err_select_history(&error)
+                } else {
+                    language.err_read_history(&error)
+                });
             }
         }
-        self.selection.refresh(&previous, &self.row_ids(), reset);
-        if reset {
-            self.scroll.set_offset(point(px(0.), px(0.)));
-        } else {
-            self.scroll.scroll_to_item(self.selection.cursor);
+        if offset == 0 {
+            self.selection.refresh(&previous, &self.row_ids(), reset);
+            if reset {
+                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            } else {
+                self.scroll
+                    .scroll_to_item(self.selection.cursor, ScrollStrategy::Nearest);
+            }
+        }
+        if self.error.is_none() {
+            self.after_load(after, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn matching_rows(&self, query: &str, limit: u32) -> Result<Vec<Clip>> {
-        Ok(self.history.borrow().quick_paste_search(
+    fn after_load(&mut self, after: AfterLoad, cx: &mut Context<Self>) {
+        match after {
+            AfterLoad::Nothing => {}
+            AfterLoad::SelectAll => self.selection.select_all(self.row_ids()),
+            AfterLoad::ExtendToLast => {
+                let last = self.rows.len().saturating_sub(1);
+                self.select(last, false, true, cx);
+            }
+        }
+    }
+
+    pub(super) fn matching_page(&self, query: &str, offset: u32, limit: u32) -> Result<Vec<Clip>> {
+        Ok(self.history.borrow().quick_paste_search_page(
             self.group_id(),
             query,
             self.settings.borrow().search,
             self.starred_only,
+            offset,
             limit,
         )?)
     }

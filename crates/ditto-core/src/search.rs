@@ -152,13 +152,34 @@ impl History {
         starred_only: bool,
         limit: u32,
     ) -> Result<Vec<Clip>> {
-        self.search_rows(group_id, query, limit, Some((options, starred_only)))
+        self.quick_paste_search_page(group_id, query, options, starred_only, 0, limit)
+    }
+
+    /// Like [`History::quick_paste_search`], but skips the first `offset`
+    /// matches, so a long list can be read one page at a time.
+    pub fn quick_paste_search_page(
+        &self,
+        group_id: i64,
+        query: &str,
+        options: SearchOptions,
+        starred_only: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Clip>> {
+        self.search_rows(
+            group_id,
+            query,
+            offset,
+            limit,
+            Some((options, starred_only)),
+        )
     }
 
     pub(super) fn search_rows(
         &self,
         group_id: i64,
         query: &str,
+        offset: u32,
         limit: u32,
         options: Option<(SearchOptions, bool)>,
     ) -> Result<Vec<Clip>> {
@@ -206,12 +227,17 @@ impl History {
                     Main.retentionProtected
              FROM Main {join} WHERE {scope} {starred} AND (?2 IS NULL OR instr(Main.searchText, ?2) > 0)
              ORDER BY Main.{sticky} DESC NULLS LAST, Main.bIsGroup ASC, Main.{order} DESC, Main.lID DESC
-             LIMIT ?3"
+             LIMIT ?3 OFFSET ?4"
         ))?;
         let legacy = options.is_none().then(|| query.to_lowercase());
-        let sql_limit = if advanced { -1 } else { i64::from(limit) };
-        let mut rows = statement.query(params![parent, legacy, sql_limit])?;
+        let (sql_limit, sql_offset) = if advanced {
+            (-1, 0)
+        } else {
+            (i64::from(limit), i64::from(offset))
+        };
+        let mut rows = statement.query(params![parent, legacy, sql_limit, sql_offset])?;
         let mut clips = Vec::new();
+        let mut skip = if advanced { offset } else { 0 };
         while clips.len() < limit as usize {
             let Some(row) = rows.next()? else { break };
             if let Some(matcher) = &matcher
@@ -219,6 +245,10 @@ impl History {
                     || targets.quick_paste && matches_column(row, 6, matcher)?
                     || targets.full_text && matches_column(row, 7, matcher)?)
             {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
                 continue;
             }
             clips.push(Clip {
@@ -274,6 +304,57 @@ fn matches_column(row: &Row<'_>, index: usize, matcher: &Matcher) -> Result<bool
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn pages_join_up_to_the_whole_list() -> Result<()> {
+        let mut history = History::initialize(Connection::open_in_memory()?)?;
+        for index in 0..25 {
+            let parity = if index % 2 == 0 { "even" } else { "odd" };
+            history.capture(&format!("clip {index} {parity}"))?;
+        }
+        let options = SearchOptions::default();
+        for query in ["", "even"] {
+            let whole =
+                history.quick_paste_search(ROOT_GROUP_ID, query, options, false, u32::MAX)?;
+            let mut paged = Vec::new();
+            loop {
+                let page = history.quick_paste_search_page(
+                    ROOT_GROUP_ID,
+                    query,
+                    options,
+                    false,
+                    paged.len() as u32,
+                    4,
+                )?;
+                let done = page.len() < 4;
+                paged.extend(page.into_iter().map(|clip| clip.id));
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(paged, whole.iter().map(|clip| clip.id).collect::<Vec<_>>());
+            assert_eq!(whole.len(), if query.is_empty() { 25 } else { 13 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_sees_what_the_writer_saved() -> Result<()> {
+        let dir =
+            tempfile::tempdir().map_err(|error| Error::ToSqlConversionFailure(error.into()))?;
+        let path = dir.path().join("history.sqlite3");
+        let mut writer = History::open(&path)?;
+        writer.capture("first")?;
+        let reader = History::open_reader(&path)?;
+        let search = |reader: &History| {
+            reader.quick_paste_search(ROOT_GROUP_ID, "", SearchOptions::default(), false, 10)
+        };
+        assert_eq!(search(&reader)?.len(), 1);
+        writer.capture("second")?;
+        assert_eq!(search(&reader)?[0].preview, "second");
+        assert!(reader.0.execute("DELETE FROM Main", []).is_err());
+        Ok(())
+    }
 
     #[test]
     fn targets_search_the_selected_fields_and_limit_after_matching() -> Result<()> {

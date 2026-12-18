@@ -72,6 +72,7 @@ impl QuickPaste {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.finish_search(cx);
         if let Some((index, plain_text)) = action.position_paste() {
             self.paste_position_in_app(index, plain_text, window, cx);
             return true;
@@ -195,6 +196,9 @@ impl QuickPaste {
             }
             QuickPasteAction::MoveSelectionDown => {
                 let cursor = self.selection.cursor;
+                if cursor + 1 >= self.rows.len() {
+                    self.load_more(cx);
+                }
                 self.select(
                     (cursor + 1).min(self.rows.len().saturating_sub(1)),
                     false,
@@ -431,6 +435,9 @@ impl QuickPaste {
                     return;
                 }
                 (false, true, "down") => {
+                    if cursor + 1 >= self.rows.len() {
+                        self.load_more(cx);
+                    }
                     self.select(
                         (cursor + 1).min(self.rows.len().saturating_sub(1)),
                         false,
@@ -448,7 +455,8 @@ impl QuickPaste {
                     return;
                 }
                 (false, true, "end") => {
-                    self.select(self.rows.len().saturating_sub(1), false, true, cx);
+                    self.finish_search(cx);
+                    self.load_all(AfterLoad::ExtendToLast, cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;

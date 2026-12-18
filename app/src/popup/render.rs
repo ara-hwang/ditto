@@ -35,8 +35,6 @@ impl Render for QuickPaste {
             .min_h_0()
             .bg(rgb(theme.odd_bg))
             .text_color(rgb(theme.odd_text))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
@@ -63,175 +61,243 @@ impl Render for QuickPaste {
                     lang.empty_history()
                 }))
             })
-            .children(self.rows.iter().enumerate().map(|(index, clip)| {
-                let id = clip.id;
-                let (background, foreground) =
-                    theme.row(index, self.selection.contains(id), active);
-                let whitespace_label = lang.whitespace_label();
-                let preview = if clip.preview.trim().is_empty() {
-                    whitespace_label.as_str()
-                } else {
-                    &clip.preview
-                };
-                div()
-                    .id(("clip", id as u64))
-                    .flex()
-                    .h(px(36.))
-                    .bg(rgb(background))
-                    .text_color(rgb(foreground))
-                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                        if !view.editing() {
-                            window.focus(&view.list_focus, cx);
-                            let mods = event.modifiers();
-                            let mouse_mods = HotkeyModifiers {
-                                ctrl: mods.control,
-                                alt: mods.alt,
-                                shift: mods.shift,
-                                win: false,
-                            };
-                            if event.click_count() == 2 {
-                                if !view.selection.contains(id) {
-                                    view.select(index, false, false, cx);
-                                }
-                                let input = ActionInput::Mouse {
-                                    modifiers: mouse_mods,
-                                    button: MouseAction::DoubleClick,
-                                };
-                                view.handle_action_input(input, Some(event.position()), window, cx);
-                            } else {
-                                view.select(index, mods.control, mods.shift, cx);
-                                let input = ActionInput::Mouse {
-                                    modifiers: mouse_mods,
-                                    button: MouseAction::Click,
-                                };
-                                view.handle_action_input(input, Some(event.position()), window, cx);
+            .when(!self.rows.is_empty(), |list| {
+                let lang = lang.clone();
+                let query = query.clone();
+                list.child(
+                    uniform_list(
+                        "clipboard-history-rows",
+                        self.rows.len(),
+                        cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
+                            if range.end + LOAD_AHEAD >= view.rows.len() && view.has_more {
+                                cx.defer_in(window, |view, _, cx| view.load_more(cx));
                             }
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &MouseDownEvent, _, _| {
-                            view.drag_start =
-                                (!view.editing()).then_some((index, id, event.position));
+                            let start = range.start;
+                            view.rows[range]
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, clip)| {
+                                    let index = start + offset;
+                                    let id = clip.id;
+                                    let (background, foreground) =
+                                        theme.row(index, view.selection.contains(id), active);
+                                    let whitespace_label = lang.whitespace_label();
+                                    let preview = if clip.preview.trim().is_empty() {
+                                        whitespace_label.as_str()
+                                    } else {
+                                        &clip.preview
+                                    };
+                                    div()
+                                        .id(("clip", id as u64))
+                                        .flex()
+                                        .h(px(36.))
+                                        .bg(rgb(background))
+                                        .text_color(rgb(foreground))
+                                        .on_click(cx.listener(
+                                            move |view, event: &ClickEvent, window, cx| {
+                                                if !view.editing() {
+                                                    window.focus(&view.list_focus, cx);
+                                                    let mods = event.modifiers();
+                                                    let mouse_mods = HotkeyModifiers {
+                                                        ctrl: mods.control,
+                                                        alt: mods.alt,
+                                                        shift: mods.shift,
+                                                        win: false,
+                                                    };
+                                                    if event.click_count() == 2 {
+                                                        if !view.selection.contains(id) {
+                                                            view.select(index, false, false, cx);
+                                                        }
+                                                        let input = ActionInput::Mouse {
+                                                            modifiers: mouse_mods,
+                                                            button: MouseAction::DoubleClick,
+                                                        };
+                                                        view.handle_action_input(
+                                                            input,
+                                                            Some(event.position()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        view.select(
+                                                            index,
+                                                            mods.control,
+                                                            mods.shift,
+                                                            cx,
+                                                        );
+                                                        let input = ActionInput::Mouse {
+                                                            modifiers: mouse_mods,
+                                                            button: MouseAction::Click,
+                                                        };
+                                                        view.handle_action_input(
+                                                            input,
+                                                            Some(event.position()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |view, event: &MouseDownEvent, _, _| {
+                                                    view.drag_start = (!view.editing())
+                                                        .then_some((index, id, event.position));
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |view, event: &MouseDownEvent, window, cx| {
+                                                    if !view.editing() {
+                                                        window.focus(&view.list_focus, cx);
+                                                        if !view.selection.contains(id) {
+                                                            view.select(index, false, false, cx);
+                                                        }
+                                                        let input = ActionInput::Mouse {
+                                                            modifiers: HotkeyModifiers {
+                                                                ctrl: event.modifiers.control,
+                                                                alt: event.modifiers.alt,
+                                                                shift: event.modifiers.shift,
+                                                                win: false,
+                                                            },
+                                                            button: MouseAction::RightClick,
+                                                        };
+                                                        view.handle_action_input(
+                                                            input,
+                                                            Some(event.position),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Middle,
+                                            cx.listener(
+                                                move |view, event: &MouseDownEvent, window, cx| {
+                                                    if !view.editing() {
+                                                        window.focus(&view.list_focus, cx);
+                                                        if !view.selection.contains(id) {
+                                                            view.select(index, false, false, cx);
+                                                        }
+                                                        let input = ActionInput::Mouse {
+                                                            modifiers: HotkeyModifiers {
+                                                                ctrl: event.modifiers.control,
+                                                                alt: event.modifiers.alt,
+                                                                shift: event.modifiers.shift,
+                                                                win: false,
+                                                            },
+                                                            button: MouseAction::MiddleClick,
+                                                        };
+                                                        view.handle_action_input(
+                                                            input,
+                                                            Some(event.position),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .when(clip.is_sticky, |row| {
+                                            row.border_l_2().border_color(rgb(0x2563eb))
+                                        })
+                                        .when_some(quick_paste_number(index), |row, number| {
+                                            row.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_end()
+                                                    .justify_center()
+                                                    .w(px(9.))
+                                                    .pb(px(2.))
+                                                    .border_r_1()
+                                                    .border_color(rgb(QUICK_PASTE_INDEX))
+                                                    .text_size(px(8.))
+                                                    .line_height(px(9.))
+                                                    .text_color(rgb(QUICK_PASTE_INDEX))
+                                                    .child(number.to_string()),
+                                            )
+                                        })
+                                        .when(clip.retention_protected, |row| {
+                                            row.child(
+                                                img(view.protected_icon.clone())
+                                                    .ml(px(2.))
+                                                    .size(px(16.))
+                                                    .self_center()
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
+                                        .when_some(clip.thumbnail.clone(), |row, thumbnail| {
+                                            row.child(
+                                                img(thumbnail)
+                                                    .w(px(68.))
+                                                    .h(px(34.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        })
+                                        .when(clip.is_group, |row| {
+                                            row.items_center()
+                                                .child(div().pl_1().child(folder_icon()))
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .pt(px(1.))
+                                                .px(px(5.))
+                                                .when(clip.is_group, |name| {
+                                                    name.font_weight(FontWeight::BOLD)
+                                                })
+                                                .line_clamp(2)
+                                                .child(
+                                                    StyledText::new(preview.to_owned())
+                                                        .with_highlights(
+                                                            search_ranges(preview, &query)
+                                                                .into_iter()
+                                                                .map(|range| {
+                                                                    (
+                                                                    range,
+                                                                    HighlightStyle {
+                                                                        color: Some(
+                                                                            rgb(theme
+                                                                                .search_highlight)
+                                                                            .into(),
+                                                                        ),
+                                                                        ..Default::default()
+                                                                    },
+                                                                )
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .when(clip.is_sticky, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .self_center()
+                                                    .px_1()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(0x2563eb))
+                                                    .child(lang.pin_badge()),
+                                            )
+                                        })
+                                })
+                                .collect::<Vec<_>>()
                         }),
                     )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                            if !view.editing() {
-                                window.focus(&view.list_focus, cx);
-                                if !view.selection.contains(id) {
-                                    view.select(index, false, false, cx);
-                                }
-                                let input = ActionInput::Mouse {
-                                    modifiers: HotkeyModifiers {
-                                        ctrl: event.modifiers.control,
-                                        alt: event.modifiers.alt,
-                                        shift: event.modifiers.shift,
-                                        win: false,
-                                    },
-                                    button: MouseAction::RightClick,
-                                };
-                                view.handle_action_input(input, Some(event.position), window, cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                            if !view.editing() {
-                                window.focus(&view.list_focus, cx);
-                                if !view.selection.contains(id) {
-                                    view.select(index, false, false, cx);
-                                }
-                                let input = ActionInput::Mouse {
-                                    modifiers: HotkeyModifiers {
-                                        ctrl: event.modifiers.control,
-                                        alt: event.modifiers.alt,
-                                        shift: event.modifiers.shift,
-                                        win: false,
-                                    },
-                                    button: MouseAction::MiddleClick,
-                                };
-                                view.handle_action_input(input, Some(event.position), window, cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .when(clip.is_sticky, |row| {
-                        row.border_l_2().border_color(rgb(0x2563eb))
-                    })
-                    .when_some(quick_paste_number(index), |row, number| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_end()
-                                .justify_center()
-                                .w(px(9.))
-                                .pb(px(2.))
-                                .border_r_1()
-                                .border_color(rgb(QUICK_PASTE_INDEX))
-                                .text_size(px(8.))
-                                .line_height(px(9.))
-                                .text_color(rgb(QUICK_PASTE_INDEX))
-                                .child(number.to_string()),
-                        )
-                    })
-                    .when(clip.retention_protected, |row| {
-                        row.child(
-                            img(self.protected_icon.clone())
-                                .ml(px(2.))
-                                .size(px(16.))
-                                .self_center()
-                                .flex_shrink_0(),
-                        )
-                    })
-                    .when_some(clip.thumbnail.clone(), |row, thumbnail| {
-                        row.child(
-                            img(thumbnail)
-                                .w(px(68.))
-                                .h(px(34.))
-                                .flex_shrink_0()
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    })
-                    .when(clip.is_group, |row| {
-                        row.items_center().child(div().pl_1().child(folder_icon()))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .pt(px(1.))
-                            .px(px(5.))
-                            .when(clip.is_group, |name| name.font_weight(FontWeight::BOLD))
-                            .line_clamp(2)
-                            .child(StyledText::new(preview.to_owned()).with_highlights(
-                                search_ranges(preview, &query).into_iter().map(|range| {
-                                    (
-                                        range,
-                                        HighlightStyle {
-                                            color: Some(rgb(theme.search_highlight).into()),
-                                            ..Default::default()
-                                        },
-                                    )
-                                }),
-                            )),
-                    )
-                    .when(clip.is_sticky, |row| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .self_center()
-                                .px_1()
-                                .text_size(px(10.))
-                                .text_color(rgb(0x2563eb))
-                                .child(lang.pin_badge()),
-                        )
-                    })
-            }));
+                    .size_full()
+                    .track_scroll(&self.scroll),
+                )
+            });
         let body = div()
             .relative()
             .min_w_0()

@@ -43,7 +43,7 @@ impl QuickPaste {
                 .flatten()
         });
         let row_y = px(36. * (self.selection.cursor + 1) as f32)
-            + self.scroll.offset().y
+            + self.scroll.0.borrow().base_handle.offset().y
             + if self.current_group.is_some() {
                 px(27.)
             } else {
@@ -111,7 +111,7 @@ impl QuickPaste {
             };
             let index = selected[next % selected.len()];
             self.selection.cursor = index;
-            self.scroll.scroll_to_item(index);
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
             cx.notify();
             index
         } else {

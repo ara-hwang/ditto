@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::Hotkey;
+use crate::{Format, Hotkey};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DuplicatePolicy {
@@ -21,6 +21,89 @@ pub struct RegexExclusion {
 pub const REGEX_EXCLUSION_COUNT: usize = 15;
 pub const MAX_CAPTURE_DELAY_MS: u32 = 0x7fff_ffff;
 
+/// The clipboard formats saved when the Supported Types list is empty: the
+/// ones this port has always saved.
+pub const DEFAULT_SUPPORTED_TYPES: [&str; 6] = [
+    "CF_UNICODETEXT",
+    "Rich Text Format",
+    "CF_HDROP",
+    "CF_DIB",
+    "HTML Format",
+    "PNG",
+];
+
+/// The types offered under Primary Clipboard Types when adding a supported
+/// type, as in original Ditto's Add Supported Type dialog, without the
+/// standard formats that are GDI handles rather than data and cannot be saved.
+pub const PRIMARY_TYPES: [&str; 18] = [
+    "CF_TEXT",
+    "CF_SYLK",
+    "CF_DIF",
+    "CF_TIFF",
+    "CF_OEMTEXT",
+    "CF_DIB",
+    "CF_PENDATA",
+    "CF_RIFF",
+    "CF_WAVE",
+    "CF_UNICODETEXT",
+    "CF_HDROP",
+    "CF_LOCALE",
+    "CF_DIBV5",
+    "Rich Text Format",
+    "Rich Text Format Without Objects",
+    "RichEdit Text and Objects",
+    "HTML Format",
+    "PNG",
+];
+
+/// Standard clipboard formats that hold GDI handles, which cannot be saved.
+const HANDLE_TYPES: [&str; 8] = [
+    "CF_BITMAP",
+    "CF_METAFILEPICT",
+    "CF_PALETTE",
+    "CF_ENHMETAFILE",
+    "CF_OWNERDISPLAY",
+    "CF_DSPBITMAP",
+    "CF_DSPMETAFILEPICT",
+    "CF_DSPENHMETAFILE",
+];
+
+/// The name of a standard clipboard format, as original Ditto shows it.
+pub fn standard_type_name(id: u32) -> Option<&'static str> {
+    Some(match id {
+        1 => "CF_TEXT",
+        2 => "CF_BITMAP",
+        3 => "CF_METAFILEPICT",
+        4 => "CF_SYLK",
+        5 => "CF_DIF",
+        6 => "CF_TIFF",
+        7 => "CF_OEMTEXT",
+        8 => "CF_DIB",
+        9 => "CF_PALETTE",
+        10 => "CF_PENDATA",
+        11 => "CF_RIFF",
+        12 => "CF_WAVE",
+        13 => "CF_UNICODETEXT",
+        14 => "CF_ENHMETAFILE",
+        15 => "CF_HDROP",
+        16 => "CF_LOCALE",
+        17 => "CF_DIBV5",
+        0x80 => "CF_OWNERDISPLAY",
+        0x81 => "CF_DSPTEXT",
+        0x82 => "CF_DSPBITMAP",
+        0x83 => "CF_DSPMETAFILEPICT",
+        0x8E => "CF_DSPENHMETAFILE",
+        _ => return None,
+    })
+}
+
+/// Whether a clipboard format of this name can be saved: not empty, not one
+/// of the GDI handle formats.
+pub fn can_save_type(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains('\0') && !HANDLE_TYPES.contains(&name)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct CaptureSettings {
@@ -33,6 +116,33 @@ pub struct CaptureSettings {
     pub duplicates: DuplicatePolicy,
     pub save_current: Option<Hotkey>,
     pub copy_and_save: Option<Hotkey>,
+    /// The clipboard formats to save, by name, as in original Ditto's
+    /// Supported Types page.
+    pub supported_types: Vec<String>,
+}
+
+impl CaptureSettings {
+    /// The formats to read from the clipboard, in list order without repeats;
+    /// the defaults when the list holds none that can be saved.
+    pub fn supported_formats(&self) -> Vec<Format> {
+        let mut formats = Vec::new();
+        for name in &self.supported_types {
+            let name = name.trim();
+            if can_save_type(name) {
+                let format = Format::from_name(name.to_owned());
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
+        }
+        if formats.is_empty() {
+            formats = DEFAULT_SUPPORTED_TYPES
+                .iter()
+                .map(|name| Format::from_name((*name).to_owned()))
+                .collect();
+        }
+        formats
+    }
 }
 
 impl Default for CaptureSettings {
@@ -47,6 +157,7 @@ impl Default for CaptureSettings {
             duplicates: DuplicatePolicy::default(),
             save_current: None,
             copy_and_save: None,
+            supported_types: DEFAULT_SUPPORTED_TYPES.map(String::from).to_vec(),
         }
     }
 }
@@ -129,6 +240,50 @@ impl CaptureFilters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_types_choose_the_saved_formats() {
+        let defaults = CaptureSettings::default().supported_formats();
+        assert_eq!(
+            defaults,
+            [
+                Format::UnicodeText,
+                Format::Rtf,
+                Format::FileDrop,
+                Format::Dib,
+                Format::Html,
+                Format::Png,
+            ]
+        );
+        let settings = CaptureSettings {
+            supported_types: vec![
+                " CF_TEXT ".into(),
+                "CF_UNICODETEXT".into(),
+                "CF_TEXT".into(),
+                "CF_BITMAP".into(),
+                String::new(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.supported_formats(),
+            [Format::Other("CF_TEXT".into()), Format::UnicodeText]
+        );
+        let unusable = CaptureSettings {
+            supported_types: vec!["CF_ENHMETAFILE".into()],
+            ..Default::default()
+        };
+        assert_eq!(unusable.supported_formats(), defaults);
+        assert!(PRIMARY_TYPES.iter().all(|name| can_save_type(name)));
+        assert_eq!(standard_type_name(13), Some("CF_UNICODETEXT"));
+        assert_eq!(standard_type_name(0xC000), None);
+        assert!(!can_save_type(standard_type_name(2).unwrap()));
+        assert!(
+            DEFAULT_SUPPORTED_TYPES
+                .iter()
+                .all(|name| PRIMARY_TYPES.contains(name))
+        );
+    }
 
     #[test]
     fn executable_lists_use_wildcards_case_insensitively_and_exclusion_wins() {

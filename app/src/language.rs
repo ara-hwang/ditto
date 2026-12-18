@@ -366,6 +366,74 @@ impl Language {
         self.fallback("Capture", "캡처")
     }
 
+    // --- Options: Supported Types ---
+
+    pub fn supported_types_tab(&self) -> String {
+        if self.is_korean() {
+            self.ui_string("SupportedTypesTitle", "지원 형식")
+        } else {
+            self.ui_string("SupportedTypesTitle", "Supported Types")
+        }
+    }
+
+    pub fn supported_types_add(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Supported_Types", 1015, "Add", "추가")
+    }
+
+    pub fn supported_types_delete(&self) -> String {
+        self.ui_id_with_ko("Ditto_Options_Supported_Types", 1016, "Delete", "삭제")
+    }
+
+    pub fn supported_types_current(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Supported_Types",
+            2128,
+            "Current Clipboard Types",
+            "현재 클립보드 형식",
+        )
+    }
+
+    pub fn supported_types_primary(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Supported_Types",
+            2145,
+            "Primary Clipboard Types",
+            "주 클립보드 형식",
+        )
+    }
+
+    pub fn supported_types_custom(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Supported_Types",
+            2130,
+            "Custom Clipboard Type",
+            "사용자 정의 형식",
+        )
+    }
+
+    pub fn supported_types_add_title(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Options_Supported_Types_Add",
+            -1,
+            "Add Supported Type",
+            "지원 형식 추가",
+        )
+    }
+
+    pub fn supported_types_hint(&self) -> String {
+        self.fallback(
+            "Ditto saves only these clipboard formats. Removing a format stops new copies from keeping it.",
+            "Ditto는 이 클립보드 형식만 저장합니다. 형식을 삭제하면 이후 복사에서 그 형식을 저장하지 않습니다.",
+        )
+    }
+
+    pub fn supported_types_clipboard_empty(&self) -> String {
+        self.fallback(
+            "The clipboard has no formats that Ditto can save.",
+            "클립보드에 Ditto가 저장할 수 있는 형식이 없습니다.",
+        )
+    }
+
     pub fn capture_include(&self) -> String {
         self.fallback("Include executables", "포함할 실행 파일")
     }
@@ -2746,6 +2814,25 @@ mod tests {
         assert!(ko.clipboard_restore_delay().contains("복원"));
         assert!(ko.paste_executable_hint().contains("실행 파일"));
         assert!(ko.elevated_paste_cancelled().contains("취소"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_supported_types() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.supported_types_tab(), "Supported Types");
+        assert_eq!(ko.supported_types_tab(), "지원 형식");
+        assert_eq!(en.supported_types_add(), "Add");
+        assert_eq!(ko.supported_types_delete(), "삭제");
+        assert_eq!(ko.supported_types_current(), "현재 클립보드 형식");
+        assert_eq!(ko.supported_types_primary(), "주 클립보드 형식");
+        assert_eq!(ko.supported_types_custom(), "사용자 정의 형식");
+        assert_eq!(en.supported_types_add_title(), "Add Supported Type");
+        assert_eq!(ko.supported_types_add_title(), "지원 형식 추가");
+        assert!(ko.supported_types_clipboard_empty().contains("클립보드"));
         Ok(())
     }
 

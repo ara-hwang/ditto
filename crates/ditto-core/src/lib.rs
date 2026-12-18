@@ -57,7 +57,7 @@ impl Format {
         }
     }
 
-    fn from_name(name: String) -> Self {
+    pub fn from_name(name: String) -> Self {
         Self::ALL
             .into_iter()
             .find(|format| format.name() == name)

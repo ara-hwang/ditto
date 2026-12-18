@@ -67,6 +67,7 @@ impl QuickPaste {
         let mut view = Self {
             history: state.history.clone(),
             compare_left: state.compare_left.clone(),
+            last_search: state.last_search.clone(),
             drag_start: None,
             drag_file_name: None,
             database_generation: state.database_generation.clone(),
@@ -132,6 +133,7 @@ impl QuickPaste {
     ) {
         self.save_window_bounds(window);
         self.close_description(cx);
+        self.remember_search(cx);
         if restore_target && !self.target.is_invalid() {
             win32::focus_window(self.target);
         }
@@ -406,6 +408,75 @@ impl QuickPaste {
             self.settings.replace(settings);
         }
         self.refresh(true, cx);
+    }
+
+    /// Keeps the search box's text for Apply Last Search, as original Ditto
+    /// does when the search box loses its text or the window closes.
+    pub(super) fn remember_search(&self, cx: &App) {
+        let query = self.input.read(cx).value();
+        if !query.trim().is_empty() {
+            self.last_search.replace(query.to_string());
+        }
+    }
+
+    /// Puts `text` in the search box and searches for it.
+    pub(super) fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            input.focus(window, cx);
+        });
+        self.refresh(true, cx);
+    }
+
+    /// Filter On Selected Clip: searches for the selected clip's text.
+    pub(super) fn filter_on_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .rows
+            .get(self.selection.cursor)
+            .filter(|row| self.selection.contains(row.id))
+            .map(|row| {
+                row.preview
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|text| !text.is_empty())
+        else {
+            return;
+        };
+        self.remember_search(cx);
+        self.set_search(&text, window, cx);
+    }
+
+    pub(super) fn apply_last_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.last_search.borrow().clone();
+        if !last.is_empty() {
+            self.set_search(&last, window, cx);
+        }
+    }
+
+    pub(super) fn toggle_search_method(&mut self, cx: &mut Context<Self>) {
+        let mode = self.settings.borrow().search.mode.toggled();
+        self.change_search(SearchAction::Mode(mode), cx);
+    }
+
+    /// Set Transparency N%: 0 turns transparency off, as in original Ditto.
+    pub(super) fn set_transparency(
+        &mut self,
+        percent: u8,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.quick_paste.transparency_enabled = percent > 0;
+            if percent > 0 {
+                settings.quick_paste.transparency_percent = percent;
+            }
+        }
+        self.save_quick_paste_settings(window, cx);
     }
 
     pub(super) fn save_quick_paste_settings(&mut self, window: &Window, cx: &mut Context<Self>) {

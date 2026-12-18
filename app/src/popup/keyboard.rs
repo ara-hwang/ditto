@@ -122,6 +122,7 @@ impl QuickPaste {
             QuickPasteAction::NewClip => self.edit_clip(true, window, cx),
             QuickPasteAction::EditClip => self.edit_clip(false, window, cx),
             QuickPasteAction::CancelFilter => {
+                self.remember_search(cx);
                 self.starred_only = false;
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -234,6 +235,13 @@ impl QuickPaste {
                         settings.quick_paste.transparency_percent.saturating_sub(5);
                 }
                 self.save_quick_paste_settings(window, cx);
+            }
+            QuickPasteAction::FilterOnSelectedClip => self.filter_on_selected(window, cx),
+            QuickPasteAction::ApplyLastSearch => self.apply_last_search(window, cx),
+            QuickPasteAction::ToggleSearchMethod => self.toggle_search_method(cx),
+            action if action.transparency_percent().is_some() => {
+                let percent = action.transparency_percent().unwrap_or_default();
+                self.set_transparency(percent, window, cx);
             }
             QuickPasteAction::CopySelection => {
                 self.transfer_selection(SelectionAction::Copy, window, cx);

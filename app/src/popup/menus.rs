@@ -232,6 +232,7 @@ impl QuickPaste {
                 (lang.paste(), MenuAction::Paste(PasteMode::Normal)),
                 (lang.copy_selection(), MenuAction::CopySelection),
                 (lang.view_full_description(), MenuAction::Description(id)),
+                (lang.filter_on_selected_clip(), MenuAction::FilterOnSelected),
                 (
                     format!("{}  ›", lang.special_paste()),
                     MenuAction::Context(ContextMenu::SpecialPaste),

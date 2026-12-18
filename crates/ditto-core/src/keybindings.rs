@@ -210,6 +210,7 @@ pub enum QuickPasteAction {
     MoveClipUp,
     MoveClipDown,
     MoveClipTop,
+    FilterOnSelectedClip,
     PasteUpperCase,
     PasteLowerCase,
     PasteCapitalize,
@@ -232,16 +233,27 @@ pub enum QuickPasteAction {
     MakeLastSticky,
     RemoveSticky,
     PasteAddCurrentTime,
-    GlobalHotKeys,
     ImportClip,
+    GlobalHotKeys,
     ReplaceTopStickyClip,
     ToggleClipboardConnection,
     MoveSelectionUp,
     MoveSelectionDown,
     ToggleDescriptionWordWrap,
+    ApplyLastSearch,
+    ToggleSearchMethod,
+    MoveClipLast,
     PasteDontMoveClip,
     PasteTrimWhiteSpace,
-    MoveClipLast,
+    TransparencyNone,
+    Transparency5,
+    Transparency10,
+    Transparency15,
+    Transparency20,
+    Transparency25,
+    Transparency30,
+    Transparency35,
+    Transparency40,
     TransparencyToggle,
     TransparencyIncrease,
     TransparencyDecrease,
@@ -300,6 +312,7 @@ impl QuickPasteAction {
         Self::MoveClipUp,
         Self::MoveClipDown,
         Self::MoveClipTop,
+        Self::FilterOnSelectedClip,
         Self::PasteUpperCase,
         Self::PasteLowerCase,
         Self::PasteCapitalize,
@@ -322,16 +335,27 @@ impl QuickPasteAction {
         Self::MakeLastSticky,
         Self::RemoveSticky,
         Self::PasteAddCurrentTime,
-        Self::GlobalHotKeys,
         Self::ImportClip,
+        Self::GlobalHotKeys,
         Self::ReplaceTopStickyClip,
         Self::ToggleClipboardConnection,
         Self::MoveSelectionUp,
         Self::MoveSelectionDown,
         Self::ToggleDescriptionWordWrap,
+        Self::ApplyLastSearch,
+        Self::ToggleSearchMethod,
+        Self::MoveClipLast,
         Self::PasteDontMoveClip,
         Self::PasteTrimWhiteSpace,
-        Self::MoveClipLast,
+        Self::TransparencyNone,
+        Self::Transparency5,
+        Self::Transparency10,
+        Self::Transparency15,
+        Self::Transparency20,
+        Self::Transparency25,
+        Self::Transparency30,
+        Self::Transparency35,
+        Self::Transparency40,
         Self::TransparencyToggle,
         Self::TransparencyIncrease,
         Self::TransparencyDecrease,
@@ -391,6 +415,7 @@ impl QuickPasteAction {
             Self::MoveClipUp => 38,
             Self::MoveClipDown => 39,
             Self::MoveClipTop => 40,
+            Self::FilterOnSelectedClip => 41,
             Self::PasteUpperCase => 42,
             Self::PasteLowerCase => 43,
             Self::PasteCapitalize => 44,
@@ -413,16 +438,27 @@ impl QuickPasteAction {
             Self::MakeLastSticky => 79,
             Self::RemoveSticky => 80,
             Self::PasteAddCurrentTime => 81,
+            Self::ImportClip => 82,
             Self::GlobalHotKeys => 83,
-            Self::ImportClip => 84,
-            Self::ReplaceTopStickyClip => 86,
+            Self::ReplaceTopStickyClip => 85,
             Self::ToggleClipboardConnection => 88,
             Self::MoveSelectionUp => 89,
             Self::MoveSelectionDown => 90,
             Self::ToggleDescriptionWordWrap => 91,
+            Self::ApplyLastSearch => 92,
+            Self::ToggleSearchMethod => 93,
+            Self::MoveClipLast => 95,
             Self::PasteDontMoveClip => 96,
             Self::PasteTrimWhiteSpace => 97,
-            Self::MoveClipLast => 99,
+            Self::TransparencyNone => 98,
+            Self::Transparency5 => 99,
+            Self::Transparency10 => 100,
+            Self::Transparency15 => 101,
+            Self::Transparency20 => 102,
+            Self::Transparency25 => 103,
+            Self::Transparency30 => 104,
+            Self::Transparency35 => 105,
+            Self::Transparency40 => 106,
             Self::TransparencyToggle => 107,
             Self::TransparencyIncrease => 108,
             Self::TransparencyDecrease => 109,
@@ -482,6 +518,7 @@ impl QuickPasteAction {
             Self::MoveClipUp => "Move Clip Up",
             Self::MoveClipDown => "Move Clip Down",
             Self::MoveClipTop => "Move Clip Top",
+            Self::FilterOnSelectedClip => "Filter On Selected Clip",
             Self::PasteUpperCase => "Paste Upper Case",
             Self::PasteLowerCase => "Paste Lower Case",
             Self::PasteCapitalize => "Paste Capitalize",
@@ -511,6 +548,17 @@ impl QuickPasteAction {
             Self::MoveSelectionUp => "Move Selection Up",
             Self::MoveSelectionDown => "Move Selection Down",
             Self::ToggleDescriptionWordWrap => "Toggle Description Word Wrap",
+            Self::ApplyLastSearch => "Apply Last Search",
+            Self::ToggleSearchMethod => "Toggle Search Method",
+            Self::TransparencyNone => "Set Transparency None",
+            Self::Transparency5 => "Set Transparency 5%",
+            Self::Transparency10 => "Set Transparency 10%",
+            Self::Transparency15 => "Set Transparency 15%",
+            Self::Transparency20 => "Set Transparency 20%",
+            Self::Transparency25 => "Set Transparency 25%",
+            Self::Transparency30 => "Set Transparency 30%",
+            Self::Transparency35 => "Set Transparency 35%",
+            Self::Transparency40 => "Set Transparency 40%",
             Self::PasteDontMoveClip => "Paste, Don't Change Clip Order",
             Self::PasteTrimWhiteSpace => "Paste, Trim White Space",
             Self::MoveClipLast => "Move Clip Last",
@@ -567,6 +615,22 @@ impl QuickPasteAction {
             Self::PastePosition8PlainText => Some((7, true)),
             Self::PastePosition9PlainText => Some((8, true)),
             Self::PastePosition10PlainText => Some((9, true)),
+            _ => None,
+        }
+    }
+
+    /// The percent a "Set Transparency" action picks; 0 turns it off.
+    pub const fn transparency_percent(self) -> Option<u8> {
+        match self {
+            Self::TransparencyNone => Some(0),
+            Self::Transparency5 => Some(5),
+            Self::Transparency10 => Some(10),
+            Self::Transparency15 => Some(15),
+            Self::Transparency20 => Some(20),
+            Self::Transparency25 => Some(25),
+            Self::Transparency30 => Some(30),
+            Self::Transparency35 => Some(35),
+            Self::Transparency40 => Some(40),
             _ => None,
         }
     }
@@ -876,10 +940,10 @@ mod tests {
             ),
             (
                 QuickPasteAction::ReplaceTopStickyClip,
-                86,
+                85,
                 "Replace Top Sticky Clip",
             ),
-            (QuickPasteAction::MoveClipLast, 99, "Move Clip Last"),
+            (QuickPasteAction::MoveClipLast, 95, "Move Clip Last"),
             (
                 QuickPasteAction::SelectLeftSideCompare,
                 31,
@@ -900,7 +964,28 @@ mod tests {
                 36,
                 "Export To Image File",
             ),
-            (QuickPasteAction::ImportClip, 84, "Import Clip"),
+            (QuickPasteAction::ImportClip, 82, "Import Clip"),
+            (
+                QuickPasteAction::FilterOnSelectedClip,
+                41,
+                "Filter On Selected Clip",
+            ),
+            (QuickPasteAction::ApplyLastSearch, 92, "Apply Last Search"),
+            (
+                QuickPasteAction::ToggleSearchMethod,
+                93,
+                "Toggle Search Method",
+            ),
+            (
+                QuickPasteAction::TransparencyNone,
+                98,
+                "Set Transparency None",
+            ),
+            (
+                QuickPasteAction::Transparency40,
+                106,
+                "Set Transparency 40%",
+            ),
         ] {
             assert!(QuickPasteAction::ALL.contains(&action));
             assert_eq!(action.xml_id(), id);
@@ -908,6 +993,19 @@ mod tests {
             // Original Ditto ships these without a default shortcut.
             assert!(action.default_bindings().is_empty());
         }
+    }
+
+    #[test]
+    fn transparency_steps_pick_their_percent() {
+        let steps: Vec<_> = QuickPasteAction::ALL
+            .iter()
+            .filter_map(|action| action.transparency_percent())
+            .collect();
+        assert_eq!(steps, [0, 5, 10, 15, 20, 25, 30, 35, 40]);
+        assert_eq!(
+            QuickPasteAction::TransparencyToggle.transparency_percent(),
+            None
+        );
     }
 
     #[test]

@@ -97,6 +97,7 @@ pub(super) fn start_with_history(
         database_generation: Rc::new(Cell::new(0)),
         listener,
         compare_left: Rc::new(Cell::new(None)),
+        last_search: Rc::new(RefCell::new(String::new())),
     });
     if let Err(error) = state.update_hotkeys(&state.settings.borrow(), &state.language.borrow()) {
         win32::report_message(None, &format!("{error:#}"), true);

@@ -143,6 +143,7 @@ impl QuickPaste {
             MenuAction::ImportClips => self.import_clips(window),
             MenuAction::Export(kind) => self.export_selection(kind, window),
             MenuAction::SetDragFileName => self.edit_group(GroupEdit::DragFileName, window, cx),
+            MenuAction::FilterOnSelected => self.filter_on_selected(window, cx),
             MenuAction::Options => {
                 let _ = self.events.try_send(Event::OpenOptions);
             }

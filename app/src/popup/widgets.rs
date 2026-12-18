@@ -190,6 +190,7 @@ pub(super) fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPas
         MenuAction::Export(ClipExport::Text) => QuickPasteAction::ExportToTextFile,
         MenuAction::Export(ClipExport::Image) => QuickPasteAction::ExportToImageFile,
         MenuAction::SetDragFileName => QuickPasteAction::SetDragFileName,
+        MenuAction::FilterOnSelected => QuickPasteAction::FilterOnSelectedClip,
         _ => return None,
     })
 }

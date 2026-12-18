@@ -64,6 +64,7 @@ const OPTIONS: u32 = 3;
 const IMPORT_LEGACY: u32 = 4;
 const TOGGLE_CAPTURE: u32 = 5;
 const SAVE_CURRENT: u32 = 6;
+const IMPORT_CLIPS: u32 = 7;
 
 #[derive(Clone, Copy)]
 pub struct GroupCaptureTarget {
@@ -84,9 +85,20 @@ pub enum Event {
     HistoryChanged,
     ChooseLegacyDatabase(HWND),
     ImportLegacyDatabase(PathBuf, Option<HWND>),
+    ImportClips(HWND),
+    ExportClips(HWND, Vec<i64>, ClipExport),
     DatabaseMaintenance(DatabaseAction, HWND),
     AutomaticMaintenance,
     Quit,
+}
+
+/// What the Quick Paste window's Import/Export menu writes for the selected clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipExport {
+    /// Original Ditto's `.dto` clip export file.
+    Clips,
+    Text,
+    Image,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +106,7 @@ pub struct TrayLabels {
     pub show_quick_paste: String,
     pub options: String,
     pub import_legacy: String,
+    pub import_clips: String,
     pub quit: String,
     pub connect: String,
     pub disconnect: String,
@@ -107,6 +120,7 @@ impl Default for TrayLabels {
             show_quick_paste: "Show Quick Paste".into(),
             options: "Options...".into(),
             import_legacy: "Import Legacy Database...".into(),
+            import_clips: "Import Clip(s)...".into(),
             quit: "Quit Ditto".into(),
             connect: "Connect to Clipboard".into(),
             disconnect: "Disconnect from Clipboard".into(),
@@ -1101,6 +1115,54 @@ pub fn choose_backup_destination(
     Ok(None)
 }
 
+/// Asks where to save a file, offering one filter per `(name, pattern)` and
+/// appending `default_extension` when the name has none.
+pub fn choose_save_file(
+    owner: HWND,
+    title: &str,
+    filters: &[(String, &str)],
+    default_extension: &str,
+) -> Result<Option<PathBuf>> {
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mut filter = String::new();
+    for (name, pattern) in filters {
+        filter.push_str(name);
+        filter.push('\0');
+        filter.push_str(pattern);
+        filter.push('\0');
+    }
+    filter.push('\0');
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let extension: Vec<u16> = default_extension.encode_utf16().chain([0]).collect();
+    let mut file = vec![0u16; 32_768];
+    let mut picker = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(extension.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut picker) }.as_bool() {
+        let end = file
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(file.len());
+        return Ok(Some(OsString::from_wide(&file[..end]).into()));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    ensure!(
+        error.0 == 0,
+        "Could not open the save dialog (error {:#x})",
+        error.0
+    );
+    Ok(None)
+}
+
 fn send(event: Event) {
     EVENTS.with_borrow(|sender| {
         if let Some(sender) = sender {
@@ -1756,6 +1818,7 @@ fn tray_menu(window: HWND, target: HWND) {
     let show: Vec<u16> = labels.show_quick_paste.encode_utf16().chain([0]).collect();
     let options: Vec<u16> = labels.options.encode_utf16().chain([0]).collect();
     let import_legacy: Vec<u16> = labels.import_legacy.encode_utf16().chain([0]).collect();
+    let import_clips: Vec<u16> = labels.import_clips.encode_utf16().chain([0]).collect();
     let quit: Vec<u16> = labels.quit.encode_utf16().chain([0]).collect();
     let capture_label = if CAPTURE_QUEUE.with_borrow(|queue| queue.connected) {
         labels.disconnect
@@ -1788,6 +1851,13 @@ fn tray_menu(window: HWND, target: HWND) {
             && AppendMenuW(
                 menu,
                 MF_STRING,
+                IMPORT_CLIPS as usize,
+                PCWSTR(import_clips.as_ptr()),
+            )
+            .is_ok()
+            && AppendMenuW(
+                menu,
+                MF_STRING,
                 IMPORT_LEGACY as usize,
                 PCWSTR(import_legacy.as_ptr()),
             )
@@ -1811,6 +1881,7 @@ fn tray_menu(window: HWND, target: HWND) {
                 TOGGLE_CAPTURE => send(Event::ToggleCapture),
                 SAVE_CURRENT => send(Event::SaveCurrent),
                 OPTIONS => send(Event::OpenOptions),
+                IMPORT_CLIPS => send(Event::ImportClips(window)),
                 IMPORT_LEGACY => send(Event::ChooseLegacyDatabase(window)),
                 QUIT => send(Event::Quit),
                 _ => {}

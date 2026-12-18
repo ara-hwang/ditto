@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod clip_editor;
 #[cfg(windows)]
+mod clip_transfer;
+#[cfg(windows)]
 mod data_directory;
 #[cfg(windows)]
 mod description_window;

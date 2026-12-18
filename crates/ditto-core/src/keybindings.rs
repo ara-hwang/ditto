@@ -201,6 +201,11 @@ pub enum QuickPasteAction {
     PasteSelectedPlainText,
     MoveClipToGroup,
     ShowInTaskbar,
+    CompareSelectedClips,
+    SelectLeftSideCompare,
+    SelectRightSideAndDoCompare,
+    ExportToTextFile,
+    ExportToImageFile,
     SaveCurrentClipboard,
     MoveClipUp,
     MoveClipDown,
@@ -228,6 +233,7 @@ pub enum QuickPasteAction {
     RemoveSticky,
     PasteAddCurrentTime,
     GlobalHotKeys,
+    ImportClip,
     ReplaceTopStickyClip,
     ToggleClipboardConnection,
     MoveSelectionUp,
@@ -284,6 +290,11 @@ impl QuickPasteAction {
         Self::PasteSelectedPlainText,
         Self::MoveClipToGroup,
         Self::ShowInTaskbar,
+        Self::CompareSelectedClips,
+        Self::SelectLeftSideCompare,
+        Self::SelectRightSideAndDoCompare,
+        Self::ExportToTextFile,
+        Self::ExportToImageFile,
         Self::SaveCurrentClipboard,
         Self::MoveClipUp,
         Self::MoveClipDown,
@@ -311,6 +322,7 @@ impl QuickPasteAction {
         Self::RemoveSticky,
         Self::PasteAddCurrentTime,
         Self::GlobalHotKeys,
+        Self::ImportClip,
         Self::ReplaceTopStickyClip,
         Self::ToggleClipboardConnection,
         Self::MoveSelectionUp,
@@ -368,6 +380,11 @@ impl QuickPasteAction {
             Self::PasteSelectedPlainText => 26,
             Self::MoveClipToGroup => 27,
             Self::ShowInTaskbar => 29,
+            Self::CompareSelectedClips => 30,
+            Self::SelectLeftSideCompare => 31,
+            Self::SelectRightSideAndDoCompare => 32,
+            Self::ExportToTextFile => 33,
+            Self::ExportToImageFile => 36,
             Self::SaveCurrentClipboard => 37,
             Self::MoveClipUp => 38,
             Self::MoveClipDown => 39,
@@ -395,6 +412,7 @@ impl QuickPasteAction {
             Self::RemoveSticky => 80,
             Self::PasteAddCurrentTime => 81,
             Self::GlobalHotKeys => 83,
+            Self::ImportClip => 84,
             Self::ReplaceTopStickyClip => 86,
             Self::ToggleClipboardConnection => 88,
             Self::MoveSelectionUp => 89,
@@ -452,6 +470,11 @@ impl QuickPasteAction {
             Self::PasteSelectedPlainText => "Paste Selected Plain Text",
             Self::MoveClipToGroup => "Move Clip To Group",
             Self::ShowInTaskbar => "Option - Show In TaskBar",
+            Self::CompareSelectedClips => "Compare Selected Clips",
+            Self::SelectLeftSideCompare => "Select Left File For Compare",
+            Self::SelectRightSideAndDoCompare => "Select Right File And Do Compare",
+            Self::ExportToTextFile => "Export To Text File",
+            Self::ExportToImageFile => "Export To Image File",
             Self::SaveCurrentClipboard => "Save Current Clipboard",
             Self::MoveClipUp => "Move Clip Up",
             Self::MoveClipDown => "Move Clip Down",
@@ -479,6 +502,7 @@ impl QuickPasteAction {
             Self::RemoveSticky => "Remove Sticky Setting",
             Self::PasteAddCurrentTime => "Paste Add Current Time",
             Self::GlobalHotKeys => "Global HotKeys",
+            Self::ImportClip => "Import Clip",
             Self::ReplaceTopStickyClip => "Replace Top Sticky Clip",
             Self::ToggleClipboardConnection => "Toggle clipboard connection",
             Self::MoveSelectionUp => "Move Selection Up",
@@ -615,6 +639,7 @@ impl QuickPasteAction {
                 single(ActionInput::ctrl_key(b'0'.into())),
                 single(ActionInput::ctrl_key(0x60)),
             ],
+            Self::CompareSelectedClips => vec![single(ActionInput::ctrl_key(0x71))], // Ctrl+F2
             Self::MakeTopSticky => vec![single(ActionInput::ctrl_key(b'P'.into()))],
             Self::ToggleDescriptionWordWrap => vec![single(ActionInput::key(b'W'.into()))],
             Self::CopySelection => vec![single(ActionInput::ctrl_key(b'C'.into()))],
@@ -850,6 +875,27 @@ mod tests {
                 "Replace Top Sticky Clip",
             ),
             (QuickPasteAction::MoveClipLast, 99, "Move Clip Last"),
+            (
+                QuickPasteAction::SelectLeftSideCompare,
+                31,
+                "Select Left File For Compare",
+            ),
+            (
+                QuickPasteAction::SelectRightSideAndDoCompare,
+                32,
+                "Select Right File And Do Compare",
+            ),
+            (
+                QuickPasteAction::ExportToTextFile,
+                33,
+                "Export To Text File",
+            ),
+            (
+                QuickPasteAction::ExportToImageFile,
+                36,
+                "Export To Image File",
+            ),
+            (QuickPasteAction::ImportClip, 84, "Import Clip"),
         ] {
             assert!(QuickPasteAction::ALL.contains(&action));
             assert_eq!(action.xml_id(), id);
@@ -857,6 +903,16 @@ mod tests {
             // Original Ditto ships these without a default shortcut.
             assert!(action.default_bindings().is_empty());
         }
+    }
+
+    #[test]
+    fn compare_selected_clips_keeps_its_original_shortcut() {
+        let action = QuickPasteAction::CompareSelectedClips;
+        assert_eq!(action.xml_id(), 30);
+        assert_eq!(action.default_english(), "Compare Selected Clips");
+        let bindings = action.default_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].to_string(), "Ctrl+F2");
     }
 
     #[test]

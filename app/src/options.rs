@@ -282,6 +282,7 @@ pub struct OptionsWindow {
     paste: PasteInputs,
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
+    diff_app: Entity<InputState>,
     scroll: ScrollHandle,
     shortcut_focus: [FocusHandle; SHORTCUT_FIELD_COUNT],
     recording: Option<ShortcutField>,
@@ -299,7 +300,7 @@ pub struct OptionsWindow {
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
     global_hotkeys: Box<dyn Fn() -> Vec<GlobalHotkeyEntry>>,
-    _subscriptions: [Subscription; 12],
+    _subscriptions: [Subscription; 13],
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -333,6 +334,13 @@ impl OptionsWindow {
                 .default_value(settings.database_path.clone().unwrap_or_default())
         });
         let path_edits = cx.subscribe_in(&database_path, window, Self::input_changed);
+        let diff_app_placeholder = language.borrow().diff_app_placeholder();
+        let diff_app = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(diff_app_placeholder)
+                .default_value(settings.diff_app.clone())
+        });
+        let diff_app_edits = cx.subscribe_in(&diff_app, window, Self::input_changed);
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
@@ -506,6 +514,7 @@ impl OptionsWindow {
             paste,
             popup_position,
             popup_transparency,
+            diff_app,
             scroll: ScrollHandle::new(),
             shortcut_focus,
             recording: None,
@@ -536,6 +545,7 @@ impl OptionsWindow {
                 transparency_edits,
                 qpk_timeout_edits,
                 keys,
+                diff_app_edits,
             ],
             _capture_subscriptions: capture_subscriptions,
         }
@@ -847,6 +857,7 @@ impl OptionsWindow {
         };
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         settings.slugify_separator = self.slugify_separator.read(cx).value().to_string();
+        settings.diff_app = self.diff_app.read(cx).value().trim().to_owned();
         if settings.max_saved_copies_enabled {
             settings.max_saved_copies = whole_number(
                 &self.maximum.read(cx).value(),
@@ -1504,6 +1515,14 @@ impl OptionsWindow {
                     |popup| &mut popup.hide_taskbar_icon_on_close,
                 )
                 .disabled(!popup.show_in_taskbar),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(120.)).child(lang.diff_app_label()))
+                    .child(Input::new(&self.diff_app).small().w(px(360.))),
             )
     }
 

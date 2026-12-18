@@ -25,6 +25,7 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 
 use crate::clip_editor::{ClipEditor, Draft};
+use crate::clip_transfer::{self, CompareError};
 use crate::description_window::DescriptionWindow;
 use crate::language::{Language, Languages};
 use crate::options::{
@@ -34,7 +35,9 @@ use crate::options::{
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
 use crate::theme::{Palette, QUICK_PASTE_INDEX, Themes};
-use crate::win32::{self, Event, GroupCaptureTarget, Listener, ShortcutAction, TrayLabels};
+use crate::win32::{
+    self, ClipExport, Event, GroupCaptureTarget, Listener, ShortcutAction, TrayLabels,
+};
 use crate::{legacy_import, preview};
 
 const MATCH_LIMIT: u32 = 50;
@@ -81,6 +84,8 @@ struct OptionsState {
     history: Rc<RefCell<History>>,
     database_generation: Rc<Cell<u64>>,
     listener: Rc<Listener>,
+    /// Clip chosen with Select Left Text, kept while the window is closed.
+    compare_left: Rc<Cell<Option<i64>>>,
 }
 
 fn tray_labels(language: &Language) -> TrayLabels {
@@ -88,6 +93,7 @@ fn tray_labels(language: &Language) -> TrayLabels {
         show_quick_paste: language.tray_show_quick_paste(),
         options: language.tray_options(),
         import_legacy: language.tray_import_legacy(),
+        import_clips: language.tray_import_clips(),
         quit: language.tray_quit(),
         connect: language.clipboard_connection(false),
         disconnect: language.clipboard_connection(true),
@@ -823,6 +829,7 @@ fn start_with_history(
         history: Rc::new(RefCell::new(history)),
         database_generation: Rc::new(Cell::new(0)),
         listener,
+        compare_left: Rc::new(Cell::new(None)),
     });
     if let Err(error) = state.update_hotkeys(&state.settings.borrow(), &state.language.borrow()) {
         win32::report_message(None, &format!("{error:#}"), true);
@@ -1139,6 +1146,87 @@ fn start_with_history(
                             win32::report_message(owner, &message, false);
                         }
                         Err(error) => win32::report_message(owner, &format!("{error:#}"), true),
+                    }
+                }
+                Event::ImportClips(owner) => {
+                    let (title, filter, filter_all) = {
+                        let lang = state.language.borrow();
+                        (
+                            lang.import_clips_title(),
+                            lang.file_filter_exported_clips(),
+                            lang.file_filter_all(),
+                        )
+                    };
+                    let path = match win32::choose_database_file(
+                        owner,
+                        None,
+                        &title,
+                        (&filter, "*.dto"),
+                        &filter_all,
+                    ) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true);
+                            continue;
+                        }
+                    };
+                    let result = clip_transfer::import_clips(&mut state.history.borrow_mut(), &path);
+                    let lang = state.language.borrow().clone();
+                    match result {
+                        Ok(count) => {
+                            if let Err(error) = state.prune() {
+                                eprintln!("Could not prune clipboard history: {error}");
+                            }
+                            if let Some((handle, view)) = &active {
+                                let _ = handle.update(cx, |_, _, cx| {
+                                    let _ = view.update(cx, |view, cx| view.refresh(false, cx));
+                                });
+                            }
+                            win32::report_message(Some(owner), &lang.import_clips_done(count), false);
+                        }
+                        Err(error) => win32::report_message(
+                            Some(owner),
+                            &lang.err_import_clips(&format!("{error:#}")),
+                            true,
+                        ),
+                    }
+                }
+                Event::ExportClips(owner, ids, kind) => {
+                    let (title, (filters, extension)) = {
+                        let lang = state.language.borrow();
+                        let title = if kind == ClipExport::Clips {
+                            lang.export_clips_title()
+                        } else if kind == ClipExport::Text {
+                            lang.export_clips_to_text()
+                        } else {
+                            lang.export_clips_to_image()
+                        };
+                        (title, clip_transfer::save_filters(kind, &lang))
+                    };
+                    let path = match win32::choose_save_file(owner, &title, &filters, extension) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            win32::report_message(Some(owner), &format!("{error:#}"), true);
+                            continue;
+                        }
+                    };
+                    let result =
+                        clip_transfer::export_clips(&state.history.borrow(), &ids, kind, &path);
+                    let lang = state.language.borrow().clone();
+                    match result {
+                        Ok(0) => win32::report_message(
+                            Some(owner),
+                            &lang.export_nothing_to_write(kind == ClipExport::Image),
+                            true,
+                        ),
+                        Ok(_) => {}
+                        Err(error) => win32::report_message(
+                            Some(owner),
+                            &lang.err_export_clips(&format!("{error:#}")),
+                            true,
+                        ),
                     }
                 }
                 Event::ToggleCapture => {
@@ -1471,6 +1559,7 @@ fn native_window(window: &Window) -> Option<HWND> {
 
 struct QuickPaste {
     history: Rc<RefCell<History>>,
+    compare_left: Rc<Cell<Option<i64>>>,
     database_generation: Rc<Cell<u64>>,
     loaded_generation: u64,
     listener: Rc<Listener>,
@@ -1533,6 +1622,8 @@ enum ContextMenu {
     SpecialPaste,
     QuickProperties,
     ClipOrder,
+    Compare,
+    ImportExport,
 }
 
 #[derive(Clone, Copy)]
@@ -1574,6 +1665,11 @@ enum MenuAction {
     Description(i64),
     ToggleCapture,
     SaveCurrent,
+    SelectLeftCompare,
+    CompareAgainstLeft,
+    CompareSelected,
+    ImportClips,
+    Export(ClipExport),
     Options,
     Quit,
 }
@@ -1682,6 +1778,7 @@ impl QuickPaste {
         .detach();
         let mut view = Self {
             history: state.history.clone(),
+            compare_left: state.compare_left.clone(),
             database_generation: state.database_generation.clone(),
             loaded_generation: state.database_generation.get(),
             listener: state.listener.clone(),
@@ -2026,6 +2123,12 @@ impl QuickPaste {
             QuickPasteAction::SaveCurrentClipboard => {
                 let _ = self.events.try_send(Event::SaveCurrent);
             }
+            QuickPasteAction::CompareSelectedClips => self.compare_selected(cx),
+            QuickPasteAction::SelectLeftSideCompare => self.select_left_compare(cx),
+            QuickPasteAction::SelectRightSideAndDoCompare => self.compare_against_left(cx),
+            QuickPasteAction::ExportToTextFile => self.export_selection(ClipExport::Text, window),
+            QuickPasteAction::ExportToImageFile => self.export_selection(ClipExport::Image, window),
+            QuickPasteAction::ImportClip => self.import_clips(window),
             QuickPasteAction::MoveClipUp => self.reorder_selection(ClipOrder::Up, cx),
             QuickPasteAction::MoveClipDown => self.reorder_selection(ClipOrder::Down, cx),
             QuickPasteAction::MoveClipTop => self.reorder_selection(ClipOrder::Top, cx),
@@ -3340,12 +3443,80 @@ impl QuickPaste {
             MenuAction::SaveCurrent => {
                 let _ = self.events.try_send(Event::SaveCurrent);
             }
+            MenuAction::SelectLeftCompare => self.select_left_compare(cx),
+            MenuAction::CompareAgainstLeft => self.compare_against_left(cx),
+            MenuAction::CompareSelected => self.compare_selected(cx),
+            MenuAction::ImportClips => self.import_clips(window),
+            MenuAction::Export(kind) => self.export_selection(kind, window),
             MenuAction::Options => {
                 let _ = self.events.try_send(Event::OpenOptions);
             }
             MenuAction::Quit => {
                 let _ = self.events.try_send(Event::Quit);
             }
+        }
+    }
+
+    fn select_left_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(&id) = self.selected_clip_ids().first() {
+            self.compare_left.set(Some(id));
+        } else {
+            let message = self.language.borrow().compare_needs_two_clips();
+            self.show_error(message, cx);
+        }
+    }
+
+    fn compare_against_left(&mut self, cx: &mut Context<Self>) {
+        let right = self.selected_clip_ids().first().copied();
+        match (self.compare_left.get(), right) {
+            (Some(left), Some(right)) => self.compare(left, right, cx),
+            (None, _) => {
+                let message = self.language.borrow().compare_needs_left();
+                self.show_error(message, cx);
+            }
+            (Some(_), None) => {
+                let message = self.language.borrow().compare_needs_two_clips();
+                self.show_error(message, cx);
+            }
+        }
+    }
+
+    fn compare_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_clip_ids();
+        if let [left, right, ..] = ids[..] {
+            self.compare(left, right, cx);
+        } else {
+            let message = self.language.borrow().compare_needs_two_clips();
+            self.show_error(message, cx);
+        }
+    }
+
+    fn compare(&mut self, left: i64, right: i64, cx: &mut Context<Self>) {
+        let diff_app = self.settings.borrow().diff_app.clone();
+        let result = clip_transfer::compare_clips(&self.history.borrow(), left, right, &diff_app);
+        let lang = self.language.borrow();
+        let message = match result {
+            Ok(()) => return,
+            Err(CompareError::NoText) => lang.compare_needs_text(),
+            Err(CompareError::NoApp) => lang.compare_no_app(),
+            Err(CompareError::Failed(error)) => lang.err_compare(&format!("{error:#}")),
+        };
+        drop(lang);
+        self.show_error(message, cx);
+    }
+
+    fn import_clips(&self, window: &Window) {
+        if let Some(owner) = native_window(window) {
+            let _ = self.events.try_send(Event::ImportClips(owner));
+        }
+    }
+
+    fn export_selection(&self, kind: ClipExport, window: &Window) {
+        let ids = self.selected_clip_ids();
+        if !ids.is_empty()
+            && let Some(owner) = native_window(window)
+        {
+            let _ = self.events.try_send(Event::ExportClips(owner, ids, kind));
         }
     }
 
@@ -3571,6 +3742,33 @@ impl QuickPaste {
                 ),
             ]);
             actions
+        } else if menu == ContextMenu::Compare {
+            vec![
+                (
+                    format!("‹ {}", lang.compare_menu()),
+                    MenuAction::Context(ContextMenu::Main),
+                ),
+                (lang.compare_select_left(), MenuAction::SelectLeftCompare),
+                (lang.compare_against_left(), MenuAction::CompareAgainstLeft),
+                (lang.compare_selected(), MenuAction::CompareSelected),
+            ]
+        } else if menu == ContextMenu::ImportExport {
+            vec![
+                (
+                    format!("‹ {}", lang.import_export_menu()),
+                    MenuAction::Context(ContextMenu::Main),
+                ),
+                (lang.import_clips(), MenuAction::ImportClips),
+                (lang.export_clips(), MenuAction::Export(ClipExport::Clips)),
+                (
+                    lang.export_clips_to_text(),
+                    MenuAction::Export(ClipExport::Text),
+                ),
+                (
+                    lang.export_clips_to_image(),
+                    MenuAction::Export(ClipExport::Image),
+                ),
+            ]
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;
             let mut actions = vec![
@@ -3605,6 +3803,10 @@ impl QuickPaste {
                     format!("{}  ›", lang.special_paste()),
                     MenuAction::Context(ContextMenu::SpecialPaste),
                 ),
+                (
+                    format!("{}  ›", lang.compare_menu()),
+                    MenuAction::Context(ContextMenu::Compare),
+                ),
                 (lang.delete_entry(), MenuAction::DeleteEntries),
                 (
                     format!("{}  ›", lang.clip_order()),
@@ -3638,9 +3840,16 @@ impl QuickPaste {
                     MenuAction::Context(ContextMenu::QuickProperties),
                 ),
                 (lang.new_clip(), MenuAction::NewClip),
+                (
+                    format!("{}  ›", lang.import_export_menu()),
+                    MenuAction::Context(ContextMenu::ImportExport),
+                ),
             ]
         } else {
-            vec![(lang.new_clip(), MenuAction::NewClip)]
+            vec![
+                (lang.new_clip(), MenuAction::NewClip),
+                (lang.import_clips(), MenuAction::ImportClips),
+            ]
         };
         if menu == ContextMenu::Main {
             actions.extend([
@@ -3686,6 +3895,8 @@ impl QuickPaste {
                             ContextMenu::SpecialPaste => "special-paste-menu",
                             ContextMenu::QuickProperties => "quick-properties-menu",
                             ContextMenu::ClipOrder => "clip-order-menu",
+                            ContextMenu::Compare => "compare-menu",
+                            ContextMenu::ImportExport => "import-export-menu",
                             ContextMenu::Main => "context-menu",
                         })
                         .absolute()
@@ -4606,6 +4817,12 @@ fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPasteAction> {
         MenuAction::NewClip => QuickPasteAction::NewClip,
         MenuAction::ToggleCapture => QuickPasteAction::ToggleClipboardConnection,
         MenuAction::SaveCurrent => QuickPasteAction::SaveCurrentClipboard,
+        MenuAction::SelectLeftCompare => QuickPasteAction::SelectLeftSideCompare,
+        MenuAction::CompareAgainstLeft => QuickPasteAction::SelectRightSideAndDoCompare,
+        MenuAction::CompareSelected => QuickPasteAction::CompareSelectedClips,
+        MenuAction::ImportClips => QuickPasteAction::ImportClip,
+        MenuAction::Export(ClipExport::Text) => QuickPasteAction::ExportToTextFile,
+        MenuAction::Export(ClipExport::Image) => QuickPasteAction::ExportToImageFile,
         _ => return None,
     })
 }

@@ -303,7 +303,10 @@ fn import_groups(
     Ok(remapped)
 }
 
-fn normalize_text(formats: &mut Formats, decode_ansi: impl Fn(&[u8], Option<u32>) -> String) {
+pub(crate) fn normalize_text(
+    formats: &mut Formats,
+    decode_ansi: impl Fn(&[u8], Option<u32>) -> String,
+) {
     if let Some(text) = formats.get_mut(&Format::UnicodeText) {
         let units: Vec<_> = text
             .as_chunks::<2>()

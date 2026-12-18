@@ -93,6 +93,8 @@ pub enum Event {
     DragClips(DragClips),
     DatabaseMaintenance(DatabaseAction, HWND),
     AutomaticMaintenance,
+    CheckForUpdates,
+    UpdateAvailable(ditto_core::update::Release),
     Quit,
 }
 
@@ -243,6 +245,8 @@ thread_local! {
     static DRAG_HIDDEN: Cell<bool> = const { Cell::new(false) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
+    /// The release page a click on the update balloon opens.
+    static UPDATE_URL: RefCell<Option<String>> = const { RefCell::new(None) };
     static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
     static BUFFER_ACTION: RefCell<Option<BufferAction>> = const { RefCell::new(None) };
 }
@@ -341,6 +345,30 @@ impl Listener {
             set_tray_appearance(&mut data, hotkey);
             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
+    }
+
+    /// Shows a balloon from the tray icon; a click on it opens `url`.
+    /// Returns false when the tray icon is hidden.
+    pub fn show_update_notice(&self, title: &str, text: &str, url: String) -> bool {
+        if !SHOW_TRAY_ICON.get() {
+            return false;
+        }
+        let mut data = tray_data(self.window);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (slot, unit) in data
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(title.encode_utf16())
+        {
+            *slot = unit;
+        }
+        for (slot, unit) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+        UPDATE_URL.replace(Some(url));
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
 
     pub fn set_tray_visibility(&self, show: bool, hotkey: Hotkey) -> Result<()> {
@@ -1375,6 +1403,14 @@ extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp: LPARA
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => TRAY_TARGET.set(foreground_target()),
             WM_LBUTTONUP => send(Event::Show(TRAY_TARGET.get())),
             WM_RBUTTONUP => tray_menu(window, TRAY_TARGET.get()),
+            NIN_BALLOONUSERCLICK => {
+                if let Some(url) = UPDATE_URL.take() {
+                    open_web_page(&url);
+                }
+            }
+            NIN_BALLOONTIMEOUT => {
+                UPDATE_URL.take();
+            }
             _ => {}
         },
         message if message == TASKBAR_CREATED.get() && message != 0 && SHOW_TRAY_ICON.get() => {
@@ -1930,6 +1966,27 @@ fn with_clipboard_buffer<T>(handle: HANDLE, read: impl FnOnce(*const u8, usize) 
 fn decode_text(units: &[u16]) -> Option<String> {
     let end = units.iter().position(|&unit| unit == 0)?;
     (end > 0).then(|| String::from_utf16_lossy(&units[..end]))
+}
+
+/// Opens an https page in the default browser.
+fn open_web_page(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        crate::log_error!("Could not open the release page");
+    }
 }
 
 fn tray_data(window: HWND) -> NOTIFYICONDATAW {

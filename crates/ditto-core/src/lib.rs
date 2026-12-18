@@ -15,6 +15,7 @@ pub use ordering::{ClipOrder, StickyOrder};
 
 pub mod capture;
 pub mod clip_data;
+pub mod update;
 
 pub const ROOT_GROUP_ID: i64 = -1;
 

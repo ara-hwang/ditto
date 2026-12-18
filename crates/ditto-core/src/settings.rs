@@ -210,6 +210,8 @@ pub struct Settings {
     /// Keeps the history database encrypted with a key protected for the
     /// Windows user. Applied when Ditto starts.
     pub encrypt_history: bool,
+    /// Looks for a newer Ditto release on GitHub once a day.
+    pub check_for_updates: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -333,6 +335,7 @@ impl Default for Settings {
             qr_code_url: String::new(),
             file_drop_on_drag: true,
             encrypt_history: false,
+            check_for_updates: true,
         }
     }
 }
@@ -550,6 +553,7 @@ mod tests {
             qr_code_url: "https://qr.example/?data=".into(),
             file_drop_on_drag: false,
             encrypt_history: true,
+            check_for_updates: false,
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

@@ -2530,6 +2530,27 @@ impl Language {
         )
     }
 
+    // --- Update check ---
+
+    pub fn check_for_updates(&self) -> String {
+        self.fallback(
+            "Check for new Ditto versions once a day",
+            "하루에 한 번 새 Ditto 버전 확인",
+        )
+    }
+
+    pub fn update_available_title(&self) -> String {
+        self.fallback("A new Ditto is available", "새 Ditto가 나왔습니다")
+    }
+
+    pub fn update_available_text(&self, version: &str) -> String {
+        if self.is_korean() {
+            format!("Ditto {version}을(를) 받을 수 있습니다. 눌러서 릴리스 페이지를 여세요.")
+        } else {
+            format!("Ditto {version} is out. Click to open its release page.")
+        }
+    }
+
     // --- History encryption ---
 
     pub fn encrypt_history(&self) -> String {
@@ -3256,6 +3277,21 @@ mod tests {
             "Gmail 본문에 내용 넣기"
         );
         assert!(ko.qr_code_too_long().contains("QR"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_the_update_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(
+            en.check_for_updates(),
+            "Check for new Ditto versions once a day"
+        );
+        assert!(ko.check_for_updates().contains("버전"));
+        assert!(ko.update_available_text("0.0.2").contains("0.0.2"));
         Ok(())
     }
 

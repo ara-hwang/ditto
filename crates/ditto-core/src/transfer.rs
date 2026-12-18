@@ -236,6 +236,86 @@ pub fn numbered_paths(
     paths
 }
 
+/// What a dragged clip is written as when it is dropped as a file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DragFile {
+    Text,
+    Image,
+}
+
+impl DragFile {
+    fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Text => ("text", "txt"),
+            Self::Image => ("image", "png"),
+        }
+    }
+}
+
+/// The name set with Set Drag File Name, without characters Windows does not
+/// allow in a file name. Empty when nothing usable is left.
+pub fn drag_file_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_owned()
+}
+
+/// Where to write the files for dragged clips, named the way original Ditto's
+/// `ConvertToFileDrop` names them: `text_1.txt`, `image_2.png`, … skipping
+/// names that already exist, or the name set with Set Drag File Name, which
+/// replaces an older file of that name.
+pub fn drag_file_paths(
+    directory: &Path,
+    files: &[DragFile],
+    custom_name: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let mut next = 1usize;
+    for file in files {
+        let (name, extension) = file.parts();
+        let path = match custom_name {
+            Some(custom) => {
+                let mut path = directory.join(format!("{custom}.{extension}"));
+                let mut copy = 2usize;
+                while paths.contains(&path) {
+                    path = directory.join(format!("{custom}_{copy}.{extension}"));
+                    copy += 1;
+                }
+                path
+            }
+            None => loop {
+                let path = directory.join(format!("{name}_{next}.{extension}"));
+                next += 1;
+                if !exists(&path) && !paths.contains(&path) {
+                    break path;
+                }
+            },
+        };
+        paths.push(path);
+    }
+    paths
+}
+
+/// A `CF_HDROP` block listing `paths`: a `DROPFILES` header followed by the
+/// UTF-16 paths, each ending in NUL, and a final NUL.
+pub fn drop_files(paths: &[String]) -> Vec<u8> {
+    let mut data = vec![0; 20];
+    data[0] = 20;
+    data[16] = 1;
+    for path in paths {
+        data.extend(utf16_with_nul(path));
+    }
+    data.extend([0; 2]);
+    data
+}
+
 /// The contents of a clip exported to a text file, as original Ditto writes
 /// them (`CClip::WriteTextToFile` with unicode and ANSI enabled): UTF-16 with a
 /// byte order mark, or the clip's ANSI text when it has no unicode text.
@@ -498,5 +578,61 @@ mod tests {
         let found = find_diff_app("  ", Some(local), |path| path == code).unwrap();
         assert_eq!(found.arguments, ["--diff"]);
         assert!(find_diff_app("", Some(local), |_| false).is_none());
+    }
+
+    #[test]
+    fn dragged_clips_get_numbered_or_custom_file_names() {
+        let directory = Path::new("drag");
+        let taken = directory.join("text_1.txt");
+        let paths = drag_file_paths(
+            directory,
+            &[DragFile::Text, DragFile::Image, DragFile::Text],
+            None,
+            |path| path == taken,
+        );
+        assert_eq!(
+            paths,
+            [
+                directory.join("text_2.txt"),
+                directory.join("image_3.png"),
+                directory.join("text_4.txt"),
+            ]
+        );
+
+        let named = drag_file_paths(
+            directory,
+            &[DragFile::Text, DragFile::Text, DragFile::Image],
+            Some("notes"),
+            |_| true,
+        );
+        assert_eq!(
+            named,
+            [
+                directory.join("notes.txt"),
+                directory.join("notes_2.txt"),
+                directory.join("notes.png"),
+            ]
+        );
+
+        assert_eq!(drag_file_name(r#" a<b>:c"d/e\f|g?h*i. "#), "abcdefghi");
+        assert_eq!(drag_file_name(" ..\t"), "");
+    }
+
+    #[test]
+    fn drop_files_lists_wide_paths_after_the_header() {
+        let data = drop_files(&[r"C:\a.txt".into(), "b".into()]);
+        assert_eq!(
+            &data[..20],
+            &[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+        );
+        let units: Vec<u16> = data[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let expected: Vec<u16> = "C:\\a.txt\0b\0\0".encode_utf16().collect();
+        assert_eq!(units, expected);
     }
 }

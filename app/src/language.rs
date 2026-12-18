@@ -1821,6 +1821,7 @@ impl Language {
             QuickPasteAction::ForceCloseWindow => "창 강제 닫기",
             QuickPasteAction::RefreshList => "목록 새로 고침",
             QuickPasteAction::DeleteAllNonUsedClips => "사용하지 않는 클립 모두 삭제",
+            QuickPasteAction::SetDragFileName => "드래그 파일 이름 설정",
             QuickPasteAction::PasteCamelCase => "CamelCase로 붙여넣기",
             QuickPasteAction::PasteMultiImageHorizontal => "다중 이미지 가로로 붙여넣기",
             QuickPasteAction::PasteMultiImageVertical => "다중 이미지 세로로 붙여넣기",
@@ -2202,6 +2203,37 @@ impl Language {
 
     pub fn diff_app_label(&self) -> String {
         self.fallback("Compare program", "비교 프로그램")
+    }
+
+    pub fn set_drag_file_name(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32970,
+            "Set Drag File Name",
+            "드래그 파일 이름 설정",
+        )
+    }
+
+    pub fn drag_file_name_placeholder(&self) -> String {
+        self.fallback(
+            "File name for clips dragged in the next 2 minutes",
+            "앞으로 2분 동안 끌어 놓는 클립의 파일 이름",
+        )
+    }
+
+    pub fn file_drop_on_drag(&self) -> String {
+        self.fallback(
+            "Add file drop when dragging clips",
+            "클립을 끌 때 파일로도 놓을 수 있게 하기",
+        )
+    }
+
+    pub fn err_drag_clips(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 끌어 놓을 수 없습니다: {error}")
+        } else {
+            format!("Could not drag the clips: {error}")
+        }
     }
 
     pub fn diff_app_placeholder(&self) -> String {
@@ -2714,6 +2746,21 @@ mod tests {
         assert!(ko.clipboard_restore_delay().contains("복원"));
         assert!(ko.paste_executable_hint().contains("실행 파일"));
         assert!(ko.elevated_paste_cancelled().contains("취소"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_dragging_clips_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.set_drag_file_name(), "Set Drag File Name");
+        assert_eq!(ko.set_drag_file_name(), "드래그 파일 이름 설정");
+        assert_eq!(en.file_drop_on_drag(), "Add file drop when dragging clips");
+        assert!(ko.file_drop_on_drag().contains("파일"));
+        assert!(ko.drag_file_name_placeholder().contains("2분"));
+        assert!(ko.err_drag_clips(&"x").contains("끌어"));
         Ok(())
     }
 

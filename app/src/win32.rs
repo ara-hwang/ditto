@@ -19,12 +19,15 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    PtInRect,
 };
 use windows::Win32::System::{
+    Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
     DataExchange::*,
     Diagnostics::Debug::MessageBeep,
     LibraryLoader::GetModuleHandleW,
     Memory::*,
+    Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE, IDropSource},
     Registry::*,
     Threading::{
         AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
@@ -87,9 +90,28 @@ pub enum Event {
     ImportLegacyDatabase(PathBuf, Option<HWND>),
     ImportClips(HWND),
     ExportClips(HWND, Vec<i64>, ClipExport),
+    DragClips(DragClips),
     DatabaseMaintenance(DatabaseAction, HWND),
     AutomaticMaintenance,
     Quit,
+}
+
+/// Clips dragged out of the Quick Paste window.
+pub struct DragClips {
+    pub window: HWND,
+    pub ids: Vec<i64>,
+    /// Ctrl was held when the drag started: offer the clips only as files.
+    pub files_only: bool,
+    /// The name set with Set Drag File Name, if it is still current.
+    pub file_name: Option<String>,
+}
+
+/// How a drag of clips out of the Quick Paste window ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DragOutcome {
+    pub dropped: bool,
+    /// The window was hidden once the cursor left it, as original Ditto does.
+    pub hidden: bool,
 }
 
 /// What the Quick Paste window's Import/Export menu writes for the selected clips.
@@ -217,6 +239,8 @@ thread_local! {
     static CAPTURE_FILTERS: RefCell<CaptureFilters> = RefCell::new(CaptureFilters::new(&CaptureSettings::default()));
     static COPY_SAVE: Cell<Option<CopySave>> = const { Cell::new(None) };
     static MANUAL_SAVE: Cell<Option<(u32, u8, Option<GroupCaptureTarget>)>> = const { Cell::new(None) };
+    static DRAG_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
+    static DRAG_HIDDEN: Cell<bool> = const { Cell::new(false) };
     static TRAY_TARGET: Cell<HWND> = Cell::new(HWND::default());
     static TRAY_LABELS: RefCell<TrayLabels> = RefCell::new(TrayLabels::default());
     static REGISTERED_HOTKEYS: RefCell<Vec<(i32, Hotkey, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
@@ -993,6 +1017,99 @@ pub fn show_quick_paste(hwnd: HWND, placement: Option<(HWND, QuickPasteSettings)
         }
     }
     focus_window(hwnd);
+}
+
+/// Drags `clip` out of `window` with the shell's drag image, offering its
+/// formats the way they are put on the clipboard, plus `file_drop` as
+/// `CF_HDROP` when given. Half a second into the drag, once the cursor has
+/// left the window, the window is hidden so the drop target behind it can be
+/// reached, as in original Ditto.
+pub fn drag_out(window: HWND, clip: &Formats, file_drop: Option<&[u8]>) -> Result<DragOutcome> {
+    const DRAG_TIMER_MS: u32 = 500;
+    let formats = FORMATS
+        .get()
+        .context("Clipboard formats are not registered.")?;
+    unsafe {
+        let object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+        let set = |id: u32, data: &[u8]| -> windows::core::Result<()> {
+            if id == formats.upload_to_cloud || id == formats.include_in_history {
+                return Ok(());
+            }
+            set_drag_data(&object, id, data)
+        };
+        formats.publish(clip, set)?;
+        if let Some(data) = file_drop {
+            set_drag_data(&object, FILE_DROP, data)?;
+        }
+        DRAG_WINDOW.set(Some(window));
+        DRAG_HIDDEN.set(false);
+        let timer = SetTimer(None, 0, DRAG_TIMER_MS, Some(hide_dragging_window));
+        let result = SHDoDragDrop(Some(window), &object, None::<&IDropSource>, DROPEFFECT_COPY);
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+        DRAG_WINDOW.set(None);
+        let hidden = DRAG_HIDDEN.replace(false);
+        let effect = result?;
+        Ok(DragOutcome {
+            dropped: effect != DROPEFFECT_NONE,
+            hidden,
+        })
+    }
+}
+
+fn set_drag_data(object: &IDataObject, format: u32, data: &[u8]) -> windows::core::Result<()> {
+    let Ok(format) = u16::try_from(format) else {
+        return Ok(());
+    };
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1))?;
+        let destination = GlobalLock(memory).cast::<u8>();
+        if destination.is_null() {
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            return Err(error);
+        }
+        destination.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        let _ = GlobalUnlock(memory);
+        let format = FORMATETC {
+            cfFormat: format,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: memory },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        // With `fRelease` the data object owns the memory once this succeeds.
+        let result = object.SetData(&format, &medium, true);
+        if result.is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        result
+    }
+}
+
+unsafe extern "system" fn hide_dragging_window(_: HWND, _: u32, timer: usize, _: u32) {
+    let Some(window) = DRAG_WINDOW.get() else {
+        return;
+    };
+    unsafe {
+        let mut cursor = POINT::default();
+        let mut bounds = RECT::default();
+        if GetCursorPos(&mut cursor).is_ok()
+            && GetWindowRect(window, &mut bounds).is_ok()
+            && !PtInRect(&bounds, cursor).as_bool()
+        {
+            let _ = ShowWindow(window, SW_HIDE);
+            DRAG_WINDOW.set(None);
+            DRAG_HIDDEN.set(true);
+            let _ = KillTimer(None, timer);
+        }
+    }
 }
 
 pub fn report_startup_error(error: &anyhow::Error) {

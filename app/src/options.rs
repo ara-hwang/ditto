@@ -1260,6 +1260,16 @@ impl OptionsWindow {
                     .text_color(rgb(0x555555))
                     .child(lang.elevated_paste_hint()),
             )
+            .child(
+                Checkbox::new("file-drop-on-drag")
+                    .small()
+                    .label(lang.file_drop_on_drag())
+                    .checked(self.draft.file_drop_on_drag)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.file_drop_on_drag = *checked;
+                        view.edited(cx);
+                    })),
+            )
             .children(
                 self.paste
                     .timings

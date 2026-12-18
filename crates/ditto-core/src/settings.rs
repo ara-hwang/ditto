@@ -195,6 +195,8 @@ pub struct Settings {
     pub paste_keys: PasteKeySettings,
     pub last_toggled_group: Option<i64>,
     pub quick_paste_bindings: QuickPasteBindings,
+    /// Program used to compare two clips; empty finds an installed one.
+    pub diff_app: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -312,6 +314,7 @@ impl Default for Settings {
             paste_keys: PasteKeySettings::default(),
             last_toggled_group: None,
             quick_paste_bindings: QuickPasteBindings::default(),
+            diff_app: String::new(),
         }
     }
 }
@@ -523,6 +526,7 @@ mod tests {
             paste_keys: PasteKeySettings::default(),
             last_toggled_group: Some(42),
             quick_paste_bindings: QuickPasteBindings::default(),
+            diff_app: r"C:\Tools\WinMergeU.exe".into(),
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

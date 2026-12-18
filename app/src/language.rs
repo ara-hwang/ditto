@@ -1771,6 +1771,11 @@ impl Language {
             QuickPasteAction::PasteSelectedPlainText => "선택한 항목 일반 텍스트로 붙여넣기",
             QuickPasteAction::MoveClipToGroup => "클립을 그룹으로 이동",
             QuickPasteAction::ShowInTaskbar => "옵션 - 작업 표시줄에 표시",
+            QuickPasteAction::CompareSelectedClips => "선택한 클립 비교",
+            QuickPasteAction::SelectLeftSideCompare => "비교용 왼쪽 파일 선택",
+            QuickPasteAction::SelectRightSideAndDoCompare => "비교용 오른쪽 파일 선택 및 실행",
+            QuickPasteAction::ExportToTextFile => "텍스트 파일로 내보내기",
+            QuickPasteAction::ExportToImageFile => "이미지 파일로 내보내기",
             QuickPasteAction::SaveCurrentClipboard => "현재 클립보드 저장",
             QuickPasteAction::MoveClipUp => "클립 위로 이동",
             QuickPasteAction::MoveClipDown => "클립 아래로 이동",
@@ -1798,6 +1803,7 @@ impl Language {
             QuickPasteAction::RemoveSticky => "고정 설정 제거",
             QuickPasteAction::PasteAddCurrentTime => "현재 시간 추가하여 붙여넣기",
             QuickPasteAction::GlobalHotKeys => "글로벌 단축키",
+            QuickPasteAction::ImportClip => "클립 가져오기",
             QuickPasteAction::ReplaceTopStickyClip => "상단 고정 클립 교체",
             QuickPasteAction::ToggleClipboardConnection => "클립보드 연결 전환",
             QuickPasteAction::MoveSelectionUp => "선택 위로 이동",
@@ -2032,6 +2038,177 @@ impl Language {
 
     pub fn file_filter_ditto_db(&self) -> String {
         self.fallback("Ditto databases (*.db)", "Ditto 데이터베이스 (*.db)")
+    }
+
+    pub fn compare_menu(&self) -> String {
+        self.ui_english("Ditto_Right_Click_Menu", "Compare", "Compare")
+    }
+
+    pub fn compare_select_left(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32893,
+            "Select Left Text",
+            "왼쪽 텍스트 선택",
+        )
+    }
+
+    pub fn compare_against_left(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32894,
+            "Select Right Text And Compare Against Left",
+            "오른쪽 텍스트 선택 후 비교",
+        )
+    }
+
+    pub fn compare_selected(&self) -> String {
+        self.ui_id_with_ko("Ditto_Right_Click_Menu", 32895, "Compare", "비교")
+    }
+
+    pub fn import_export_menu(&self) -> String {
+        self.ui_english("Ditto_Right_Click_Menu", "Import/Export", "Import/Export")
+    }
+
+    pub fn import_clips(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32855,
+            "Import Clip(s)",
+            "클립 가져오기",
+        )
+    }
+
+    pub fn export_clips(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32853,
+            "Export Clip(s)",
+            "클립 내보내기",
+        )
+    }
+
+    pub fn export_clips_to_text(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32889,
+            "Export Clip(s) to Text File(s)",
+            "클립을 텍스트 파일로 내보내기",
+        )
+    }
+
+    pub fn export_clips_to_image(&self) -> String {
+        self.ui_id_with_ko(
+            "Ditto_Right_Click_Menu",
+            32902,
+            "Export Clip(s) to Image File(s)",
+            "클립을 이미지 파일로 내보내기",
+        )
+    }
+
+    pub fn tray_import_clips(&self) -> String {
+        self.fallback("Import Clip(s)...", "클립 가져오기...")
+    }
+
+    pub fn import_clips_title(&self) -> String {
+        self.fallback("Import Clips", "클립 가져오기")
+    }
+
+    pub fn export_clips_title(&self) -> String {
+        self.fallback("Export Clips", "클립 내보내기")
+    }
+
+    pub fn file_filter_exported_clips(&self) -> String {
+        self.fallback("Exported Ditto Clips (.dto)", "내보낸 Ditto 클립 (.dto)")
+    }
+
+    pub fn file_filter_text_clips(&self) -> String {
+        self.fallback("Exported Ditto Clips (.txt)", "내보낸 Ditto 클립 (.txt)")
+    }
+
+    pub fn import_clips_done(&self, count: usize) -> String {
+        let prefix = self.ui_string(
+            "Import_Successfully",
+            &self.fallback("Successfully imported", "성공적으로 가져옴"),
+        );
+        let noun = if count == 1 {
+            self.ui_string("Clip", &self.fallback("clip", "클립"))
+        } else {
+            self.ui_string("Clips", &self.fallback("clips", "클립"))
+        };
+        format!("{prefix} {count} {noun}")
+    }
+
+    pub fn err_import_clips(&self, error: &impl std::fmt::Display) -> String {
+        let message = self.ui_string(
+            "Error_Importing",
+            &self.fallback("Error importing exported clip", "클립 가져오기 오류"),
+        );
+        format!("{message}: {error}")
+    }
+
+    pub fn err_export_clips(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 내보낼 수 없습니다: {error}")
+        } else {
+            format!("Could not export clips: {error}")
+        }
+    }
+
+    pub fn export_nothing_to_write(&self, image: bool) -> String {
+        match (image, self.is_korean()) {
+            (true, true) => "선택한 클립에 이미지가 없습니다.".into(),
+            (true, false) => "The selected clips have no image.".into(),
+            (false, true) => "선택한 클립에 텍스트가 없습니다.".into(),
+            (false, false) => "The selected clips have no text.".into(),
+        }
+    }
+
+    pub fn compare_needs_two_clips(&self) -> String {
+        self.fallback(
+            "Select two clips to compare.",
+            "비교할 클립 두 개를 선택하세요.",
+        )
+    }
+
+    pub fn compare_needs_left(&self) -> String {
+        self.fallback(
+            "Choose Select Left Text on another clip first.",
+            "먼저 다른 클립에서 왼쪽 텍스트 선택을 고르세요.",
+        )
+    }
+
+    pub fn compare_needs_text(&self) -> String {
+        self.fallback(
+            "Both clips need text to compare.",
+            "비교하려면 두 클립 모두 텍스트가 있어야 합니다.",
+        )
+    }
+
+    pub fn compare_no_app(&self) -> String {
+        self.fallback(
+            "No compare program was found. Install WinMerge or Beyond Compare, or set one in Options > Quick Paste.",
+            "비교 프로그램을 찾지 못했습니다. WinMerge나 Beyond Compare를 설치하거나 옵션 > 빠른 붙여넣기에서 지정하세요.",
+        )
+    }
+
+    pub fn err_compare(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립을 비교할 수 없습니다: {error}")
+        } else {
+            format!("Could not compare clips: {error}")
+        }
+    }
+
+    pub fn diff_app_label(&self) -> String {
+        self.fallback("Compare program", "비교 프로그램")
+    }
+
+    pub fn diff_app_placeholder(&self) -> String {
+        self.fallback(
+            "Find automatically (Beyond Compare, WinMerge, …)",
+            "자동으로 찾기 (Beyond Compare, WinMerge 등)",
+        )
     }
 
     pub fn file_filter_all(&self) -> String {

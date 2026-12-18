@@ -73,6 +73,7 @@ pub mod paste_keys;
 pub mod rich_text;
 pub mod search;
 mod settings;
+pub mod transfer;
 
 pub use settings::{
     BUFFER_COUNT, CopyBufferSettings, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPasteBounds,

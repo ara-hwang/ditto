@@ -191,6 +191,11 @@ pub(super) fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPas
         MenuAction::Export(ClipExport::Image) => QuickPasteAction::ExportToImageFile,
         MenuAction::SetDragFileName => QuickPasteAction::SetDragFileName,
         MenuAction::FilterOnSelected => QuickPasteAction::FilterOnSelectedClip,
+        MenuAction::Send(SendTarget::QrCode) => QuickPasteAction::ExportToQrCode,
+        MenuAction::Send(SendTarget::Translate) => QuickPasteAction::ExportToGoogleTranslate,
+        MenuAction::Send(SendTarget::WebSearch) => QuickPasteAction::ExportToWebSearch,
+        MenuAction::Send(SendTarget::Email) => QuickPasteAction::EmailToBody,
+        MenuAction::Send(SendTarget::Gmail) => QuickPasteAction::Gmail,
         _ => return None,
     })
 }

@@ -1947,6 +1947,8 @@ impl Language {
             QuickPasteAction::SelectLeftSideCompare => "비교용 왼쪽 파일 선택",
             QuickPasteAction::SelectRightSideAndDoCompare => "비교용 오른쪽 파일 선택 및 실행",
             QuickPasteAction::ExportToTextFile => "텍스트 파일로 내보내기",
+            QuickPasteAction::ExportToQrCode => "QR 코드로 내보내기",
+            QuickPasteAction::ExportToGoogleTranslate => "Google 번역으로 내보내기",
             QuickPasteAction::ExportToImageFile => "이미지 파일로 내보내기",
             QuickPasteAction::SaveCurrentClipboard => "현재 클립보드 저장",
             QuickPasteAction::MoveClipUp => "클립 위로 이동",
@@ -1999,6 +2001,8 @@ impl Language {
             QuickPasteAction::TransparencyToggle => "투명도 전환",
             QuickPasteAction::TransparencyIncrease => "투명도 증가",
             QuickPasteAction::TransparencyDecrease => "투명도 감소",
+            QuickPasteAction::EmailToBody => "이메일 본문에 내용 넣기",
+            QuickPasteAction::Gmail => "Gmail 본문에 내용 넣기",
             QuickPasteAction::Slugify => "Slugify로 붙여넣기",
             QuickPasteAction::InvertCase => "대소문자 반전하여 붙여넣기",
             QuickPasteAction::CopySelection => "선택 항목 복사",
@@ -2020,6 +2024,7 @@ impl Language {
             QuickPasteAction::PastePosition8PlainText => "8번 위치 일반 텍스트 붙여넣기",
             QuickPasteAction::PastePosition9PlainText => "9번 위치 일반 텍스트 붙여넣기",
             QuickPasteAction::PastePosition10PlainText => "10번 위치 일반 텍스트 붙여넣기",
+            QuickPasteAction::ExportToWebSearch => "웹에서 검색",
             QuickPasteAction::GenerateGuid => "GUID 생성하여 붙여넣기",
             QuickPasteAction::PastePosixifyPaths => "POSIX 경로로 붙여넣기",
             QuickPasteAction::PasteAsImage => "이미지로 붙여넣기",
@@ -2477,6 +2482,77 @@ impl Language {
 
     pub fn view_full_description(&self) -> String {
         self.ui_id("Ditto_Right_Click_Menu", 32793, "View Full Description")
+    }
+
+    pub fn view_as_qr_code(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32887, "View as QRCode")
+    }
+
+    pub fn export_to_google_translate(&self) -> String {
+        self.ui_id(
+            "Ditto_Right_Click_Menu",
+            32900,
+            "Export to Google Translate",
+        )
+    }
+
+    pub fn export_to_web_search(&self) -> String {
+        self.fallback("Search the Web", "웹에서 검색")
+    }
+
+    pub fn email_content_in_body(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32951, "EMail, Content In Body")
+    }
+
+    pub fn gmail_content_in_body(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32952, "Gmail, Content In Body")
+    }
+
+    pub fn send_needs_text(&self) -> String {
+        self.fallback(
+            "Select a clip with text first.",
+            "먼저 텍스트가 있는 클립을 선택하세요.",
+        )
+    }
+
+    pub fn send_bad_address(&self) -> String {
+        self.fallback(
+            "The web address in Options must start with https:// or http://.",
+            "옵션의 웹 주소는 https:// 또는 http://로 시작해야 합니다.",
+        )
+    }
+
+    pub fn qr_code_too_long(&self) -> String {
+        self.fallback(
+            "This clip is too long for a QR code.",
+            "이 클립은 QR 코드로 만들기에 너무 깁니다.",
+        )
+    }
+
+    pub fn web_search_url_label(&self) -> String {
+        self.fallback("Web search address", "웹 검색 주소")
+    }
+
+    pub fn translate_url_label(&self) -> String {
+        self.fallback("Translate address", "번역 주소")
+    }
+
+    pub fn qr_code_url_label(&self) -> String {
+        self.fallback("QR code site", "QR 코드 사이트")
+    }
+
+    pub fn qr_code_url_placeholder(&self) -> String {
+        self.fallback(
+            "Empty shows the QR code in Ditto",
+            "비워 두면 Ditto에서 QR 코드를 보여 줍니다",
+        )
+    }
+
+    pub fn send_url_hint(&self) -> String {
+        self.fallback(
+            "%s becomes the clip's text. The QR code site gets the text at the end.",
+            "%s 자리에 클립 텍스트가 들어갑니다. QR 코드 사이트는 주소 끝에 텍스트를 붙입니다.",
+        )
     }
 
     pub fn filter_on_selected_clip(&self) -> String {
@@ -3026,6 +3102,29 @@ mod tests {
             ko.qpk_action_label(QuickPasteAction::ImportClip),
             "클립 가져오기"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_the_send_actions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.view_as_qr_code(), "View as QRCode");
+        assert_eq!(ko.view_as_qr_code(), "QR 코드로 보기");
+        assert_eq!(ko.export_to_google_translate(), "Google 번역으로 내보내기");
+        assert_eq!(ko.gmail_content_in_body(), "Gmail 본문에 내용 포함");
+        assert_eq!(ko.export_to_web_search(), "웹에서 검색");
+        assert_eq!(
+            en.qpk_action_label(QuickPasteAction::ExportToWebSearch),
+            "Export To Web Search"
+        );
+        assert_eq!(
+            ko.qpk_action_label(QuickPasteAction::Gmail),
+            "Gmail 본문에 내용 넣기"
+        );
+        assert!(ko.qr_code_too_long().contains("QR"));
         Ok(())
     }
 

@@ -10,6 +10,7 @@ async-channel = "2"
 ditto-core = { path = "../crates/ditto-core" }
 gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rand = "0.10"
 raw-window-handle = "0.6"
 roxmltree = "0.21"

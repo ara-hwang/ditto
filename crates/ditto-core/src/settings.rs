@@ -197,6 +197,13 @@ pub struct Settings {
     pub quick_paste_bindings: QuickPasteBindings,
     /// Program used to compare two clips; empty finds an installed one.
     pub diff_app: String,
+    /// Web search address; `%s` becomes the clip's text.
+    pub web_search_url: String,
+    /// Translation address; `%s` becomes the clip's text.
+    pub translate_url: String,
+    /// QR code site; the clip's text goes after it. Empty shows the QR code
+    /// in Ditto.
+    pub qr_code_url: String,
     /// Offers dragged text and image clips as files too, like original
     /// Ditto's "Add file drop when dragging clips".
     pub file_drop_on_drag: bool,
@@ -318,6 +325,9 @@ impl Default for Settings {
             last_toggled_group: None,
             quick_paste_bindings: QuickPasteBindings::default(),
             diff_app: String::new(),
+            web_search_url: crate::share::DEFAULT_WEB_SEARCH_URL.into(),
+            translate_url: crate::share::DEFAULT_TRANSLATE_URL.into(),
+            qr_code_url: String::new(),
             file_drop_on_drag: true,
         }
     }
@@ -531,6 +541,9 @@ mod tests {
             last_toggled_group: Some(42),
             quick_paste_bindings: QuickPasteBindings::default(),
             diff_app: r"C:\Tools\WinMergeU.exe".into(),
+            web_search_url: "https://duckduckgo.com/?q=%s".into(),
+            translate_url: "https://papago.naver.com/?st=%s".into(),
+            qr_code_url: "https://qr.example/?data=".into(),
             file_drop_on_drag: false,
         };
         settings.save(&path)?;

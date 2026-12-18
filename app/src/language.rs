@@ -2530,6 +2530,22 @@ impl Language {
         )
     }
 
+    // --- History encryption ---
+
+    pub fn encrypt_history(&self) -> String {
+        self.fallback(
+            "Encrypt clipboard history (takes effect when Ditto restarts)",
+            "클립보드 기록 암호화 (Ditto를 다시 시작하면 적용)",
+        )
+    }
+
+    pub fn encrypt_history_hint(&self) -> String {
+        self.fallback(
+            "The key is protected for your Windows account and kept in history.key next to the settings. Backups made while encrypted need that key too, so keep history.key with them. The file from before the change stays next to the database until you delete it.",
+            "키는 Windows 계정 전용으로 보호되어 설정 옆 history.key에 저장됩니다. 암호화된 동안 만든 백업도 이 키가 있어야 열리므로 history.key를 함께 보관하세요. 바꾸기 전 파일은 지울 때까지 데이터베이스 옆에 남습니다.",
+        )
+    }
+
     // --- Delete Clip Data ---
 
     pub fn delete_clip_data(&self) -> String {
@@ -3240,6 +3256,21 @@ mod tests {
             "Gmail 본문에 내용 넣기"
         );
         assert!(ko.qr_code_too_long().contains("QR"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_history_encryption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert!(
+            en.encrypt_history()
+                .starts_with("Encrypt clipboard history")
+        );
+        assert!(ko.encrypt_history().contains("암호화"));
+        assert!(ko.encrypt_history_hint().contains("history.key"));
         Ok(())
     }
 

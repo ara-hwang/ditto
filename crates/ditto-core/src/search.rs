@@ -14,6 +14,18 @@ pub enum SearchMode {
     Regex,
 }
 
+impl SearchMode {
+    /// The mode the Toggle Search Method action moves to, in original Ditto's
+    /// order: wildcard, then contains, then regex, then back to wildcard.
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Wildcard => Self::Contains,
+            Self::Contains => Self::Regex,
+            Self::Regex => Self::Wildcard,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SearchOptions {
@@ -304,6 +316,13 @@ fn matches_column(row: &Row<'_>, index: usize, matcher: &Matcher) -> Result<bool
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn toggling_the_search_method_cycles_like_original_ditto() {
+        assert_eq!(SearchMode::Wildcard.toggled(), SearchMode::Contains);
+        assert_eq!(SearchMode::Contains.toggled(), SearchMode::Regex);
+        assert_eq!(SearchMode::Regex.toggled(), SearchMode::Wildcard);
+    }
 
     #[test]
     fn pages_join_up_to_the_whole_list() -> Result<()> {

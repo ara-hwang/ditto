@@ -1952,6 +1952,7 @@ impl Language {
             QuickPasteAction::MoveClipUp => "클립 위로 이동",
             QuickPasteAction::MoveClipDown => "클립 아래로 이동",
             QuickPasteAction::MoveClipTop => "클립 상단으로 이동",
+            QuickPasteAction::FilterOnSelectedClip => "선택한 클립으로 필터링",
             QuickPasteAction::PasteUpperCase => "대문자로 붙여넣기",
             QuickPasteAction::PasteLowerCase => "소문자로 붙여넣기",
             QuickPasteAction::PasteCapitalize => "첫 글자 대문자로 붙여넣기",
@@ -1981,9 +1982,20 @@ impl Language {
             QuickPasteAction::MoveSelectionUp => "선택 위로 이동",
             QuickPasteAction::MoveSelectionDown => "선택 아래로 이동",
             QuickPasteAction::ToggleDescriptionWordWrap => "설명 창 줄 바꿈 전환",
+            QuickPasteAction::ApplyLastSearch => "마지막 검색 적용",
+            QuickPasteAction::ToggleSearchMethod => "검색 방법 전환",
             QuickPasteAction::PasteDontMoveClip => "붙여넣기(클립 이동 안 함)",
             QuickPasteAction::PasteTrimWhiteSpace => "공백 제거하여 붙여넣기",
             QuickPasteAction::MoveClipLast => "클립 마지막으로 이동",
+            QuickPasteAction::TransparencyNone => "투명도 없음",
+            QuickPasteAction::Transparency5 => "투명도 5%",
+            QuickPasteAction::Transparency10 => "투명도 10%",
+            QuickPasteAction::Transparency15 => "투명도 15%",
+            QuickPasteAction::Transparency20 => "투명도 20%",
+            QuickPasteAction::Transparency25 => "투명도 25%",
+            QuickPasteAction::Transparency30 => "투명도 30%",
+            QuickPasteAction::Transparency35 => "투명도 35%",
+            QuickPasteAction::Transparency40 => "투명도 40%",
             QuickPasteAction::TransparencyToggle => "투명도 전환",
             QuickPasteAction::TransparencyIncrease => "투명도 증가",
             QuickPasteAction::TransparencyDecrease => "투명도 감소",
@@ -2465,6 +2477,10 @@ impl Language {
 
     pub fn view_full_description(&self) -> String {
         self.ui_id("Ditto_Right_Click_Menu", 32793, "View Full Description")
+    }
+
+    pub fn filter_on_selected_clip(&self) -> String {
+        self.ui_id("Ditto_Right_Click_Menu", 32910, "Filter On Selected Clip")
     }
 
     pub fn edit_clip(&self) -> String {
@@ -2980,6 +2996,36 @@ mod tests {
             r"오류가 생겨 Ditto가 멈췄습니다. 자세한 내용은 C:\Ditto\Ditto.log에 저장했습니다."
         );
         assert!(en.error_log_hint(log).contains(r"C:\Ditto\Ditto.log"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_the_search_and_transparency_actions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.filter_on_selected_clip(), "Filter On Selected Clip");
+        assert_eq!(ko.filter_on_selected_clip(), "선택한 클립 필터링");
+        for (action, english) in [
+            (
+                QuickPasteAction::FilterOnSelectedClip,
+                "Filter On Selected Clip",
+            ),
+            (QuickPasteAction::ApplyLastSearch, "Apply Last Search"),
+            (QuickPasteAction::ToggleSearchMethod, "Toggle Search Method"),
+            (QuickPasteAction::TransparencyNone, "Set Transparency None"),
+            (QuickPasteAction::Transparency25, "Set Transparency 25%"),
+            (QuickPasteAction::ImportClip, "Import Clip"),
+            (QuickPasteAction::MoveClipLast, "Move Clip Last"),
+        ] {
+            assert_eq!(en.qpk_action_label(action), english);
+            assert_ne!(ko.qpk_action_label(action), english);
+        }
+        assert_eq!(
+            ko.qpk_action_label(QuickPasteAction::ImportClip),
+            "클립 가져오기"
+        );
         Ok(())
     }
 

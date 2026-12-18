@@ -121,6 +121,8 @@ struct OptionsState {
     listener: Rc<Listener>,
     /// Clip chosen with Select Left Text, kept while the window is closed.
     compare_left: Rc<Cell<Option<i64>>>,
+    /// The last search typed in Quick Paste, for Apply Last Search.
+    last_search: Rc<RefCell<String>>,
 }
 
 fn tray_labels(language: &Language) -> TrayLabels {
@@ -267,6 +269,7 @@ fn native_window(window: &Window) -> Option<HWND> {
 struct QuickPaste {
     history: Rc<RefCell<History>>,
     compare_left: Rc<Cell<Option<i64>>>,
+    last_search: Rc<RefCell<String>>,
     /// The row a left mouse press started on, until a drag starts or the
     /// button is released.
     drag_start: Option<(usize, i64, Point<Pixels>)>,
@@ -406,6 +409,7 @@ enum MenuAction {
     ImportClips,
     Export(ClipExport),
     SetDragFileName,
+    FilterOnSelected,
     Options,
     Quit,
 }

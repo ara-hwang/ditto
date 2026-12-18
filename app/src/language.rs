@@ -2173,6 +2173,50 @@ impl Language {
         }
     }
 
+    pub fn error_log(&self) -> String {
+        self.fallback("Error Log", "오류 기록")
+    }
+
+    pub fn open_error_log(&self) -> String {
+        self.fallback("Open Error Log", "오류 기록 열기")
+    }
+
+    pub fn error_log_hint(&self, path: &std::path::Path) -> String {
+        if self.is_korean() {
+            format!(
+                "오류와 충돌 내용은 {}에 기록됩니다. 문제를 알릴 때 이 파일을 함께 보내 주세요.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Errors and crashes are written to {}. Include this file when you report a problem.",
+                path.display()
+            )
+        }
+    }
+
+    pub fn open_error_log_error(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("오류 기록을 열 수 없습니다: {error}")
+        } else {
+            format!("Could not open the error log: {error}")
+        }
+    }
+
+    pub fn crash_message(&self, path: &std::path::Path) -> String {
+        if self.is_korean() {
+            format!(
+                "오류가 생겨 Ditto가 멈췄습니다. 자세한 내용은 {}에 저장했습니다.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Ditto stopped because of an error. Details were saved to {}.",
+                path.display()
+            )
+        }
+    }
+
     // --- Legacy import prompt & file picker ---
 
     pub fn import_legacy_title(&self) -> String {
@@ -2918,6 +2962,24 @@ mod tests {
         assert!(ko.clipboard_restore_delay().contains("복원"));
         assert!(ko.paste_executable_hint().contains("실행 파일"));
         assert!(ko.elevated_paste_cancelled().contains("취소"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_the_error_log() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        let log = std::path::Path::new(r"C:\Ditto\Ditto.log");
+        assert_eq!(en.open_error_log(), "Open Error Log");
+        assert_eq!(ko.open_error_log(), "오류 기록 열기");
+        assert_eq!(ko.error_log(), "오류 기록");
+        assert_eq!(
+            ko.crash_message(log),
+            r"오류가 생겨 Ditto가 멈췄습니다. 자세한 내용은 C:\Ditto\Ditto.log에 저장했습니다."
+        );
+        assert!(en.error_log_hint(log).contains(r"C:\Ditto\Ditto.log"));
         Ok(())
     }
 

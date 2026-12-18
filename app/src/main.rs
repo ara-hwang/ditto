@@ -9,6 +9,8 @@ mod data_directory;
 #[cfg(windows)]
 mod description_window;
 #[cfg(windows)]
+mod history_key;
+#[cfg(windows)]
 mod language;
 #[cfg(windows)]
 mod legacy_import;

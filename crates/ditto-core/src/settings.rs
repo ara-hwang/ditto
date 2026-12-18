@@ -207,6 +207,9 @@ pub struct Settings {
     /// Offers dragged text and image clips as files too, like original
     /// Ditto's "Add file drop when dragging clips".
     pub file_drop_on_drag: bool,
+    /// Keeps the history database encrypted with a key protected for the
+    /// Windows user. Applied when Ditto starts.
+    pub encrypt_history: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -329,6 +332,7 @@ impl Default for Settings {
             translate_url: crate::share::DEFAULT_TRANSLATE_URL.into(),
             qr_code_url: String::new(),
             file_drop_on_drag: true,
+            encrypt_history: false,
         }
     }
 }
@@ -545,6 +549,7 @@ mod tests {
             translate_url: "https://papago.naver.com/?st=%s".into(),
             qr_code_url: "https://qr.example/?data=".into(),
             file_drop_on_drag: false,
+            encrypt_history: true,
         };
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?, settings);

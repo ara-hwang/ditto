@@ -17,7 +17,7 @@ impl History {
         match fs::metadata(path) {
             Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {}
             Ok(_) => {
-                let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                let database = crate::encryption::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                     .map_err(io::Error::other)?;
                 check_tables(&database)?;
                 database
@@ -212,10 +212,10 @@ impl History {
 }
 
 fn open_snapshot(path: &Path) -> io::Result<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io::Error::other)
+    crate::encryption::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io::Error::other)
 }
 
-fn check_tables(database: &Connection) -> io::Result<()> {
+pub(crate) fn check_tables(database: &Connection) -> io::Result<()> {
     let tables: u32 = database
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND lower(name) IN ('main', 'data')",
@@ -232,7 +232,7 @@ fn check_tables(database: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-fn check_integrity(database: &Connection) -> io::Result<()> {
+pub(crate) fn check_integrity(database: &Connection) -> io::Result<()> {
     let integrity: String = database
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(io::Error::other)?;
@@ -260,7 +260,7 @@ fn database_files(path: &Path) -> [PathBuf; 4] {
     })
 }
 
-fn swap_database(
+pub(crate) fn swap_database(
     target: &Path,
     candidate: &Path,
     staging: tempfile::TempDir,

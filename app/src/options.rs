@@ -2623,6 +2623,21 @@ impl OptionsWindow {
             )
             .child(lang.automatic_backups_hint())
             .child(
+                Checkbox::new("encrypt-history")
+                    .small()
+                    .label(lang.encrypt_history())
+                    .checked(self.draft.encrypt_history)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.encrypt_history = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.encrypt_history_hint()),
+            )
+            .child(
                 div().flex().gap(px(8.)).children(
                     [
                         ("backup-database", lang.backup_now(), DatabaseAction::Backup),

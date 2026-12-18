@@ -8,6 +8,7 @@ use rusqlite::{
 mod legacy;
 pub use legacy::{ImportError, ImportSummary, default_legacy_database};
 
+pub mod encryption;
 mod maintenance;
 mod ordering;
 pub use ordering::{ClipOrder, StickyOrder};
@@ -121,15 +122,15 @@ pub struct History(Connection, Option<i64>);
 
 impl History {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::initialize(Connection::open(path)?)
+        Self::initialize(encryption::connect(path.as_ref(), OpenFlags::default())?)
     }
 
     /// Opens an existing database for reading only, without running
     /// migrations, so a background thread can search while the main
     /// connection keeps writing.
     pub fn open_reader(path: impl AsRef<Path>) -> Result<Self> {
-        let connection = Connection::open_with_flags(
-            path,
+        let connection = encryption::connect(
+            path.as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         Ok(Self(connection, None))

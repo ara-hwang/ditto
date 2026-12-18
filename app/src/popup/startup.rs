@@ -48,6 +48,11 @@ pub(super) fn start(cx: &mut App) -> Result<()> {
         languages,
         language,
     };
+    crate::history_key::prepare(
+        &startup.directory,
+        &history_path,
+        startup.settings.encrypt_history,
+    );
     match History::open_working_database(&history_path) {
         Ok(history) => start_with_history(startup, history_path, history, cx),
         Err(error) => {

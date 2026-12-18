@@ -73,6 +73,7 @@ pub mod paste_keys;
 pub mod rich_text;
 pub mod search;
 mod settings;
+pub mod stats;
 pub mod transfer;
 
 pub use settings::{
@@ -586,6 +587,27 @@ impl History {
         self.change_clips(ids, "DELETE FROM Main WHERE lID = ?1 AND bIsGroup = 0")
     }
 
+    /// The database file this history is stored in, if it has one.
+    pub fn database_file(&self) -> Option<&str> {
+        self.0.path().filter(|path| !path.is_empty())
+    }
+
+    /// Counts saved clips and their stored formats, for the Stats page.
+    pub fn saved_counts(&self) -> Result<(i64, i64)> {
+        self.0.query_row(
+            "SELECT (SELECT COUNT(*) FROM Main WHERE bIsGroup = 0), (SELECT COUNT(*) FROM Data)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Removes every clip and group, as original Ditto's Remove All does.
+    pub fn delete_everything(&mut self) -> Result<usize> {
+        let removed = self.0.execute("DELETE FROM Main", [])?;
+        self.1 = None;
+        Ok(removed)
+    }
+
     pub fn delete_unused_clips(&mut self) -> Result<usize> {
         self.0
             .execute(&format!("DELETE FROM Main WHERE {PRUNABLE_CLIP}"), [])
@@ -1035,6 +1057,24 @@ mod tests {
         assert_eq!(history.formats(history.buffer_clip(0)?.unwrap())?, second);
         assert_eq!(history.formats(history.buffer_clip(1)?.unwrap())?, first);
         assert_eq!(history.buffer_clip(2)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stats_count_saved_clips_and_remove_all_clears_everything() -> Result<()> {
+        let mut history = History::open(":memory:")?;
+        assert_eq!(history.saved_counts()?, (0, 0));
+        let group = history.create_group("group", ROOT_GROUP_ID)?;
+        history.capture("first")?;
+        history.capture("second")?;
+        let second = history.search("second", 1)?[0].id;
+        history.move_to_group(second, group)?;
+        assert_eq!(history.saved_counts()?, (2, 2));
+        assert_eq!(history.delete_everything()?, 3);
+        assert_eq!(history.saved_counts()?, (0, 0));
+        assert!(history.list_groups()?.is_empty());
+        history.capture("first")?;
+        assert_eq!(history.saved_counts()?, (1, 1));
         Ok(())
     }
 

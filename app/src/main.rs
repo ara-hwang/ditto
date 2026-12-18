@@ -27,6 +27,8 @@ mod rich_view;
 #[cfg(windows)]
 mod selection;
 #[cfg(windows)]
+mod stats;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod win32;

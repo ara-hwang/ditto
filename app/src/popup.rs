@@ -431,6 +431,7 @@ fn paste_shortcut(
         } else {
             history.borrow_mut().record_paste(&[id])
         };
+        crate::stats::record_paste();
         if let Err(error) = updated {
             eprintln!("Could not update pasted clip: {error}");
         }
@@ -566,6 +567,7 @@ fn start(cx: &mut App) -> Result<()> {
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
     let path = directory.join("settings.json");
     let settings = Settings::load(&path).context("Could not load Ditto settings")?;
+    crate::stats::init(&directory);
     if portable && !path.try_exists()? {
         settings
             .save(&path)
@@ -914,8 +916,9 @@ fn start_with_history(
                         state.settings.borrow().capture.duplicates,
                     )
                 };
-                if let Err(error) = result {
-                    eprintln!("Could not save clipboard history: {error}");
+                match result {
+                    Ok(_) => crate::stats::record_copy(),
+                    Err(error) => eprintln!("Could not save clipboard history: {error}"),
                 }
                 if let Err(error) = state.prune() {
                     eprintln!("Could not prune clipboard history: {error}");
@@ -1091,8 +1094,37 @@ fn start_with_history(
                         .await;
                     match result {
                         Ok(message) => {
-                            if matches!(action, DatabaseAction::DeleteUnusedClips | DatabaseAction::ResetClipOrder(_)) {
+                            if matches!(
+                                action,
+                                DatabaseAction::DeleteUnusedClips
+                                    | DatabaseAction::RemoveAll
+                                    | DatabaseAction::ResetClipOrder(_)
+                            ) {
                                 let _ = sender.try_send(Event::HistoryChanged);
+                            }
+                            if matches!(action, DatabaseAction::RemoveAll) {
+                                // Groups are gone too, so views reset their group as after a
+                                // database change.
+                                state.database_generation.set(
+                                    state.database_generation.get().wrapping_add(1),
+                                );
+                                let forget_group =
+                                    state.settings.borrow().last_toggled_group.is_some();
+                                if forget_group {
+                                    state.settings.borrow_mut().last_toggled_group = None;
+                                    if let Err(error) = state.settings.borrow().save(&state.path) {
+                                        win32::report_message(
+                                            Some(owner),
+                                            &state.language.borrow().err_save_last_group(&error),
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some((handle, view)) = &options {
+                                let _ = handle.update(cx, |_, _, cx| {
+                                    view.update(cx, |view, cx| view.refresh_stats(cx))
+                                });
                             }
                             win32::report_message(Some(owner), &message, false);
                         }
@@ -1552,6 +1584,12 @@ fn maintain_database(
                 .delete_unused_clips()
                 .map_err(|error| anyhow::anyhow!(language.err_delete_unused_clips(&error)))?;
             Ok(language.unused_clips_deleted(deleted))
+        }
+        DatabaseAction::RemoveAll => {
+            let removed = history
+                .delete_everything()
+                .map_err(|error| anyhow::anyhow!(language.err_remove_all(&error)))?;
+            Ok(language.all_clips_removed(removed))
         }
         DatabaseAction::ResetClipOrder(group) => {
             history
@@ -2608,6 +2646,7 @@ impl QuickPaste {
                 } else {
                     history.record_paste(&ids)
                 };
+                crate::stats::record_paste();
                 if let Err(error) = updated {
                     eprintln!("Could not update pasted clips: {error}");
                 }
@@ -3628,6 +3667,7 @@ impl QuickPaste {
             } else {
                 self.history.borrow_mut().record_paste(ids)
             };
+            crate::stats::record_paste();
             if let Err(error) = result {
                 eprintln!("Could not update dragged clips: {error}");
             }

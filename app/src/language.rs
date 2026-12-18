@@ -1391,6 +1391,110 @@ impl Language {
         }
     }
 
+    // --- Options: Stats ---
+
+    pub fn stats_tab(&self) -> String {
+        if self.is_korean() {
+            self.ui_string("StatsTitle", "통계")
+        } else {
+            self.ui_string("StatsTitle", "Stats")
+        }
+    }
+
+    fn stats_label(&self, id: i32, english: &str, korean: &str) -> String {
+        self.ui_id_with_ko("Ditto_Options_Stats", id, english, korean)
+    }
+
+    pub fn stats_odometer(&self) -> String {
+        self.stats_label(2052, "Odometer", "총 복사 횟수")
+    }
+
+    pub fn stats_trip_odometer(&self) -> String {
+        self.stats_label(2053, "Trip Odometer", "현재 세션 복사 횟수")
+    }
+
+    pub fn stats_copies(&self) -> String {
+        self.stats_label(2054, "Copies", "복사 횟수")
+    }
+
+    pub fn stats_pastes(&self) -> String {
+        self.stats_label(2055, "Pastes", "붙여넣기 횟수")
+    }
+
+    pub fn stats_reset(&self) -> String {
+        self.stats_label(1006, "Reset", "초기화")
+    }
+
+    pub fn stats_saved_copies(&self) -> String {
+        self.stats_label(2058, "Saved Copies", "저장된 복사본")
+    }
+
+    pub fn stats_saved_copy_data(&self) -> String {
+        self.stats_label(2059, "Saved Copy Data", "저장된 복사 데이터")
+    }
+
+    pub fn stats_remove_all(&self) -> String {
+        self.stats_label(1013, "Remove All", "모두 삭제")
+    }
+
+    pub fn stats_last_started(&self) -> String {
+        self.stats_label(2060, "Last Started", "마지막 시작 시간")
+    }
+
+    pub fn stats_since_last_start(&self) -> String {
+        self.stats_label(2068, "Since Last Start", "마지막 시작 이후")
+    }
+
+    pub fn stats_database_size(&self) -> String {
+        self.stats_label(2061, "Database Size", "데이터베이스 크기")
+    }
+
+    pub fn stats_not_started(&self) -> String {
+        self.fallback("Not counted yet", "아직 기록 없음")
+    }
+
+    pub fn stats_days_hours_minutes(&self, days: i64, hours: i64, minutes: i64) -> String {
+        if self.is_korean() {
+            format!("{days}일 {hours}시간 {minutes}분")
+        } else {
+            format!("{days}.{hours}.{minutes} (D.H.M)")
+        }
+    }
+
+    pub fn remove_all_prompt(&self) -> String {
+        self.ui_string(
+            "Remove_All",
+            &self.fallback(
+                "This will remove all Copy Entries!\n\nContinue?",
+                "모든 복사 항목이 삭제됩니다!\n\n계속하시겠습니까?",
+            ),
+        )
+    }
+
+    pub fn all_clips_removed(&self, count: usize) -> String {
+        if self.is_korean() {
+            format!("클립과 그룹 {count}개를 모두 삭제했습니다.")
+        } else {
+            format!("Removed all {count} clip(s) and group(s).")
+        }
+    }
+
+    pub fn err_remove_all(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("모든 클립을 삭제할 수 없습니다: {error}")
+        } else {
+            format!("Could not remove all clips: {error}")
+        }
+    }
+
+    pub fn err_read_stats(&self, error: &impl std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("통계를 읽을 수 없습니다: {error}")
+        } else {
+            format!("Could not read the stats: {error}")
+        }
+    }
+
     pub fn multi_paste_separator(&self) -> String {
         self.ui_id(
             "Ditto_Options_General",
@@ -2814,6 +2918,31 @@ mod tests {
         assert!(ko.clipboard_restore_delay().contains("복원"));
         assert!(ko.paste_executable_hint().contains("실행 파일"));
         assert!(ko.elevated_paste_cancelled().contains("취소"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_stats() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.stats_tab(), "Stats");
+        assert_eq!(ko.stats_tab(), "통계");
+        assert_eq!(en.stats_trip_odometer(), "Trip Odometer");
+        assert_eq!(ko.stats_pastes(), "붙여넣기 횟수");
+        assert_eq!(ko.stats_remove_all(), "모두 삭제");
+        assert_eq!(ko.stats_database_size(), "데이터베이스 크기");
+        assert_eq!(
+            en.remove_all_prompt(),
+            "This will remove all Copy Entries!\n\nContinue?"
+        );
+        assert_eq!(
+            ko.remove_all_prompt(),
+            "모든 복사 항목이 삭제됩니다!\n\n계속하시겠습니까?"
+        );
+        assert_eq!(en.stats_days_hours_minutes(2, 3, 4), "2.3.4 (D.H.M)");
+        assert_eq!(ko.stats_days_hours_minutes(2, 3, 4), "2일 3시간 4분");
         Ok(())
     }
 

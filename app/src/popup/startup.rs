@@ -17,6 +17,7 @@ pub(super) fn start(cx: &mut App) -> Result<()> {
     })
     .context("Could not resolve the Ditto data folder")?;
     std::fs::create_dir_all(&directory).context("Could not create the Ditto history directory")?;
+    crate::log::init(&directory);
     let path = directory.join("settings.json");
     let settings = Settings::load(&path).context("Could not load Ditto settings")?;
     crate::stats::init(&directory);
@@ -32,6 +33,9 @@ pub(super) fn start(cx: &mut App) -> Result<()> {
         .unwrap_or_default();
     let languages = Languages::new(directory.join("Language"));
     let language = languages.load_or_default(settings.language.as_deref());
+    if let Some(log) = crate::log::path() {
+        crate::log::set_crash_message(language.crash_message(&log));
+    }
     let history_path =
         crate::data_directory::database_path(&directory, settings.database_path.as_deref());
     let startup = Startup {
@@ -103,7 +107,7 @@ pub(super) fn start_with_history(
             .borrow()
             .backup_daily(&state.backup_directory, SystemTime::now())
     {
-        eprintln!("Could not back up clipboard history: {error}");
+        crate::log_error!("Could not back up clipboard history: {error}");
     }
     state.prune().context("Could not prune clipboard history")?;
     let legacy_database = if portable {
@@ -173,10 +177,10 @@ pub(super) fn start_with_history(
                 };
                 match result {
                     Ok(_) => crate::stats::record_copy(),
-                    Err(error) => eprintln!("Could not save clipboard history: {error}"),
+                    Err(error) => crate::log_error!("Could not save clipboard history: {error}"),
                 }
                 if let Err(error) = state.prune() {
-                    eprintln!("Could not prune clipboard history: {error}");
+                    crate::log_error!("Could not prune clipboard history: {error}");
                 }
             }
             if let Event::Hotkey(_, hotkey, _) = event
@@ -238,7 +242,7 @@ pub(super) fn start_with_history(
                             })
                             .await;
                         if let Err(error) = result {
-                            eprintln!("Could not back up clipboard history: {error:#}");
+                            crate::log_error!("Could not back up clipboard history: {error:#}");
                         }
                     }
                     match state.prune() {
@@ -246,7 +250,7 @@ pub(super) fn start_with_history(
                             let _ = sender.try_send(Event::HistoryChanged);
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("Could not prune clipboard history: {error:#}"),
+                        Err(error) => crate::log_error!("Could not prune clipboard history: {error:#}"),
                     }
                 }
                 Event::DatabaseMaintenance(action, owner) => {
@@ -469,7 +473,7 @@ pub(super) fn start_with_history(
                     match result {
                         Ok(count) => {
                             if let Err(error) = state.prune() {
-                                eprintln!("Could not prune clipboard history: {error}");
+                                crate::log_error!("Could not prune clipboard history: {error}");
                             }
                             if let Some((handle, view)) = &active {
                                 let _ = handle.update(cx, |_, _, cx| {
@@ -583,7 +587,7 @@ pub(super) fn start_with_history(
                         && let Err(error) =
                             state.update_hotkeys(&state.settings.borrow(), &state.language.borrow())
                     {
-                        eprintln!("Could not refresh hotkeys: {error:#}");
+                        crate::log_error!("Could not refresh hotkeys: {error:#}");
                     }
                     if let Some((handle, view)) = &active {
                         if matches!(event, Event::HistoryChanged)

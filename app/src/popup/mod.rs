@@ -224,6 +224,9 @@ impl OptionsState {
         self.settings.replace(settings);
         self.palette.set(palette);
         self.listener.update_tray_labels(tray_labels(&language));
+        if let Some(log) = crate::log::path() {
+            crate::log::set_crash_message(language.crash_message(&log));
+        }
         self.language.replace(language);
         self.listener
             .set_tray_visibility(tray.0, tray.1)

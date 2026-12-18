@@ -116,7 +116,7 @@ impl QuickPaste {
                 };
                 crate::stats::record_paste();
                 if let Err(error) = updated {
-                    eprintln!("Could not update pasted clips: {error}");
+                    crate::log_error!("Could not update pasted clips: {error}");
                 }
                 let settings = self.settings.borrow();
                 if ids.len() > 1 && settings.save_multi_paste && settings.allows_clip(&formats) {
@@ -125,10 +125,10 @@ impl QuickPaste {
                     if let Err(error) =
                         history.save_combined_clip(&formats, &description, thumbnail.as_deref())
                     {
-                        eprintln!("Could not save clipboard history: {error}");
+                        crate::log_error!("Could not save clipboard history: {error}");
                     }
                     if let Err(error) = prune_history(&mut history, &settings) {
-                        eprintln!("Could not prune clipboard history: {error}");
+                        crate::log_error!("Could not prune clipboard history: {error}");
                     }
                 }
                 let always_on_top = settings.quick_paste.always_on_top;

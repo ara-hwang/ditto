@@ -269,7 +269,7 @@ impl QuickPaste {
             };
             crate::stats::record_paste();
             if let Err(error) = result {
-                eprintln!("Could not update dragged clips: {error}");
+                crate::log_error!("Could not update dragged clips: {error}");
             }
         }
         if outcome.hidden && !self.settings.borrow().quick_paste.always_on_top {

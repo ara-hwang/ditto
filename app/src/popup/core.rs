@@ -60,7 +60,7 @@ impl QuickPaste {
                 (Some(worker), Some(task))
             }
             Err(error) => {
-                eprintln!("Could not start the search thread: {error}");
+                crate::log_error!("Could not start the search thread: {error}");
                 (None, None)
             }
         };
@@ -119,7 +119,7 @@ impl QuickPaste {
         if settings.quick_paste.bounds != Some(bounds) {
             settings.quick_paste.bounds = Some(bounds);
             if let Err(error) = settings.save(&self.settings_path) {
-                eprintln!("Could not save Quick Paste window bounds: {error}");
+                crate::log_error!("Could not save Quick Paste window bounds: {error}");
             }
         }
     }
@@ -411,7 +411,7 @@ impl QuickPaste {
     pub(super) fn save_quick_paste_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
         let settings = self.settings.borrow().clone();
         if let Err(error) = settings.save(&self.settings_path) {
-            eprintln!("Could not save Quick Paste settings: {error}");
+            crate::log_error!("Could not save Quick Paste settings: {error}");
         }
         if let Some(handle) = native_window(window) {
             win32::style_quick_paste(handle, settings.quick_paste);

@@ -1147,6 +1147,7 @@ pub fn current_clipboard_types() -> Vec<String> {
 }
 
 pub fn report_startup_error(error: &anyhow::Error) {
+    crate::log_error!("Ditto could not start: {error:#}");
     report_message(None, &format!("{error:#}"), true);
 }
 
@@ -1458,7 +1459,7 @@ fn try_capture_buffer(window: HWND, sequence: u32) -> windows::core::Result<()> 
         {
             let _ = unsafe { KillTimer(Some(window), BUFFER_TIMER) };
             if let Err(error) = clipboard.restore(&snapshot) {
-                eprintln!("Could not restore the clipboard: {error}");
+                crate::log_error!("Could not restore the clipboard: {error}");
             }
             Some(Event::BufferCapture(slot, formats))
         } else {
@@ -1592,7 +1593,7 @@ fn finish_buffer_action(window: HWND, retry: bool) {
             if unsafe { GetClipboardOwner() }.ok() == Some(window)
                 && let Err(error) = clipboard.restore(&snapshot)
             {
-                eprintln!("Could not restore the clipboard: {error}");
+                crate::log_error!("Could not restore the clipboard: {error}");
             }
         }
         Err(_) if retry && attempts > 0 => {
@@ -1602,7 +1603,7 @@ fn finish_buffer_action(window: HWND, retry: bool) {
             }));
             unsafe { SetTimer(Some(window), BUFFER_TIMER, 35, None) };
         }
-        Err(error) => eprintln!("Could not restore the clipboard: {error}"),
+        Err(error) => crate::log_error!("Could not restore the clipboard: {error}"),
     }
 }
 

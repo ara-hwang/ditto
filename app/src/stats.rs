@@ -34,7 +34,7 @@ pub fn now() -> i64 {
 pub fn init(directory: &Path) {
     let path = directory.join("stats.json");
     let counters = Counters::load(&path).unwrap_or_else(|error| {
-        eprintln!("Could not read Ditto stats: {error}");
+        crate::log_error!("Could not read Ditto stats: {error}");
         Counters::default()
     });
     STATS.replace(Some(Stats {
@@ -49,7 +49,7 @@ fn update(change: impl FnOnce(&mut Counters)) {
         if let Some(stats) = stats {
             change(&mut stats.counters);
             if let Err(error) = stats.counters.save(&stats.path) {
-                eprintln!("Could not save Ditto stats: {error}");
+                crate::log_error!("Could not save Ditto stats: {error}");
             }
         }
     });

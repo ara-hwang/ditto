@@ -63,6 +63,9 @@ destination application can choose the format it supports. Clipboard history is 
 Quit the Rust app before deleting that file to clear its history. Windows can block
 automatic paste into a more privileged app; in that case, paste manually from the clipboard.
 
+Errors and crashes are written to `Ditto.log` in the same folder; **Options → Advanced →
+Open Error Log** shows it. When it passes 1 MB it is renamed to `Ditto.log.old`.
+
 ## Windows Code-Signing Policy
 Free code signing on Windows binaries provided by SignPath.io, certificate by SignPath Foundation.
 <br>

@@ -1405,6 +1405,44 @@ impl OptionsWindow {
                     }),
                 ),
             ))
+            .when_some(crate::log::path(), |tab, log| {
+                tab.child(
+                    div()
+                        .pt_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(lang.error_log()),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(
+                    dialog_button("error-log", lang.open_error_log(), cx).on_click(cx.listener(
+                        |view, _, _, cx| {
+                            let result = crate::log::path()
+                                .ok_or_else(|| std::io::Error::other("no log"))
+                                .and_then(|log| {
+                                    let mut select = std::ffi::OsString::from("/select,");
+                                    select.push(&log);
+                                    let target = if log.exists() {
+                                        select
+                                    } else {
+                                        log.parent().unwrap_or(&log).as_os_str().to_owned()
+                                    };
+                                    std::process::Command::new("explorer.exe")
+                                        .arg(target)
+                                        .spawn()
+                                });
+                            if let Err(error) = result {
+                                let lang = view.language.borrow();
+                                view.status = Some((lang.open_error_log_error(&error), true));
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ))
+                .child(
+                    div()
+                        .text_color(rgb(0x555555))
+                        .child(lang.error_log_hint(&log)),
+                )
+            })
     }
 
     fn select_supported_type(&mut self, name: &str, extend: bool, cx: &mut Context<Self>) {

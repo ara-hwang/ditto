@@ -214,7 +214,7 @@ pub(super) fn paste_shortcut(
         };
         crate::stats::record_paste();
         if let Err(error) = updated {
-            eprintln!("Could not update pasted clip: {error}");
+            crate::log_error!("Could not update pasted clip: {error}");
         }
     }
     Ok(())

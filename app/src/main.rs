@@ -13,6 +13,8 @@ mod language;
 #[cfg(windows)]
 mod legacy_import;
 #[cfg(windows)]
+mod log;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod paste;

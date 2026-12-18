@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, Error, OptionalExtension, Result, Row, TransactionBehavior, params};
+use rusqlite::{
+    Connection, Error, OpenFlags, OptionalExtension, Result, Row, TransactionBehavior, params,
+};
 
 mod legacy;
 pub use legacy::{ImportError, ImportSummary, default_legacy_database};
@@ -118,6 +120,17 @@ pub struct History(Connection, Option<i64>);
 impl History {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::initialize(Connection::open(path)?)
+    }
+
+    /// Opens an existing database for reading only, without running
+    /// migrations, so a background thread can search while the main
+    /// connection keeps writing.
+    pub fn open_reader(path: impl AsRef<Path>) -> Result<Self> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self(connection, None))
     }
 
     fn initialize(mut connection: Connection) -> Result<Self> {
@@ -694,7 +707,7 @@ impl History {
     }
 
     pub fn search_in_group(&self, group_id: i64, query: &str, limit: u32) -> Result<Vec<Clip>> {
-        self.search_rows(group_id, query, limit, None)
+        self.search_rows(group_id, query, 0, limit, None)
     }
 
     pub fn create_group(&mut self, name: &str, parent_id: i64) -> Result<i64> {

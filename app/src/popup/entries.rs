@@ -81,6 +81,7 @@ impl QuickPaste {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_search(cx);
         if let MenuAction::Context(next) = action {
             if let Panel::Context { menu, .. } = &mut self.panel {
                 *menu = next;

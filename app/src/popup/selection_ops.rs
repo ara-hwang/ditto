@@ -10,21 +10,9 @@ impl QuickPaste {
     }
 
     pub(super) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value();
-        let result = self.matching_rows(&query, u32::MAX);
-        match result {
-            Ok(rows) => {
-                self.all_loaded = true;
-                self.rows = rows.into_iter().map(HistoryRow::from).collect();
-                self.selection.select_all(self.row_ids());
-                window.focus(&self.list_focus, cx);
-                cx.notify();
-            }
-            Err(error) => {
-                let message = self.language.borrow().err_select_history(&error);
-                self.show_error(message, cx);
-            }
-        }
+        window.focus(&self.list_focus, cx);
+        self.finish_search(cx);
+        self.load_all(AfterLoad::SelectAll, cx);
     }
 
     pub(super) fn select(
@@ -36,7 +24,7 @@ impl QuickPaste {
     ) {
         self.selection
             .update(&self.row_ids(), index, control, shift);
-        self.scroll.scroll_to_item(index);
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -67,6 +55,7 @@ impl QuickPaste {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_search(cx);
         let (mode, destination, move_to_top) = action.behavior(&self.settings.borrow());
         let mut selected = self
             .rows

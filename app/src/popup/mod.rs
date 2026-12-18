@@ -52,6 +52,7 @@ mod menus;
 mod properties;
 mod recovery;
 mod render;
+mod search_worker;
 mod selection_ops;
 mod startup;
 #[cfg(test)]
@@ -60,11 +61,17 @@ mod widgets;
 
 use hotkeys::*;
 use recovery::*;
+use search_worker::{SearchReply, SearchRequest, SearchWorker};
 use startup::*;
 use widgets::*;
 pub(crate) use widgets::{button, search_ranges, tree_rows};
 
-const MATCH_LIMIT: u32 = 50;
+/// How many rows Quick Paste reads at a time. More are read as the list
+/// scrolls toward its end.
+const PAGE_SIZE: u32 = 100;
+/// Start reading the next page when this many unread rows are left below
+/// the visible ones.
+const LOAD_AHEAD: usize = 40;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
 const FOLDER_ASSET: &str = "icons/folder.svg";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -273,12 +280,18 @@ struct QuickPaste {
     rows: Vec<HistoryRow>,
     selection: Selection,
     all_loaded: bool,
+    /// Whether the search has rows past the ones read so far.
+    has_more: bool,
+    search: Option<SearchWorker>,
+    search_generation: u64,
+    /// The search still running on the background thread, if any.
+    pending: Option<PendingSearch>,
     list_focus: FocusHandle,
     shortcut_focus: FocusHandle,
     settings: Rc<RefCell<Settings>>,
     settings_path: PathBuf,
     starred_only: bool,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     current_group: Option<Group>,
     panel: Panel,
     description: Option<(AnyWindowHandle, WeakEntity<DescriptionWindow>)>,
@@ -290,6 +303,22 @@ struct QuickPaste {
     _keys: Subscription,
     _activation: Subscription,
     protected_icon: Arc<Image>,
+    _search_replies: Option<Task<()>>,
+}
+
+struct PendingSearch {
+    request: SearchRequest,
+    reset: bool,
+    after: AfterLoad,
+}
+
+/// What to do once rows have been read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterLoad {
+    Nothing,
+    SelectAll,
+    /// Shift+End: extend the selection to the last row.
+    ExtendToLast,
 }
 
 enum Panel {

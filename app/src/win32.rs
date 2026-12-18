@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
-use ditto_core::capture::{CaptureFilters, CaptureSettings};
+use ditto_core::capture::{CaptureFilters, CaptureSettings, can_save_type, standard_type_name};
 use ditto_core::paste_keys::{PasteAction, PasteKeySettings};
 use ditto_core::{
     Format, Formats, Hotkey, QuickPasteBounds, QuickPastePosition, QuickPasteSettings,
@@ -1112,6 +1112,40 @@ unsafe extern "system" fn hide_dragging_window(_: HWND, _: u32, timer: usize, _:
     }
 }
 
+/// The names of the formats on the clipboard now that can be saved, sorted,
+/// for the Add Supported Type list.
+pub fn current_clipboard_types() -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return names;
+        }
+        let mut id = EnumClipboardFormats(0);
+        while id != 0 {
+            let name = match standard_type_name(id) {
+                Some(name) => Some(name.to_owned()),
+                None => {
+                    let mut buffer = [0u16; 256];
+                    let length = GetClipboardFormatNameW(id, &mut buffer);
+                    usize::try_from(length)
+                        .ok()
+                        .filter(|&length| length > 0)
+                        .map(|length| String::from_utf16_lossy(&buffer[..length]))
+                }
+            };
+            if let Some(name) = name.filter(|name| can_save_type(name))
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+            id = EnumClipboardFormats(id);
+        }
+        let _ = CloseClipboard();
+    }
+    names.sort();
+    names
+}
+
 pub fn report_startup_error(error: &anyhow::Error) {
     report_message(None, &format!("{error:#}"), true);
 }
@@ -1646,11 +1680,25 @@ impl ClipboardFormats {
         }
     }
 
-    fn collect(self, mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Formats {
-        Format::ALL
-            .into_iter()
+    /// Reads each of the `types` chosen on the Supported Types page.
+    fn collect(self, types: &[Format], mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Formats {
+        types
+            .iter()
             .filter_map(|format| {
-                let data = read(self.id(&format))?;
+                let id = match format {
+                    Format::Other(name) => other_clipboard_id(name).filter(|id| {
+                        ![
+                            self.ditto,
+                            self.exclude_from_monitoring,
+                            self.upload_to_cloud,
+                            self.include_in_history,
+                        ]
+                        .contains(id)
+                    })?,
+                    known => self.id(known),
+                };
+                let format = format.clone();
+                let data = read(id)?;
                 if format == Format::UnicodeText {
                     let units: Vec<u16> = data
                         .as_chunks::<2>()
@@ -1745,7 +1793,8 @@ impl Clipboard {
             let clip = if GetClipboardOwner().ok() == Some(listener) || formats.should_ignore() {
                 Formats::new()
             } else {
-                formats.collect(|id| {
+                let types = CAPTURE_OPTIONS.with_borrow(CaptureSettings::supported_formats);
+                formats.collect(&types, |id| {
                     IsClipboardFormatAvailable(id).ok()?;
                     let handle = GetClipboardData(id).ok()?;
                     with_clipboard_buffer(handle, |source, bytes| {
@@ -2128,7 +2177,8 @@ mod tests {
             (FILE_DROP, b"drop".as_slice()),
             (UNICODE_TEXT, b"x\0\0\0".as_slice()),
         ];
-        let clip = formats.collect(|id| {
+        let types = CaptureSettings::default().supported_formats();
+        let clip = formats.collect(&types, |id| {
             native
                 .iter()
                 .find(|(format, _)| *format == id)
@@ -2152,8 +2202,41 @@ mod tests {
     #[test]
     fn captures_rich_data_without_unicode_text() {
         let formats = registered_formats();
-        let clip = formats.collect(|id| (id == formats.html).then(|| b"HTML\0".to_vec()));
+        let types = CaptureSettings::default().supported_formats();
+        let clip = formats.collect(&types, |id| {
+            (id == formats.html).then(|| b"HTML\0".to_vec())
+        });
         assert_eq!(clip, Formats::from([(Format::Html, b"HTML\0".to_vec())]));
+    }
+
+    #[test]
+    fn collects_only_the_supported_types() {
+        let formats = registered_formats();
+        let custom = "DittoRust.SupportedTypeTest";
+        let custom_id = other_clipboard_id(custom).unwrap();
+        let read = |id: u32| match id {
+            1 => Some(b"ansi\0".to_vec()),
+            UNICODE_TEXT => Some(b"x\0\0\0".to_vec()),
+            DIB => Some(b"dib".to_vec()),
+            id if id == custom_id => Some(b"custom".to_vec()),
+            _ => None,
+        };
+        let settings = CaptureSettings {
+            supported_types: vec!["CF_TEXT".into(), custom.into(), "CF_UNICODETEXT".into()],
+            ..Default::default()
+        };
+        let clip = formats.collect(&settings.supported_formats(), read);
+        assert_eq!(
+            clip,
+            Formats::from([
+                (Format::Other("CF_TEXT".into()), b"ansi\0".to_vec()),
+                (Format::Other(custom.into()), b"custom".to_vec()),
+                (Format::UnicodeText, b"x".to_vec()),
+            ])
+        );
+        let defaults = formats.collect(&CaptureSettings::default().supported_formats(), read);
+        assert!(!defaults.contains_key(&Format::Other("CF_TEXT".into())));
+        assert!(defaults.contains_key(&Format::Dib));
     }
 
     #[test]

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, ensure};
-use ditto_core::capture::{DuplicatePolicy, MAX_CAPTURE_DELAY_MS, REGEX_EXCLUSION_COUNT};
+use ditto_core::capture::{
+    DuplicatePolicy, MAX_CAPTURE_DELAY_MS, PRIMARY_TYPES, REGEX_EXCLUSION_COUNT, can_save_type,
+};
 use ditto_core::keybindings::{
     ActionBinding, ActionInput, MAX_BINDINGS_PER_ACTION, MAX_DOUBLE_KEY_STROKE_TIMEOUT_MS,
     MouseAction, QuickPasteAction,
@@ -22,6 +24,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
     input::{Input, InputEvent, InputState},
+    radio::Radio,
     scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
@@ -40,6 +43,7 @@ enum Tab {
     General,
     Advanced,
     Capture,
+    SupportedTypes,
     QuickPaste,
     QuickPasteKeyboard,
     Shortcuts,
@@ -261,6 +265,24 @@ pub enum DatabaseAction {
 
 type DatabaseActionHandler = dyn Fn(DatabaseAction, &Window);
 
+/// Where the Add Supported Type panel takes its types from, as in original
+/// Ditto's Add Supported Type dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeSource {
+    Current,
+    Primary,
+    Custom,
+}
+
+struct AddType {
+    source: TypeSource,
+    candidates: Vec<String>,
+    selected: Vec<String>,
+}
+
+/// Original Ditto's custom type box takes at most 50 characters.
+const MAX_CUSTOM_TYPE_CHARS: usize = 50;
+
 pub struct OptionsWindow {
     draft: Settings,
     tab: Tab,
@@ -283,6 +305,10 @@ pub struct OptionsWindow {
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
     diff_app: Entity<InputState>,
+    types_selected: Vec<String>,
+    add_type: Option<AddType>,
+    custom_type: Entity<InputState>,
+    types_scroll: ScrollHandle,
     scroll: ScrollHandle,
     shortcut_focus: [FocusHandle; SHORTCUT_FIELD_COUNT],
     recording: Option<ShortcutField>,
@@ -341,6 +367,7 @@ impl OptionsWindow {
                 .default_value(settings.diff_app.clone())
         });
         let diff_app_edits = cx.subscribe_in(&diff_app, window, Self::input_changed);
+        let custom_type = cx.new(|cx| InputState::new(window, cx));
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
         let separator_edits = cx.subscribe_in(&separator, window, Self::input_changed);
@@ -515,6 +542,10 @@ impl OptionsWindow {
             popup_position,
             popup_transparency,
             diff_app,
+            types_selected: Vec::new(),
+            add_type: None,
+            custom_type,
+            types_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             shortcut_focus,
             recording: None,
@@ -1357,6 +1388,276 @@ impl OptionsWindow {
                     }),
                 ),
             ))
+    }
+
+    fn select_supported_type(&mut self, name: &str, extend: bool, cx: &mut Context<Self>) {
+        if extend {
+            if let Some(index) = self.types_selected.iter().position(|n| n == name) {
+                self.types_selected.remove(index);
+            } else {
+                self.types_selected.push(name.to_owned());
+            }
+        } else {
+            self.types_selected = vec![name.to_owned()];
+        }
+        cx.notify();
+    }
+
+    fn delete_supported_types(&mut self, cx: &mut Context<Self>) {
+        if self.types_selected.is_empty() {
+            return;
+        }
+        let selected = std::mem::take(&mut self.types_selected);
+        self.draft
+            .capture
+            .supported_types
+            .retain(|name| !selected.contains(name));
+        self.edited(cx);
+    }
+
+    fn open_add_type(&mut self, cx: &mut Context<Self>) {
+        self.add_type = Some(AddType {
+            source: TypeSource::Current,
+            candidates: win32::current_clipboard_types(),
+            selected: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    fn set_type_source(&mut self, source: TypeSource, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(add) = self.add_type.as_mut() else {
+            return;
+        };
+        add.source = source;
+        add.selected.clear();
+        add.candidates = match source {
+            TypeSource::Current => win32::current_clipboard_types(),
+            TypeSource::Primary => PRIMARY_TYPES.iter().map(|&name| name.to_owned()).collect(),
+            TypeSource::Custom => Vec::new(),
+        };
+        if source == TypeSource::Custom {
+            self.custom_type.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_type_candidate(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(add) = self.add_type.as_mut() {
+            if let Some(index) = add.selected.iter().position(|n| n == name) {
+                add.selected.remove(index);
+            } else {
+                add.selected.push(name.to_owned());
+            }
+            cx.notify();
+        }
+    }
+
+    fn confirm_add_type(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(add) = self.add_type.take() else {
+            return;
+        };
+        let names = if add.source == TypeSource::Custom {
+            let custom: String = self
+                .custom_type
+                .read(cx)
+                .value()
+                .trim()
+                .chars()
+                .take(MAX_CUSTOM_TYPE_CHARS)
+                .collect();
+            self.custom_type
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            vec![custom]
+        } else {
+            add.selected
+        };
+        let types = &mut self.draft.capture.supported_types;
+        for name in names {
+            if can_save_type(&name) && !types.contains(&name) {
+                types.push(name);
+            }
+        }
+        self.edited(cx);
+    }
+
+    fn cancel_add_type(&mut self, cx: &mut Context<Self>) {
+        self.add_type = None;
+        cx.notify();
+    }
+
+    fn render_supported_types(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let mut types = self.draft.capture.supported_types.clone();
+        types.sort_by_key(|name| name.to_lowercase());
+        let list = div()
+            .relative()
+            .flex_1()
+            .h(px(230.))
+            .border_1()
+            .border_color(rgb(0xa0a0a0))
+            .bg(rgb(0xffffff))
+            .child(
+                div()
+                    .id("supported-types")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.types_scroll)
+                    .children(types.into_iter().enumerate().map(|(index, name)| {
+                        let selected = self.types_selected.contains(&name);
+                        let row_name = name.clone();
+                        div()
+                            .id(("supported-type", index))
+                            .flex()
+                            .items_center()
+                            .h(px(21.))
+                            .px(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(if selected { 0x0078d7 } else { 0xffffff }))
+                            .text_color(rgb(if selected { 0xffffff } else { 0x000000 }))
+                            .when(!selected, |row| row.hover(|s| s.bg(rgb(0xe8f3fc))))
+                            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                                let modifiers = event.modifiers();
+                                view.select_supported_type(
+                                    &row_name,
+                                    modifiers.control || modifiers.shift,
+                                    cx,
+                                );
+                            }))
+                            .child(div().truncate().child(name))
+                    })),
+            )
+            .child(Scrollbar::vertical(&self.types_scroll));
+        let buttons = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                dialog_button("supported-types-add", lang.supported_types_add(), cx)
+                    .disabled(self.add_type.is_some())
+                    .on_click(cx.listener(|view, _, _, cx| view.open_add_type(cx))),
+            )
+            .child(
+                dialog_button("supported-types-delete", lang.supported_types_delete(), cx)
+                    .disabled(self.types_selected.is_empty())
+                    .on_click(cx.listener(|view, _, _, cx| view.delete_supported_types(cx))),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().gap(px(8.)).child(list).child(buttons))
+            .child(
+                div()
+                    .text_color(rgb(0x555555))
+                    .child(lang.supported_types_hint()),
+            )
+            .when_some(self.add_type.as_ref(), |this, add| {
+                this.child(self.render_add_type(add, &lang, cx))
+            })
+    }
+
+    fn render_add_type(&self, add: &AddType, lang: &Language, cx: &Context<Self>) -> Div {
+        let source_radio = |id: &'static str, source: TypeSource, label: String| {
+            Radio::new(id)
+                .label(label)
+                .checked(add.source == source)
+                .on_click(cx.listener(move |view, _: &bool, window, cx| {
+                    view.set_type_source(source, window, cx);
+                }))
+        };
+        let body = if add.source == TypeSource::Custom {
+            div()
+                .child(Input::new(&self.custom_type).small().w_full())
+                .into_any_element()
+        } else if add.candidates.is_empty() {
+            div()
+                .text_color(rgb(0x555555))
+                .child(lang.supported_types_clipboard_empty())
+                .into_any_element()
+        } else {
+            div()
+                .id("type-candidates")
+                .h(px(130.))
+                .border_1()
+                .border_color(rgb(0xa0a0a0))
+                .bg(rgb(0xffffff))
+                .overflow_y_scroll()
+                .children(add.candidates.iter().enumerate().map(|(index, name)| {
+                    let saved = self.draft.capture.supported_types.contains(name);
+                    let selected = add.selected.contains(name);
+                    let row_name = name.clone();
+                    div()
+                        .id(("type-candidate", index))
+                        .flex()
+                        .items_center()
+                        .h(px(21.))
+                        .px(px(6.))
+                        .cursor_pointer()
+                        .bg(rgb(if selected { 0x0078d7 } else { 0xffffff }))
+                        .text_color(rgb(match (selected, saved) {
+                            (true, _) => 0xffffff,
+                            (false, true) => 0x808080,
+                            (false, false) => 0x000000,
+                        }))
+                        .when(!selected, |row| row.hover(|s| s.bg(rgb(0xe8f3fc))))
+                        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                            view.toggle_type_candidate(&row_name, cx);
+                            if event.click_count() == 2 {
+                                view.confirm_add_type(window, cx);
+                            }
+                        }))
+                        .child(div().truncate().child(name.clone()))
+                }))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(8.))
+            .border_1()
+            .border_color(rgb(0xd0d0d0))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(lang.supported_types_add_title()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(source_radio(
+                        "type-source-current",
+                        TypeSource::Current,
+                        lang.supported_types_current(),
+                    ))
+                    .child(source_radio(
+                        "type-source-primary",
+                        TypeSource::Primary,
+                        lang.supported_types_primary(),
+                    ))
+                    .child(source_radio(
+                        "type-source-custom",
+                        TypeSource::Custom,
+                        lang.supported_types_custom(),
+                    )),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        dialog_button("type-add-ok", lang.supported_types_add(), cx).on_click(
+                            cx.listener(|view, _, window, cx| view.confirm_add_type(window, cx)),
+                        ),
+                    )
+                    .child(
+                        dialog_button("type-add-cancel", lang.cancel(), cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_add_type(cx))),
+                    ),
+            )
     }
 
     fn render_capture(&self, cx: &Context<Self>) -> Div {
@@ -2378,6 +2679,12 @@ impl Render for OptionsWindow {
                     .child(self.render_tab(Tab::General, "general", lang.tab_general(), cx))
                     .child(self.render_tab(Tab::Capture, "capture", lang.capture_tab(), cx))
                     .child(self.render_tab(
+                        Tab::SupportedTypes,
+                        "supported-types",
+                        lang.supported_types_tab(),
+                        cx,
+                    ))
+                    .child(self.render_tab(
                         Tab::QuickPaste,
                         "quick-paste",
                         lang.tab_quick_paste(),
@@ -2420,6 +2727,7 @@ impl Render for OptionsWindow {
                                 Tab::General => self.render_general(cx),
                                 Tab::Advanced => self.render_advanced(cx),
                                 Tab::Capture => self.render_capture(cx),
+                                Tab::SupportedTypes => self.render_supported_types(cx),
                                 Tab::QuickPaste => self.render_quick_paste(cx),
                                 Tab::QuickPasteKeyboard => {
                                     self.render_quick_paste_keyboard(window, cx)

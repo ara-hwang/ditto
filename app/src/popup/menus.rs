@@ -311,6 +311,7 @@ impl QuickPaste {
                     MenuAction::ToggleCapture,
                 ),
                 (lang.save_current_clipboard(), MenuAction::SaveCurrent),
+                (lang.delete_clip_data(), MenuAction::DeleteClipData),
                 (lang.tray_options().replace('&', ""), MenuAction::Options),
                 (lang.tray_quit().replace('&', ""), MenuAction::Quit),
             ]);

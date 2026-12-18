@@ -44,6 +44,7 @@ use crate::win32::{
 use crate::{legacy_import, preview};
 
 mod core;
+mod delete_data;
 mod description;
 mod entries;
 mod groups;
@@ -414,6 +415,7 @@ enum MenuAction {
     SetDragFileName,
     FilterOnSelected,
     Send(SendTarget),
+    DeleteClipData,
     Options,
     Quit,
 }

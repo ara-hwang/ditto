@@ -2026,18 +2026,18 @@ impl QuickPaste {
             QuickPasteAction::SaveCurrentClipboard => {
                 let _ = self.events.try_send(Event::SaveCurrent);
             }
-            QuickPasteAction::MakeTopSticky => {
-                if let Some(id) = self.selected_id() {
-                    self.toggle_sticky(id, cx);
-                }
+            QuickPasteAction::MoveClipUp => self.reorder_selection(ClipOrder::Up, cx),
+            QuickPasteAction::MoveClipDown => self.reorder_selection(ClipOrder::Down, cx),
+            QuickPasteAction::MoveClipTop => self.reorder_selection(ClipOrder::Top, cx),
+            QuickPasteAction::MoveClipLast => self.reorder_selection(ClipOrder::Bottom, cx),
+            QuickPasteAction::MakeTopSticky => self.change_selection_sticky(StickyOrder::Top, cx),
+            QuickPasteAction::MakeLastSticky => {
+                self.change_selection_sticky(StickyOrder::Bottom, cx)
             }
-            QuickPasteAction::RemoveSticky => {
-                if let Some(id) = self.selected_id()
-                    && self.rows.iter().any(|row| row.id == id && row.is_sticky)
-                {
-                    self.toggle_sticky(id, cx);
-                }
+            QuickPasteAction::ReplaceTopStickyClip => {
+                self.change_selection_sticky(StickyOrder::ReplaceTop, cx)
             }
+            QuickPasteAction::RemoveSticky => self.change_selection_sticky(StickyOrder::Remove, cx),
             QuickPasteAction::GlobalHotKeys => {
                 let entries = global_hotkey_inventory(
                     &self.settings.borrow(),
@@ -2222,6 +2222,17 @@ impl QuickPaste {
             && let Some(group) = self.current_group.as_ref()
         {
             self.browse(group.parent_id, window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        // Original Ditto's fixed HOMELIST action: Home in the list returns to
+        // the top of History. Like Back Group (Backspace) it is not configurable.
+        if !key.modifiers.modified()
+            && key.key.as_str() == "home"
+            && self.list_focus.is_focused(window)
+        {
+            self.browse(ROOT_GROUP_ID, window, cx);
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -2959,23 +2970,6 @@ impl QuickPaste {
         cx.notify();
     }
 
-    fn toggle_sticky(&mut self, id: i64, cx: &mut Context<Self>) {
-        if !self.rows.iter().any(|row| row.id == id && !row.is_group) {
-            return;
-        }
-        let result = self
-            .history
-            .borrow_mut()
-            .toggle_sticky(id, self.order_scope());
-        match result {
-            Ok(_) => self.refresh(false, cx),
-            Err(error) => {
-                let message = self.language.borrow().err_toggle_sticky(&error);
-                self.show_error(message, cx);
-            }
-        }
-    }
-
     fn order_scope(&self) -> i64 {
         if self.starred_only {
             ROOT_GROUP_ID
@@ -3308,22 +3302,8 @@ impl QuickPaste {
             }
             MenuAction::CopySelection => self.transfer_selection(SelectionAction::Copy, window, cx),
             MenuAction::Context(_) => unreachable!(),
-            MenuAction::Order(order) => {
-                let result = self.history.borrow_mut().reorder_clips(
-                    &self.selected_clip_ids(),
-                    self.order_scope(),
-                    order,
-                );
-                self.change_order(result, cx);
-            }
-            MenuAction::Sticky(order) => {
-                let result = self.history.borrow_mut().change_sticky(
-                    &self.selected_clip_ids(),
-                    self.order_scope(),
-                    order,
-                );
-                self.change_order(result.map(|_| ()), cx);
-            }
+            MenuAction::Order(order) => self.reorder_selection(order, cx),
+            MenuAction::Sticky(order) => self.change_selection_sticky(order, cx),
             MenuAction::Star(id) => {
                 let result = self.history.borrow().toggle_starred(id);
                 match result {
@@ -3365,6 +3345,36 @@ impl QuickPaste {
             }
             MenuAction::Quit => {
                 let _ = self.events.try_send(Event::Quit);
+            }
+        }
+    }
+
+    fn reorder_selection(&mut self, order: ClipOrder, cx: &mut Context<Self>) {
+        let ids = self.selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let result = self
+            .history
+            .borrow_mut()
+            .reorder_clips(&ids, self.order_scope(), order);
+        self.change_order(result, cx);
+    }
+
+    fn change_selection_sticky(&mut self, order: StickyOrder, cx: &mut Context<Self>) {
+        let ids = self.selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let result = self
+            .history
+            .borrow_mut()
+            .change_sticky(&ids, self.order_scope(), order);
+        match result {
+            Ok(_) => self.refresh(false, cx),
+            Err(error) => {
+                let message = self.language.borrow().err_toggle_sticky(&error);
+                self.show_error(message, cx);
             }
         }
     }
@@ -4580,7 +4590,14 @@ fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPasteAction> {
         MenuAction::CopySelection => QuickPasteAction::CopySelection,
         MenuAction::Description(_) => QuickPasteAction::ShowDescription,
         MenuAction::DeleteEntries => QuickPasteAction::DeleteSelected,
-        MenuAction::Sticky(_) => QuickPasteAction::MakeTopSticky,
+        MenuAction::Order(ClipOrder::Top) => QuickPasteAction::MoveClipTop,
+        MenuAction::Order(ClipOrder::Up) => QuickPasteAction::MoveClipUp,
+        MenuAction::Order(ClipOrder::Down) => QuickPasteAction::MoveClipDown,
+        MenuAction::Order(ClipOrder::Bottom) => QuickPasteAction::MoveClipLast,
+        MenuAction::Sticky(StickyOrder::Top) => QuickPasteAction::MakeTopSticky,
+        MenuAction::Sticky(StickyOrder::Bottom) => QuickPasteAction::MakeLastSticky,
+        MenuAction::Sticky(StickyOrder::ReplaceTop) => QuickPasteAction::ReplaceTopStickyClip,
+        MenuAction::Sticky(StickyOrder::Remove) => QuickPasteAction::RemoveSticky,
         MenuAction::Move => QuickPasteAction::MoveClipToGroup,
         MenuAction::ShowGroups => QuickPasteAction::ShowGroups,
         MenuAction::Edit(GroupEdit::Create) => QuickPasteAction::NewGroup,
@@ -4606,10 +4623,10 @@ fn menu_action_shortcut(
 #[cfg(test)]
 mod tests {
     use super::{
-        Group, Hotkey, HotkeyModifiers, MenuAction, PasteDestination, PasteMode, QuickPasteAction,
-        ROOT_GROUP_ID, SelectionAction, Settings, ShortcutAction, TextTransform,
-        configured_hotkeys, menu_action_shortcut, next_group, quick_paste_number, search_ranges,
-        tree_rows,
+        ClipOrder, Group, Hotkey, HotkeyModifiers, MenuAction, PasteDestination, PasteMode,
+        QuickPasteAction, ROOT_GROUP_ID, SelectionAction, Settings, ShortcutAction, StickyOrder,
+        TextTransform, configured_hotkeys, menu_action_shortcut, next_group, quick_paste_number,
+        search_ranges, tree_rows,
     };
     use ditto_core::keybindings::{ActionBinding, ActionInput, QuickPasteBindings};
 
@@ -4771,5 +4788,80 @@ mod tests {
             menu_action_shortcut(MenuAction::Description(1), &bindings).as_deref(),
             Some("Ctrl+K - D")
         );
+    }
+
+    #[test]
+    fn clip_order_menu_hints_follow_their_own_quick_paste_actions() {
+        let mut bindings = QuickPasteBindings::default();
+        // Only Make Top Sticky has a default (Ctrl+P); the other order and
+        // sticky entries must not borrow it.
+        assert_eq!(
+            menu_action_shortcut(MenuAction::Sticky(StickyOrder::Top), &bindings).as_deref(),
+            Some("Ctrl+P")
+        );
+        for action in [
+            MenuAction::Sticky(StickyOrder::Bottom),
+            MenuAction::Sticky(StickyOrder::ReplaceTop),
+            MenuAction::Sticky(StickyOrder::Remove),
+            MenuAction::Order(ClipOrder::Top),
+            MenuAction::Order(ClipOrder::Up),
+            MenuAction::Order(ClipOrder::Down),
+            MenuAction::Order(ClipOrder::Bottom),
+        ] {
+            assert_eq!(menu_action_shortcut(action, &bindings), None);
+        }
+
+        let cases = [
+            (
+                MenuAction::Order(ClipOrder::Top),
+                QuickPasteAction::MoveClipTop,
+                0x24,
+            ),
+            (
+                MenuAction::Order(ClipOrder::Up),
+                QuickPasteAction::MoveClipUp,
+                0x26,
+            ),
+            (
+                MenuAction::Order(ClipOrder::Down),
+                QuickPasteAction::MoveClipDown,
+                0x28,
+            ),
+            (
+                MenuAction::Order(ClipOrder::Bottom),
+                QuickPasteAction::MoveClipLast,
+                0x23,
+            ),
+            (
+                MenuAction::Sticky(StickyOrder::Bottom),
+                QuickPasteAction::MakeLastSticky,
+                b'L' as u16,
+            ),
+            (
+                MenuAction::Sticky(StickyOrder::ReplaceTop),
+                QuickPasteAction::ReplaceTopStickyClip,
+                b'R' as u16,
+            ),
+            (
+                MenuAction::Sticky(StickyOrder::Remove),
+                QuickPasteAction::RemoveSticky,
+                b'U' as u16,
+            ),
+        ];
+        for (_, action, vk) in cases {
+            bindings.set_bindings(
+                action,
+                vec![ActionBinding::single(ActionInput::alt_key(vk))],
+            );
+        }
+        for (menu, action, _) in cases {
+            assert_eq!(
+                menu_action_shortcut(menu, &bindings),
+                bindings.shortcut_hint(action),
+            );
+            assert!(
+                menu_action_shortcut(menu, &bindings).is_some_and(|hint| hint.starts_with("Alt+"))
+            );
+        }
     }
 }

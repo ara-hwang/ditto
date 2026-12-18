@@ -202,6 +202,9 @@ pub enum QuickPasteAction {
     MoveClipToGroup,
     ShowInTaskbar,
     SaveCurrentClipboard,
+    MoveClipUp,
+    MoveClipDown,
+    MoveClipTop,
     PasteUpperCase,
     PasteLowerCase,
     PasteCapitalize,
@@ -221,15 +224,18 @@ pub enum QuickPasteAction {
     PastePosition9,
     PastePosition10,
     MakeTopSticky,
+    MakeLastSticky,
     RemoveSticky,
     PasteAddCurrentTime,
     GlobalHotKeys,
+    ReplaceTopStickyClip,
     ToggleClipboardConnection,
     MoveSelectionUp,
     MoveSelectionDown,
     ToggleDescriptionWordWrap,
     PasteDontMoveClip,
     PasteTrimWhiteSpace,
+    MoveClipLast,
     TransparencyToggle,
     TransparencyIncrease,
     TransparencyDecrease,
@@ -279,6 +285,9 @@ impl QuickPasteAction {
         Self::MoveClipToGroup,
         Self::ShowInTaskbar,
         Self::SaveCurrentClipboard,
+        Self::MoveClipUp,
+        Self::MoveClipDown,
+        Self::MoveClipTop,
         Self::PasteUpperCase,
         Self::PasteLowerCase,
         Self::PasteCapitalize,
@@ -298,15 +307,18 @@ impl QuickPasteAction {
         Self::PastePosition9,
         Self::PastePosition10,
         Self::MakeTopSticky,
+        Self::MakeLastSticky,
         Self::RemoveSticky,
         Self::PasteAddCurrentTime,
         Self::GlobalHotKeys,
+        Self::ReplaceTopStickyClip,
         Self::ToggleClipboardConnection,
         Self::MoveSelectionUp,
         Self::MoveSelectionDown,
         Self::ToggleDescriptionWordWrap,
         Self::PasteDontMoveClip,
         Self::PasteTrimWhiteSpace,
+        Self::MoveClipLast,
         Self::TransparencyToggle,
         Self::TransparencyIncrease,
         Self::TransparencyDecrease,
@@ -357,6 +369,9 @@ impl QuickPasteAction {
             Self::MoveClipToGroup => 27,
             Self::ShowInTaskbar => 29,
             Self::SaveCurrentClipboard => 37,
+            Self::MoveClipUp => 38,
+            Self::MoveClipDown => 39,
+            Self::MoveClipTop => 40,
             Self::PasteUpperCase => 42,
             Self::PasteLowerCase => 43,
             Self::PasteCapitalize => 44,
@@ -376,15 +391,18 @@ impl QuickPasteAction {
             Self::PastePosition9 => 73,
             Self::PastePosition10 => 74,
             Self::MakeTopSticky => 78,
+            Self::MakeLastSticky => 79,
             Self::RemoveSticky => 80,
             Self::PasteAddCurrentTime => 81,
             Self::GlobalHotKeys => 83,
+            Self::ReplaceTopStickyClip => 86,
             Self::ToggleClipboardConnection => 88,
             Self::MoveSelectionUp => 89,
             Self::MoveSelectionDown => 90,
             Self::ToggleDescriptionWordWrap => 91,
             Self::PasteDontMoveClip => 96,
             Self::PasteTrimWhiteSpace => 97,
+            Self::MoveClipLast => 99,
             Self::TransparencyToggle => 107,
             Self::TransparencyIncrease => 108,
             Self::TransparencyDecrease => 109,
@@ -435,6 +453,9 @@ impl QuickPasteAction {
             Self::MoveClipToGroup => "Move Clip To Group",
             Self::ShowInTaskbar => "Option - Show In TaskBar",
             Self::SaveCurrentClipboard => "Save Current Clipboard",
+            Self::MoveClipUp => "Move Clip Up",
+            Self::MoveClipDown => "Move Clip Down",
+            Self::MoveClipTop => "Move Clip Top",
             Self::PasteUpperCase => "Paste Upper Case",
             Self::PasteLowerCase => "Paste Lower Case",
             Self::PasteCapitalize => "Paste Capitalize",
@@ -454,15 +475,18 @@ impl QuickPasteAction {
             Self::PastePosition9 => "Paste Position 9",
             Self::PastePosition10 => "Paste Position 10",
             Self::MakeTopSticky => "Make Top Sticky Clip",
+            Self::MakeLastSticky => "Make Last Sticky Clip",
             Self::RemoveSticky => "Remove Sticky Setting",
             Self::PasteAddCurrentTime => "Paste Add Current Time",
             Self::GlobalHotKeys => "Global HotKeys",
+            Self::ReplaceTopStickyClip => "Replace Top Sticky Clip",
             Self::ToggleClipboardConnection => "Toggle clipboard connection",
             Self::MoveSelectionUp => "Move Selection Up",
             Self::MoveSelectionDown => "Move Selection Down",
             Self::ToggleDescriptionWordWrap => "Toggle Description Word Wrap",
             Self::PasteDontMoveClip => "Paste, Don't Change Clip Order",
             Self::PasteTrimWhiteSpace => "Paste, Trim White Space",
+            Self::MoveClipLast => "Move Clip Last",
             Self::TransparencyToggle => "Toggle Transparency Enabled",
             Self::TransparencyIncrease => "Increase Transparency %",
             Self::TransparencyDecrease => "Decrease Transparency %",
@@ -805,6 +829,34 @@ mod tests {
             bindings.shortcut_hint(QuickPasteAction::PastePosition1PlainText),
             None
         );
+    }
+
+    #[test]
+    fn actions_keep_original_ids_and_order() {
+        let ids: Vec<_> = QuickPasteAction::ALL.iter().map(|a| a.xml_id()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        for (action, id, english) in [
+            (QuickPasteAction::MoveClipUp, 38, "Move Clip Up"),
+            (QuickPasteAction::MoveClipDown, 39, "Move Clip Down"),
+            (QuickPasteAction::MoveClipTop, 40, "Move Clip Top"),
+            (
+                QuickPasteAction::MakeLastSticky,
+                79,
+                "Make Last Sticky Clip",
+            ),
+            (
+                QuickPasteAction::ReplaceTopStickyClip,
+                86,
+                "Replace Top Sticky Clip",
+            ),
+            (QuickPasteAction::MoveClipLast, 99, "Move Clip Last"),
+        ] {
+            assert!(QuickPasteAction::ALL.contains(&action));
+            assert_eq!(action.xml_id(), id);
+            assert_eq!(action.default_english(), english);
+            // Original Ditto ships these without a default shortcut.
+            assert!(action.default_bindings().is_empty());
+        }
     }
 
     #[test]

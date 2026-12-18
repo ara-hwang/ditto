@@ -201,6 +201,23 @@ impl QuickPaste {
                     MenuAction::Export(ClipExport::Image),
                 ),
                 (lang.set_drag_file_name(), MenuAction::SetDragFileName),
+                (lang.view_as_qr_code(), MenuAction::Send(SendTarget::QrCode)),
+                (
+                    lang.export_to_google_translate(),
+                    MenuAction::Send(SendTarget::Translate),
+                ),
+                (
+                    lang.export_to_web_search(),
+                    MenuAction::Send(SendTarget::WebSearch),
+                ),
+                (
+                    lang.email_content_in_body(),
+                    MenuAction::Send(SendTarget::Email),
+                ),
+                (
+                    lang.gmail_content_in_body(),
+                    MenuAction::Send(SendTarget::Gmail),
+                ),
             ]
         } else if let Some(row) = row.filter(|row| row.is_group) {
             let id = row.id;

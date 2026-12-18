@@ -12,6 +12,7 @@ use ditto_core::keybindings::{
 };
 use ditto_core::paste::TextTransform;
 use ditto_core::search::SearchMode;
+use ditto_core::share;
 use ditto_core::transfer;
 use ditto_core::{
     Clip, ClipOrder, ClipShortcut, Format, Group, History, Hotkey, HotkeyModifiers, ROOT_GROUP_ID,
@@ -54,6 +55,7 @@ mod recovery;
 mod render;
 mod search_worker;
 mod selection_ops;
+mod send;
 mod startup;
 #[cfg(test)]
 mod tests;
@@ -62,6 +64,7 @@ mod widgets;
 use hotkeys::*;
 use recovery::*;
 use search_worker::{SearchReply, SearchRequest, SearchWorker};
+use send::SendTarget;
 use startup::*;
 use widgets::*;
 pub(crate) use widgets::{button, search_ranges, tree_rows};
@@ -410,6 +413,7 @@ enum MenuAction {
     Export(ClipExport),
     SetDragFileName,
     FilterOnSelected,
+    Send(SendTarget),
     Options,
     Quit,
 }

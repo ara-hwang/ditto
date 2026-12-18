@@ -316,6 +316,8 @@ pub struct OptionsWindow {
     popup_position: Entity<SelectState<Vec<PopupPositionChoice>>>,
     popup_transparency: Entity<InputState>,
     diff_app: Entity<InputState>,
+    /// Web search, translate and QR code site addresses.
+    send_urls: [Entity<InputState>; 3],
     types_selected: Vec<String>,
     add_type: Option<AddType>,
     custom_type: Entity<InputState>,
@@ -338,7 +340,7 @@ pub struct OptionsWindow {
     import_legacy: Box<dyn Fn(&Window)>,
     database_action: Box<DatabaseActionHandler>,
     global_hotkeys: Box<dyn Fn() -> Vec<GlobalHotkeyEntry>>,
-    _subscriptions: [Subscription; 13],
+    _subscriptions: Vec<Subscription>,
     _capture_subscriptions: Vec<Subscription>,
 }
 
@@ -380,6 +382,20 @@ impl OptionsWindow {
                 .default_value(settings.diff_app.clone())
         });
         let diff_app_edits = cx.subscribe_in(&diff_app, window, Self::input_changed);
+        let qr_code_placeholder = language.borrow().qr_code_url_placeholder();
+        let send_urls = [
+            &settings.web_search_url,
+            &settings.translate_url,
+            &settings.qr_code_url,
+        ]
+        .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.clone())));
+        send_urls[2].update(cx, |input, cx| {
+            input.set_placeholder(qr_code_placeholder, window, cx)
+        });
+        let send_url_edits: Vec<_> = send_urls
+            .iter()
+            .map(|input| cx.subscribe_in(input, window, Self::input_changed))
+            .collect();
         let custom_type = cx.new(|cx| InputState::new(window, cx));
         let maximum_edits = cx.subscribe_in(&maximum, window, Self::input_changed);
         let expiration_edits = cx.subscribe_in(&expiration, window, Self::input_changed);
@@ -555,6 +571,7 @@ impl OptionsWindow {
             popup_position,
             popup_transparency,
             diff_app,
+            send_urls,
             types_selected: Vec::new(),
             add_type: None,
             custom_type,
@@ -591,7 +608,10 @@ impl OptionsWindow {
                 qpk_timeout_edits,
                 keys,
                 diff_app_edits,
-            ],
+            ]
+            .into_iter()
+            .chain(send_url_edits)
+            .collect(),
             _capture_subscriptions: capture_subscriptions,
         }
     }
@@ -903,6 +923,21 @@ impl OptionsWindow {
         settings.multi_paste_separator = self.separator.read(cx).value().to_string();
         settings.slugify_separator = self.slugify_separator.read(cx).value().to_string();
         settings.diff_app = self.diff_app.read(cx).value().trim().to_owned();
+        let [web_search_url, translate_url, qr_code_url] = self
+            .send_urls
+            .each_ref()
+            .map(|input| input.read(cx).value().trim().to_owned());
+        settings.web_search_url = if web_search_url.is_empty() {
+            ditto_core::share::DEFAULT_WEB_SEARCH_URL.to_owned()
+        } else {
+            web_search_url
+        };
+        settings.translate_url = if translate_url.is_empty() {
+            ditto_core::share::DEFAULT_TRANSLATE_URL.to_owned()
+        } else {
+            translate_url
+        };
+        settings.qr_code_url = qr_code_url;
         if settings.max_saved_copies_enabled {
             settings.max_saved_copies = whole_number(
                 &self.maximum.read(cx).value(),
@@ -1890,6 +1925,24 @@ impl OptionsWindow {
                     .child(div().w(px(120.)).child(lang.diff_app_label()))
                     .child(Input::new(&self.diff_app).small().w(px(360.))),
             )
+            .children(
+                [
+                    lang.web_search_url_label(),
+                    lang.translate_url_label(),
+                    lang.qr_code_url_label(),
+                ]
+                .into_iter()
+                .zip(&self.send_urls)
+                .map(|(label, input)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(120.)).child(label))
+                        .child(Input::new(input).small().w(px(360.)))
+                }),
+            )
+            .child(div().text_color(rgb(0x555555)).child(lang.send_url_hint()))
     }
 
     fn render_shortcuts(&self, window: &Window, cx: &Context<Self>) -> Div {

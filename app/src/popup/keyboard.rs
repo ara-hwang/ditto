@@ -237,6 +237,15 @@ impl QuickPaste {
                 self.save_quick_paste_settings(window, cx);
             }
             QuickPasteAction::FilterOnSelectedClip => self.filter_on_selected(window, cx),
+            QuickPasteAction::ExportToQrCode => self.send_selection(SendTarget::QrCode, window, cx),
+            QuickPasteAction::ExportToGoogleTranslate => {
+                self.send_selection(SendTarget::Translate, window, cx)
+            }
+            QuickPasteAction::ExportToWebSearch => {
+                self.send_selection(SendTarget::WebSearch, window, cx)
+            }
+            QuickPasteAction::EmailToBody => self.send_selection(SendTarget::Email, window, cx),
+            QuickPasteAction::Gmail => self.send_selection(SendTarget::Gmail, window, cx),
             QuickPasteAction::ApplyLastSearch => self.apply_last_search(window, cx),
             QuickPasteAction::ToggleSearchMethod => self.toggle_search_method(cx),
             action if action.transparency_percent().is_some() => {

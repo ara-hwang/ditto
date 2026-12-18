@@ -25,6 +25,8 @@ mod popup;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
+mod qr;
+#[cfg(windows)]
 mod rich_view;
 #[cfg(windows)]
 mod selection;

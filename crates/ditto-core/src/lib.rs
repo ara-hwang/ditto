@@ -75,6 +75,7 @@ pub mod paste_keys;
 pub mod rich_text;
 pub mod search;
 mod settings;
+pub mod share;
 pub mod stats;
 pub mod transfer;
 

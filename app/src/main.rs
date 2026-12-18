@@ -37,6 +37,8 @@ mod stats;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
+mod update_check;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]

@@ -16,6 +16,7 @@ raw-window-handle = "0.6"
 roxmltree = "0.21"
 windows = { version = "0.101", features = [
     "Win32_Globalization",
+    "Win32_Networking_WinHttp",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Cryptography",

@@ -1344,6 +1344,16 @@ impl OptionsWindow {
                     .child(lang.elevated_paste_hint()),
             )
             .child(
+                Checkbox::new("check-for-updates")
+                    .small()
+                    .label(lang.check_for_updates())
+                    .checked(self.draft.check_for_updates)
+                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                        view.draft.check_for_updates = *checked;
+                        view.edited(cx);
+                    })),
+            )
+            .child(
                 Checkbox::new("file-drop-on-drag")
                     .small()
                     .label(lang.file_drop_on_drag())

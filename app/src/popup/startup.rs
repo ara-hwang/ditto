@@ -148,7 +148,17 @@ pub(super) fn start_with_history(
         }
     })
     .detach();
+    let update_timer = background.clone();
+    let update_sender = sender.clone();
+    cx.spawn(async move |_| {
+        update_timer.timer(FIRST_UPDATE_CHECK).await;
+        while update_sender.send(Event::CheckForUpdates).await.is_ok() {
+            update_timer.timer(UPDATE_CHECK_INTERVAL).await;
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
+        let mut notified_update: Option<String> = None;
         let mut active: Option<(AnyWindowHandle, WeakEntity<QuickPaste>)> = None;
         let mut options: Option<(AnyWindowHandle, WeakEntity<OptionsWindow>)> = None;
         while let Ok(event) = receiver.recv().await {
@@ -257,6 +267,37 @@ pub(super) fn start_with_history(
                         }
                         Ok(_) => {}
                         Err(error) => crate::log_error!("Could not prune clipboard history: {error:#}"),
+                    }
+                }
+                Event::CheckForUpdates => {
+                    if state.settings.borrow().check_for_updates {
+                        let update_sender = sender.clone();
+                        let check = background.spawn(async { crate::update_check::check() });
+                        cx.spawn(async move |_| match check.await {
+                            Ok(Some(release)) => {
+                                let _ = update_sender.send(Event::UpdateAvailable(release)).await;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                crate::log_error!("Could not check for a Ditto update: {error}");
+                            }
+                        })
+                        .detach();
+                    }
+                }
+                Event::UpdateAvailable(release) => {
+                    if state.settings.borrow().check_for_updates
+                        && notified_update.as_deref() != Some(release.version.as_str())
+                    {
+                        let language = state.language.borrow();
+                        let shown = state.listener.show_update_notice(
+                            &language.update_available_title(),
+                            &language.update_available_text(&release.version),
+                            release.url.clone(),
+                        );
+                        if shown {
+                            notified_update = Some(release.version);
+                        }
                     }
                 }
                 Event::DatabaseMaintenance(action, owner) => {

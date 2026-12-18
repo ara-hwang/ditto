@@ -48,6 +48,15 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
 
+      - name: Sign ditto.exe (skipped without a certificate)
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          & scripts/Sign-Windows.ps1 -Path target/release/ditto.exe
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed (exit $LASTEXITCODE)" }
+
       - name: Install NSIS
         run: |
           choco install nsis --no-progress -y
@@ -58,6 +67,16 @@ jobs:
         run: |
           & scripts/Build-Installer.ps1 -SkipBuild
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed (exit $LASTEXITCODE)" }
+
+      - name: Sign the installer (skipped without a certificate)
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $installers = @(Get-ChildItem target/Ditto-*-setup.exe | ForEach-Object { $_.FullName })
+          & scripts/Sign-Windows.ps1 -Path $installers
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed (exit $LASTEXITCODE)" }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

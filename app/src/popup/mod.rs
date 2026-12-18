@@ -79,6 +79,9 @@ const LOAD_AHEAD: usize = 40;
 const CAPTION_ASSET: &str = "ditto-caption.svg";
 const FOLDER_ASSET: &str = "icons/folder.svg";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// The first update check waits this long after Ditto starts.
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(2 * 60);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How far the mouse moves with the button down before a row is dragged,
 /// Windows' default drag rectangle.
 const DRAG_THRESHOLD: Pixels = px(4.);

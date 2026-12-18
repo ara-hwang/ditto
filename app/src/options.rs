@@ -14,6 +14,7 @@ use ditto_core::paste_keys::{
     ExecutableKeys, KeySequences, MAX_ACTIVATION_DELAY_MS, MAX_KEY_DOWN_DELAY_MS,
     MAX_RESTORE_DELAY_MS, PasteKeySettings, parse_sequence,
 };
+use ditto_core::stats::{Counters, days_hours_minutes};
 use ditto_core::{
     BUFFER_COUNT, History, Hotkey, HotkeyModifiers, POSITION_COUNT, QuickPastePosition,
     QuickPasteSettings, ROOT_GROUP_ID, Settings,
@@ -49,6 +50,7 @@ enum Tab {
     Shortcuts,
     CopyBuffers,
     Database,
+    Stats,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,7 +262,16 @@ pub enum DatabaseAction {
     Compact,
     Repair,
     DeleteUnusedClips,
+    RemoveAll,
     ResetClipOrder(i64),
+}
+
+/// What the Stats tab shows, read when the tab opens and after changes.
+struct StatsView {
+    counters: Counters,
+    started: i64,
+    saved: Result<(i64, i64), String>,
+    database_size: Option<u64>,
 }
 
 type DatabaseActionHandler = dyn Fn(DatabaseAction, &Window);
@@ -309,6 +320,7 @@ pub struct OptionsWindow {
     add_type: Option<AddType>,
     custom_type: Entity<InputState>,
     types_scroll: ScrollHandle,
+    stats: StatsView,
     scroll: ScrollHandle,
     shortcut_focus: [FocusHandle; SHORTCUT_FIELD_COUNT],
     recording: Option<ShortcutField>,
@@ -346,6 +358,7 @@ impl OptionsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let stats = read_stats(&history.borrow());
         let maximum = numeric_state(settings.max_saved_copies, window, cx);
         let expiration = numeric_state(settings.expire_after_days, window, cx);
         let separator = cx.new(|cx| {
@@ -546,6 +559,7 @@ impl OptionsWindow {
             add_type: None,
             custom_type,
             types_scroll: ScrollHandle::new(),
+            stats,
             scroll: ScrollHandle::new(),
             shortcut_focus,
             recording: None,
@@ -1043,6 +1057,9 @@ impl OptionsWindow {
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.tab = tab;
                 view.recording = None;
+                if tab == Tab::Stats {
+                    view.stats = read_stats(&view.history.borrow());
+                }
                 view.scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             }))
@@ -2558,6 +2575,124 @@ impl OptionsWindow {
             ))
     }
 
+    /// Reads the counters and database figures again, such as after Remove All.
+    pub fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+        self.stats = read_stats(&self.history.borrow());
+        cx.notify();
+    }
+
+    fn render_stats(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language.borrow();
+        let stats = &self.stats;
+        let counters = &stats.counters;
+        let since = |time: Option<i64>| {
+            time.map_or_else(|| lang.stats_not_started(), crate::stats::format_time)
+        };
+        let value = |text: String| {
+            div()
+                .min_w(px(60.))
+                .px(px(6.))
+                .py(px(2.))
+                .border_1()
+                .border_color(rgb(0xc8c8c8))
+                .bg(rgb(0xffffff))
+                .child(text)
+        };
+        let labeled = |label: String, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(label)
+                .child(value(text))
+        };
+        let odometer = |title: String, date: String, copies: u64, pastes: u64| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(8.))
+                .border_1()
+                .border_color(rgb(0xd0d0d0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(value(date)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(16.))
+                        .child(labeled(lang.stats_copies(), copies.to_string()))
+                        .child(labeled(lang.stats_pastes(), pastes.to_string())),
+                )
+        };
+        let (saved_copies, saved_data) = match &stats.saved {
+            Ok((copies, data)) => (copies.to_string(), data.to_string()),
+            Err(error) => (lang.err_read_stats(error), String::new()),
+        };
+        let (days, hours, minutes) = days_hours_minutes(crate::stats::now() - stats.started);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(odometer(
+                lang.stats_odometer(),
+                since(counters.total_since),
+                counters.total_copies,
+                counters.total_pastes,
+            ))
+            .child(
+                odometer(
+                    lang.stats_trip_odometer(),
+                    since(counters.trip_since),
+                    counters.trip_copies,
+                    counters.trip_pastes,
+                )
+                .child(div().child(
+                    dialog_button("reset-trip", lang.stats_reset(), cx).on_click(cx.listener(
+                        |view, _, _, cx| {
+                            crate::stats::reset_trip();
+                            view.refresh_stats(cx);
+                        },
+                    )),
+                )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(labeled(lang.stats_saved_copies(), saved_copies))
+                    .child(labeled(lang.stats_saved_copy_data(), saved_data))
+                    .child(
+                        dialog_button("remove-all-clips", lang.stats_remove_all(), cx).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.confirm_database_action(DatabaseAction::RemoveAll, window, cx)
+                            }),
+                        ),
+                    ),
+            )
+            .child(labeled(
+                lang.stats_last_started(),
+                crate::stats::format_time(stats.started),
+            ))
+            .child(labeled(
+                lang.stats_since_last_start(),
+                lang.stats_days_hours_minutes(days, hours, minutes),
+            ))
+            .child(labeled(
+                lang.stats_database_size(),
+                stats
+                    .database_size
+                    .map(crate::stats::format_size)
+                    .unwrap_or_default(),
+            ))
+    }
+
     fn choose_reset_order_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.language.borrow().clone();
         let groups = match self.history.borrow().list_groups() {
@@ -2635,6 +2770,7 @@ impl OptionsWindow {
                 lang.delete_unused_clips(),
                 lang.delete_unused_clips_prompt(),
             ),
+            DatabaseAction::RemoveAll => (lang.stats_remove_all(), lang.remove_all_prompt()),
             _ => return,
         };
         let view = cx.weak_entity();
@@ -2703,7 +2839,8 @@ impl Render for OptionsWindow {
                         lang.tab_copy_buffers(),
                         cx,
                     ))
-                    .child(self.render_tab(Tab::Database, "database", lang.tab_database(), cx)),
+                    .child(self.render_tab(Tab::Database, "database", lang.tab_database(), cx))
+                    .child(self.render_tab(Tab::Stats, "stats", lang.stats_tab(), cx)),
             )
             .child(
                 div()
@@ -2735,6 +2872,7 @@ impl Render for OptionsWindow {
                                 Tab::Shortcuts => self.render_shortcuts(window, cx),
                                 Tab::CopyBuffers => self.render_copy_buffers(window, cx),
                                 Tab::Database => self.render_database(cx),
+                                Tab::Stats => self.render_stats(cx),
                             }),
                     )
                     .child(Scrollbar::vertical(&self.scroll)),
@@ -3249,6 +3387,19 @@ pub(crate) fn action_input_from_key(key: &Keystroke) -> Option<ActionInput> {
     let (modifiers, vk) = vk_from_keystroke(key)?;
     let input = ActionInput::Keyboard { modifiers, vk };
     input.is_valid().then_some(input)
+}
+
+fn read_stats(history: &History) -> StatsView {
+    let (counters, started) = crate::stats::snapshot();
+    StatsView {
+        counters,
+        started,
+        saved: history.saved_counts().map_err(|error| error.to_string()),
+        database_size: history
+            .database_file()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len()),
+    }
 }
 
 #[cfg(test)]

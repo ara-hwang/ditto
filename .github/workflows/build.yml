@@ -1,11 +1,12 @@
 name: MSBuild
 
+# Upstream C++ Ditto release pipeline (build number, SignPath, Chocolatey,
+# GitHub publish). It needs the upstream project's secrets and tag history, so
+# it fails on every push in this fork. The Rust port is built by
+# rust-windows.yml and released by rust-release.yml; this stays available for a
+# manual run only.
 on:
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - '**/*.md'
+  workflow_dispatch:
 
 env:
   SOLUTION_FILE_PATH: CP_Main_10.sln

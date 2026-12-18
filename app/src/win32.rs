@@ -2113,15 +2113,7 @@ mod tests {
     }
 
     fn registered_formats() -> ClipboardFormats {
-        ClipboardFormats {
-            ditto: 1,
-            exclude_from_monitoring: 2,
-            include_in_history: 3,
-            upload_to_cloud: 4,
-            html: 0xc000,
-            rtf: 0xc001,
-            png: 0xc002,
-        }
+        ClipboardFormats::register().unwrap()
     }
 
     #[test]
@@ -2147,8 +2139,8 @@ mod tests {
         assert_eq!(
             published,
             [
-                (4, vec![0; 4]),
-                (3, vec![0; 4]),
+                (formats.upload_to_cloud, vec![0; 4]),
+                (formats.include_in_history, vec![0; 4]),
                 (UNICODE_TEXT, vec![0xe9, 0, 0, 0])
             ]
         );
@@ -2163,7 +2155,13 @@ mod tests {
             }
         });
         assert!(result.is_err());
-        assert_eq!(published, [(4, vec![0; 4]), (3, vec![0; 4])]);
+        assert_eq!(
+            published,
+            [
+                (formats.upload_to_cloud, vec![0; 4]),
+                (formats.include_in_history, vec![0; 4])
+            ]
+        );
     }
 
     #[test]
@@ -2253,11 +2251,7 @@ mod tests {
             (Format::Other("Empty format".into()), vec![]),
         ]);
         let mut published = Vec::new();
-        let mut formats = registered_formats();
-        formats.include_in_history = 0xc100;
-        formats.upload_to_cloud = 0xc101;
-        formats.ditto = 0xc102;
-        formats.exclude_from_monitoring = 0xc103;
+        let formats = registered_formats();
         formats
             .publish(&clip, |id, data| {
                 published.push((id, data.to_vec()));

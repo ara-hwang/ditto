@@ -1978,6 +1978,7 @@ impl Language {
             QuickPasteAction::RemoveSticky => "고정 설정 제거",
             QuickPasteAction::PasteAddCurrentTime => "현재 시간 추가하여 붙여넣기",
             QuickPasteAction::GlobalHotKeys => "글로벌 단축키",
+            QuickPasteAction::DeleteClipData => "클립 데이터 삭제",
             QuickPasteAction::ImportClip => "클립 가져오기",
             QuickPasteAction::ReplaceTopStickyClip => "상단 고정 클립 교체",
             QuickPasteAction::ToggleClipboardConnection => "클립보드 연결 전환",
@@ -2527,6 +2528,120 @@ impl Language {
             "This clip is too long for a QR code.",
             "이 클립은 QR 코드로 만들기에 너무 깁니다.",
         )
+    }
+
+    // --- Delete Clip Data ---
+
+    pub fn delete_clip_data(&self) -> String {
+        self.ui_id(
+            "Ditto_Right_Click_Menu",
+            32934,
+            &self.ui_id("Ditto_DeleteClipData", -1, "Delete Clip Data"),
+        )
+    }
+
+    pub fn delete_data_intro(&self) -> String {
+        self.ui_id(
+            "Ditto_DeleteClipData",
+            2126,
+            "Each clip in Ditto is made of multiple clipboard items, all clipboard items in Ditto are listed below.",
+        )
+    }
+
+    pub fn delete_data_title(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 1042, "Title")
+    }
+
+    pub fn delete_data_used_range(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 1044, "Last Used Range")
+    }
+
+    pub fn delete_data_format(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 1045, "Format")
+    }
+
+    pub fn delete_data_search(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 1040, "Search")
+    }
+
+    pub fn delete_data_selected_count(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 2117, "Selected Count")
+    }
+
+    pub fn delete_data_selected_size(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 2116, "Selected Size")
+    }
+
+    pub fn delete_data_delete(&self) -> String {
+        self.ui_id("Ditto_DeleteClipData", 2118, "Delete")
+    }
+
+    pub fn delete_data_all_formats(&self) -> String {
+        self.fallback("All formats", "모든 형식")
+    }
+
+    pub fn delete_data_date_hint(&self) -> String {
+        self.fallback(
+            "Dates are YYYY-MM-DD. Leave both empty for any date.",
+            "날짜는 YYYY-MM-DD 형식입니다. 둘 다 비우면 모든 날짜가 대상입니다.",
+        )
+    }
+
+    pub fn delete_data_bad_date(&self) -> String {
+        self.fallback(
+            "Enter both dates as YYYY-MM-DD, with the first on or before the second.",
+            "두 날짜를 YYYY-MM-DD 형식으로, 앞 날짜가 뒤 날짜보다 늦지 않게 입력하세요.",
+        )
+    }
+
+    pub fn delete_data_clips(&self, clips: i64) -> String {
+        if self.is_korean() {
+            format!("클립 {clips}개")
+        } else if clips == 1 {
+            "1 clip".to_owned()
+        } else {
+            format!("{clips} clips")
+        }
+    }
+
+    pub fn delete_data_biggest(&self, shown: usize) -> String {
+        if self.is_korean() {
+            format!("가장 큰 항목 {shown}개")
+        } else {
+            format!("The {shown} biggest items")
+        }
+    }
+
+    pub fn delete_data_confirm(&self, items: i64, clips: i64) -> String {
+        if self.is_korean() {
+            format!(
+                "찾은 클립보드 항목 {items}개를 모두 삭제합니다. 남은 형식이 없는 클립 {clips}개까지는 클립도 함께 지워질 수 있습니다. 되돌릴 수 없습니다."
+            )
+        } else {
+            format!(
+                "This deletes all {items} clipboard items found. Up to {clips} clips with no formats left are deleted with them. This can't be undone."
+            )
+        }
+    }
+
+    pub fn delete_data_done(&self, items: i64, clips: i64) -> String {
+        if self.is_korean() {
+            format!("클립보드 항목 {items}개와 클립 {clips}개를 삭제했습니다.")
+        } else {
+            format!("Deleted {items} clipboard items and {clips} clips.")
+        }
+    }
+
+    pub fn delete_data_nothing(&self) -> String {
+        self.fallback("Nothing matches.", "일치하는 항목이 없습니다.")
+    }
+
+    pub fn delete_data_error(&self, error: &dyn std::fmt::Display) -> String {
+        if self.is_korean() {
+            format!("클립 데이터를 처리하지 못했습니다: {error}")
+        } else {
+            format!("Could not work with clip data: {error}")
+        }
     }
 
     pub fn web_search_url_label(&self) -> String {
@@ -3125,6 +3240,26 @@ mod tests {
             "Gmail 본문에 내용 넣기"
         );
         assert!(ko.qr_code_too_long().contains("QR"));
+        Ok(())
+    }
+
+    #[test]
+    fn localizes_delete_clip_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let languages = Languages::new(dir.path().to_path_buf());
+        let en = languages.load(Some("English"))?;
+        let ko = languages.load(Some("Korean"))?;
+        assert_eq!(en.delete_clip_data(), "Delete Clip Data");
+        assert_eq!(ko.delete_clip_data(), "클립 데이터 삭제");
+        assert_eq!(en.delete_data_used_range(), "Last Used Range");
+        assert_eq!(ko.delete_data_used_range(), "마지막 사용 범위");
+        assert_eq!(ko.delete_data_delete(), "삭제");
+        assert_eq!(
+            ko.qpk_action_label(QuickPasteAction::DeleteClipData),
+            "클립 데이터 삭제"
+        );
+        assert_eq!(en.delete_data_clips(1), "1 clip");
+        assert!(en.delete_data_confirm(3, 2).contains("all 3"));
         Ok(())
     }
 

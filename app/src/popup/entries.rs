@@ -145,6 +145,7 @@ impl QuickPaste {
             MenuAction::SetDragFileName => self.edit_group(GroupEdit::DragFileName, window, cx),
             MenuAction::FilterOnSelected => self.filter_on_selected(window, cx),
             MenuAction::Send(target) => self.send_selection(target, window, cx),
+            MenuAction::DeleteClipData => self.show_delete_clip_data(window, cx),
             MenuAction::Options => {
                 let _ = self.events.try_send(Event::OpenOptions);
             }

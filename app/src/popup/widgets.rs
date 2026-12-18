@@ -196,6 +196,7 @@ pub(super) fn quick_paste_action_for_menu(action: MenuAction) -> Option<QuickPas
         MenuAction::Send(SendTarget::WebSearch) => QuickPasteAction::ExportToWebSearch,
         MenuAction::Send(SendTarget::Email) => QuickPasteAction::EmailToBody,
         MenuAction::Send(SendTarget::Gmail) => QuickPasteAction::Gmail,
+        MenuAction::DeleteClipData => QuickPasteAction::DeleteClipData,
         _ => return None,
     })
 }

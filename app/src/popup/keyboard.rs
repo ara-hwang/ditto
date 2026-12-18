@@ -246,6 +246,7 @@ impl QuickPaste {
             }
             QuickPasteAction::EmailToBody => self.send_selection(SendTarget::Email, window, cx),
             QuickPasteAction::Gmail => self.send_selection(SendTarget::Gmail, window, cx),
+            QuickPasteAction::DeleteClipData => self.show_delete_clip_data(window, cx),
             QuickPasteAction::ApplyLastSearch => self.apply_last_search(window, cx),
             QuickPasteAction::ToggleSearchMethod => self.toggle_search_method(cx),
             action if action.transparency_percent().is_some() => {

@@ -52,6 +52,12 @@ if (-not $SkipBuild) {
 $exe = Join-Path $release "ditto.exe"
 if (-not (Test-Path $exe)) { throw "Release executable not found: $exe" }
 
+# The installer does not include the Visual C++ runtime, so ditto.exe must not import it.
+$binary = [IO.File]::ReadAllText($exe, [Text.Encoding]::GetEncoding(28591))
+if ($binary -match '(VCRUNTIME|MSVCP)140\w*\.dll') {
+  throw "ditto.exe needs $($Matches[0]). Check crt-static in .cargo/config.toml."
+}
+
 $versionMatch = Select-String -Path (Join-Path $app "Cargo.toml") -Pattern '^version = "(.+)"' | Select-Object -First 1
 if (-not $versionMatch) { throw "Could not determine version from app/Cargo.toml" }
 $version = $versionMatch.Matches.Groups[1].Value

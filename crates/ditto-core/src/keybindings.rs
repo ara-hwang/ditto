@@ -733,6 +733,8 @@ impl QuickPasteAction {
             ],
             Self::CompareSelectedClips => vec![single(ActionInput::ctrl_key(0x71))], // Ctrl+F2
             Self::MakeTopSticky => vec![single(ActionInput::ctrl_key(b'P'.into()))],
+            Self::MoveSelectionUp => vec![single(ActionInput::key(0x26))], // Up
+            Self::MoveSelectionDown => vec![single(ActionInput::key(0x28))], // Down
             Self::ToggleDescriptionWordWrap => vec![single(ActionInput::key(b'W'.into()))],
             Self::CopySelection => vec![single(ActionInput::ctrl_key(b'C'.into()))],
             Self::ForceCloseWindow => vec![single(ActionInput::shift_key(0x1B))], // Shift+Esc
@@ -1065,6 +1067,25 @@ mod tests {
         let bindings = action.default_bindings();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].to_string(), "F4");
+    }
+
+    #[test]
+    fn plain_arrow_keys_move_the_selection_by_default() {
+        let bindings = QuickPasteBindings::default();
+        for (vk, action) in [
+            (0x26, QuickPasteAction::MoveSelectionUp),
+            (0x28, QuickPasteAction::MoveSelectionDown),
+        ] {
+            assert_eq!(
+                ActionMatcher::default().handle(
+                    &bindings,
+                    ActionInput::key(vk),
+                    Instant::now(),
+                    |_| true
+                ),
+                MatchResult::Matched(action)
+            );
+        }
     }
 
     #[test]

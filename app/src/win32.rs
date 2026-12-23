@@ -59,6 +59,8 @@ const CAPTURE_TIMER: usize = 1;
 const CAPTURE_ATTEMPTS: u8 = 10;
 const BUFFER_TIMER: usize = 2;
 const BUFFER_CAPTURE_TIMEOUT: u32 = 1500;
+// Long enough for a busy app to take activation without freezing the popup.
+const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 const COPY_SAVE_TIMER: usize = 3;
 const MANUAL_SAVE_TIMER: usize = 4;
 const SHOW: u32 = 1;
@@ -788,11 +790,12 @@ pub fn focus_window(target: HWND) -> bool {
             return true;
         }
         let _ = SetForegroundWindow(target);
-        if GetForegroundWindow() == target {
+        let foreground = settled_foreground_window();
+        if foreground == target {
             return true;
         }
 
-        let foreground = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let foreground = GetWindowThreadProcessId(foreground, None);
         let current = GetCurrentThreadId();
         if foreground != 0
             && foreground != current
@@ -802,7 +805,20 @@ pub fn focus_window(target: HWND) -> bool {
             let _ = SetForegroundWindow(target);
             let _ = AttachThreadInput(current, foreground, false);
         }
-        GetForegroundWindow() == target
+        settled_foreground_window() == target
+    }
+}
+
+/// There is no foreground window while activation moves between threads, so
+/// wait briefly for the new one instead of treating that as a failed switch.
+fn settled_foreground_window() -> HWND {
+    let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
+    loop {
+        let foreground = unsafe { GetForegroundWindow() };
+        if !foreground.is_invalid() || Instant::now() >= deadline {
+            return foreground;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

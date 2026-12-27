@@ -2890,21 +2890,18 @@ impl OptionsWindow {
             _ => return,
         };
         let view = cx.weak_entity();
+        let buttons = [cx.focus_handle(), cx.focus_handle()];
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
-            alert
-                .confirm()
+            let alert = alert
                 .centered()
                 .title(title.clone())
-                .description(prompt.clone())
-                .ok_text(lang.ok())
-                .cancel_text(lang.cancel())
-                .on_ok(move |_, window, cx| {
-                    let _ = view.update(cx, |view, _| {
-                        (view.database_action)(action, window);
-                    });
-                    true
-                })
+                .description(prompt.clone());
+            confirm_with_ok_only(alert, &buttons, &lang, move |window, cx| {
+                let _ = view.update(cx, |view, _| {
+                    (view.database_action)(action, window);
+                });
+            })
         });
     }
 }

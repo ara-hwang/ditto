@@ -34,6 +34,7 @@ Ditto is an extension to the standard windows clipboard. It saves each item plac
 Build with stable Rust and the MSVC C++ build tools on Windows: `cargo build --release --locked`.
 Run `target\release\ditto.exe`. The app starts in the system tray.
 The daily update check is described in [docs/update-check.md](docs/update-check.md).
+Releases are numbered by date, as [docs/releasing.md](docs/releasing.md) explains.
 
 1. Copy text, rich text (HTML or RTF), an image (DIB or PNG), or files from Explorer.
 2. Press **Ctrl + backtick** (the key below Esc on a US keyboard), or choose **Show Quick Paste** from the tray icon.

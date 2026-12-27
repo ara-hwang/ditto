@@ -5,7 +5,7 @@ on:
     paths:
       - 'app/**'
       - 'crates/**'
-      - 'scripts/Build-Installer.ps1'
+      - 'scripts/*.ps1'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - '.github/workflows/rust-windows.yml'
@@ -15,7 +15,7 @@ on:
     paths:
       - 'app/**'
       - 'crates/**'
-      - 'scripts/Build-Installer.ps1'
+      - 'scripts/*.ps1'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - '.github/workflows/rust-windows.yml'
@@ -35,6 +35,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: Invoke-Pester scripts -CI
+        shell: powershell
       - run: cargo build --release --locked
       - name: Install NSIS
         run: |

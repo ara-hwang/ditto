@@ -86,6 +86,27 @@ mod tests {
         assert!(newer_release(&answer("v0.1.0", url), "0.0.9").is_some());
     }
 
+    /// Dated versions (`YY.MMDD.R`, docs/releasing.md) follow the old numbers
+    /// and then the calendar.
+    #[test]
+    fn dated_releases_follow_old_numbers_and_the_calendar() {
+        let offered = |tag: &str, current: &str| {
+            let url = format!("{RELEASES_PAGE}tag/{tag}");
+            newer_release(&answer(tag, &url), current).map(|release| release.version)
+        };
+        // From the old numbers.
+        assert_eq!(offered("v26.1227.1", "0.0.2"), Some("26.1227.1".into()));
+        assert_eq!(offered("v0.0.3", "26.1227.1"), None);
+        // Another release on the same day.
+        assert!(offered("v26.1227.2", "26.1227.1").is_some());
+        assert!(offered("v26.1227.10", "26.1227.9").is_some());
+        assert_eq!(offered("v26.1227.1", "26.1227.1"), None);
+        // A new year, and months without a leading zero.
+        assert!(offered("v27.105.1", "26.1231.3").is_some());
+        assert!(offered("v27.1001.1", "27.930.1").is_some());
+        assert_eq!(offered("v27.930.1", "27.1001.1"), None);
+    }
+
     #[test]
     fn ignores_other_pages_drafts_and_broken_answers() {
         assert_eq!(

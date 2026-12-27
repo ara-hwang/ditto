@@ -16,22 +16,19 @@ impl QuickPaste {
         let lang = self.language.borrow().clone();
         let view = cx.weak_entity();
         let ids: Rc<[i64]> = ids.into();
+        let buttons = [cx.focus_handle(), cx.focus_handle()];
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
             let ids = ids.clone();
-            alert
-                .confirm()
+            let alert = alert
                 .centered()
                 .width(px(268.))
-                .title(lang.delete_selected_clips_prompt())
-                .ok_text(lang.ok())
-                .cancel_text(lang.cancel())
-                .on_ok(move |_, _, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.change_entries(&ids, EntryChange::Delete, cx);
-                    });
-                    true
-                })
+                .title(lang.delete_selected_clips_prompt());
+            confirm_with_ok_only(alert, &buttons, &lang, move |_, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.change_entries(&ids, EntryChange::Delete, cx);
+                });
+            })
         });
     }
 

@@ -23,7 +23,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    dialog::{AlertDialog, Cancel, Confirm, DialogAction, DialogClose, DialogFooter},
     input::{Input, InputEvent, InputState},
     radio::Radio,
     scroll::Scrollbar,
@@ -2890,21 +2890,18 @@ impl OptionsWindow {
             _ => return,
         };
         let view = cx.weak_entity();
+        let buttons = [cx.focus_handle(), cx.focus_handle()];
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
-            alert
-                .confirm()
+            let alert = alert
                 .centered()
                 .title(title.clone())
-                .description(prompt.clone())
-                .ok_text(lang.ok())
-                .cancel_text(lang.cancel())
-                .on_ok(move |_, window, cx| {
-                    let _ = view.update(cx, |view, _| {
-                        (view.database_action)(action, window);
-                    });
-                    true
-                })
+                .description(prompt.clone());
+            confirm_with_ok_only(alert, &buttons, &lang, move |window, cx| {
+                let _ = view.update(cx, |view, _| {
+                    (view.database_action)(action, window);
+                });
+            })
         });
     }
 }
@@ -3297,6 +3294,50 @@ pub(crate) fn database_path_row(
                 use_default.update(cx, |input, cx| input.set_value("", window, cx));
             }),
         )
+}
+
+/// Gives `alert` Cancel and OK buttons, and runs `accept` only from OK.
+///
+/// The dialog confirms on Enter whichever button has the focus, and it opens
+/// with the focus on Cancel. Here Enter counts as OK only while OK has the
+/// focus, and closes the dialog otherwise. `buttons` are the focus handles of
+/// Cancel and OK; create them once per dialog, outside its builder.
+pub(crate) fn confirm_with_ok_only(
+    alert: AlertDialog,
+    buttons: &[FocusHandle; 2],
+    lang: &Language,
+    accept: impl Fn(&mut Window, &mut App) + 'static,
+) -> AlertDialog {
+    let [cancel, ok] = buttons.clone();
+    let focused_ok = ok.clone();
+    alert
+        .footer(
+            DialogFooter::new()
+                .child(
+                    Button::new("cancel")
+                        .label(lang.cancel())
+                        .track_focus(&cancel)
+                        .on_click(move |_, window, cx| {
+                            cancel.dispatch_action(&Cancel, window, cx);
+                        }),
+                )
+                .child(
+                    Button::new("ok")
+                        .primary()
+                        .label(lang.ok())
+                        .track_focus(&ok)
+                        .on_click(move |_, window, cx| {
+                            ok.focus(window, cx);
+                            ok.dispatch_action(&Confirm { secondary: false }, window, cx);
+                        }),
+                ),
+        )
+        .on_ok(move |_, window, cx| {
+            if focused_ok.is_focused(window) {
+                accept(window, cx);
+            }
+            true
+        })
 }
 
 pub(crate) fn dialog_button(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Button {

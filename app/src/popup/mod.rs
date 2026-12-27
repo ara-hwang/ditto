@@ -31,8 +31,9 @@ use crate::clip_transfer::{self, CompareError};
 use crate::description_window::DescriptionWindow;
 use crate::language::{Language, Languages};
 use crate::options::{
-    DatabaseAction, GlobalHotkeyEntry, OptionsWindow, action_input_from_key, database_path_row,
-    dialog_button, open_global_hotkeys_dialog, shortcut_field, shortcut_from_key,
+    DatabaseAction, GlobalHotkeyEntry, OptionsWindow, action_input_from_key, confirm_with_ok_only,
+    database_path_row, dialog_button, open_global_hotkeys_dialog, shortcut_field,
+    shortcut_from_key,
 };
 use crate::paste::{self, PasteMode};
 use crate::selection::Selection;
